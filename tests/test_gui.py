@@ -582,9 +582,11 @@ def test_gui_close_while_busy_cancels_drain_and_suppresses_post_close_dialogs(
 ):
     import threading
 
+    entered = threading.Event()
     gate = threading.Event()
 
     def slow_emit(*_a, **_k):
+        entered.set()
         gate.wait(timeout=2.0)
         raise RuntimeError("late error after close")
 
@@ -599,17 +601,27 @@ def test_gui_close_while_busy_cancels_drain_and_suppresses_post_close_dialogs(
     app._generate()
 
     # Worker must not capture a bound reference to `app`.
-    assert app._worker_thread is not None
-    assert app._worker_thread._target is gui._run_worker
+    worker = app._worker_thread
+    assert worker is not None
+    assert worker._target is gui._run_worker
+    # Wait until the worker is actually inside slow_emit before closing so
+    # close() exercises the busy-worker deferral path deterministically.
+    assert entered.wait(timeout=5.0), "worker did not enter slow_emit"
 
     app.close()
     assert app._closing is True
     assert app._drain_job is None
+    assert app._close_job is not None
+    assert destroyed == []
     gate.set()
-    app._worker_thread.join(timeout=5.0)
+    worker.join(timeout=5.0)
     app._drain()
     # No modal dialog may appear after close().
     assert dialogs == []
+    # Once the worker has exited, the deferred close completes cleanly.
+    app.close()
+    assert destroyed == [True]
+    assert app._worker_thread is None
 
 
 @pytest.mark.gui
