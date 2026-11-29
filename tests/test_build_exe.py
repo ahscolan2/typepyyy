@@ -112,7 +112,8 @@ def test_spec_and_manifest_exist_and_bundle_licenses():
     spec_text = (REPO_ROOT / "Typepyyy.spec").read_text(encoding="utf-8")
     assert "THIRD_PARTY_LICENSES.txt" in spec_text
     assert '"wcwidth"' in spec_text
-    assert "pynput.mouse" not in spec_text.split("excludes =")[0]
+    assert '"pynput.keyboard._win32"' in spec_text
+    assert '"pynput.mouse._win32"' in spec_text
     assert "Typepyyy.manifest" in spec_text
     assert (REPO_ROOT / "Typepyyy.manifest").exists()
     assert (REPO_ROOT / "THIRD_PARTY_LICENSES.txt").exists()

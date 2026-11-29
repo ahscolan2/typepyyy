@@ -39,10 +39,13 @@ hiddenimports = [
     "tkinter.ttk",
     "tkinter.filedialog",
     "tkinter.messagebox",
-    # Pynput keyboard backend only (mouse backend is unused)
+    # Pynput backends: pynput/__init__.py eagerly imports both keyboard and
+    # mouse submodules at import time, so both Win32 backends must be bundled.
     "pynput",
     "pynput.keyboard",
     "pynput.keyboard._win32",
+    "pynput.mouse",
+    "pynput.mouse._win32",
     # Playwright API (Google Docs emitter)
     *collect_submodules("playwright"),
     # Typepyyy package modules
@@ -56,7 +59,6 @@ excludes = [
     "ruff",
     "IPython",
     "jupyter",
-    "pynput.mouse",
 ]
 
 a = Analysis(
