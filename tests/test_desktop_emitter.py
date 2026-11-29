@@ -13,14 +13,15 @@ pynput is an optional dependency and is imported lazily inside
 emit_to_desktop, so the fake only has to be in sys.modules by call time.
 """
 
+from itertools import pairwise
 import sys
 import types
 
 import pytest
 
-import pipeline
+from typepyyy import pipeline
 
-desktop_emitter = pytest.importorskip("desktop_emitter")
+desktop_emitter = pytest.importorskip("typepyyy.desktop_emitter")
 
 
 class _FakeKeyCode:
@@ -143,9 +144,8 @@ def test_shift_wraps_the_press_only_and_does_not_bleed_into_rollover(fake_pynput
 @pytest.mark.parametrize(
     "text,seed",
     [
-        ("The Quick Brown Fox jumps over the lazy dog.", 2),
-        # Seeds re-picked after the boundary-pause rework shifted the generated
-        # streams: 4 and 3 no longer produced a shifted-key overlap.
+        ("The Quick Brown Fox jumps over the lazy dog.", 3),
+        # Seeds picked to exercise shifted-key rollover after timing calibration.
         ("He laughed. She cried. Then They left.", 0),
         ("A Big Cat sat There. Wow!", 4),
     ],
@@ -158,7 +158,7 @@ def test_real_records_reproduce_their_target_text(fake_pynput, text, seed):
     # so a timing-model change cannot silently turn these into no-ops.
     assert any(
         following["keydown_ms"] < current["keyup_ms"]
-        for current, following in zip(keystrokes, keystrokes[1:])
+        for current, following in pairwise(keystrokes)
         if desktop_emitter.describe_keystroke(current).shift
     )
     desktop_emitter.emit_to_desktop(record, speed=1000.0, initial_delay_s=0.0)

@@ -3,15 +3,15 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "typetrace"
+name = "typepyyy"
 # Package versions and record schema versions evolve independently.
-version = "2.1.0"
+version = "2.2.0"
 description = "Offline generator of synthetic writing-process datasets for detector training"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
-license-files = ["LICENSE"]
-authors = [{ name = "Project TypeTrace" }]
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES.txt"]
+authors = [{ name = "Project Typepyyy" }]
 keywords = [
     "keystroke-dynamics",
     "synthetic-data",
@@ -26,30 +26,32 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
-# timing_engine uses numpy for per-instance randomness; replay uses wcwidth
-# for terminal-cell measurements and Unicode grapheme boundaries.
+# timing_engine uses numpy for per-instance randomness; replay and emit_common
+# use wcwidth for terminal-cell measurements and Unicode grapheme boundaries.
 dependencies = [
-    "numpy>=1.24.0",
-    "wcwidth>=0.3.0",
+    "numpy>=1.24.0,<3",
+    "wcwidth>=0.3.0,<2",
 ]
 
 [project.optional-dependencies]
 # Mirrored by requirements-dev.txt for environments that install from
 # requirements files. Keep the two in step.
 dev = [
-    "pytest>=7.4",
+    "pytest>=7.4.0",
     "ruff>=0.6",
+    "build>=1.2",
 ]
-# Optional emitters, used only by "python main.py --emit ...". The generator
+# Optional emitters, used only by "typepyyy --emit ...". The generator
 # itself imports neither.
 docs = [
-    "playwright>=1.40",
+    "playwright>=1.40,<2",
 ]
 desktop = [
-    "pynput>=1.7",
+    "pynput>=1.8,<2",
 ]
 build = [
     "pyinstaller>=6.22,<7",
@@ -59,33 +61,17 @@ build = [
 
 [project.urls]
 Homepage = "https://github.com/ahscolan2/typepyyy"
+Repository = "https://github.com/ahscolan2/typepyyy"
 
 [project.scripts]
 # main.main returns an exit code, which is exactly what console_scripts expects.
-typetrace = "main:main"
+typepyyy = "typepyyy.main:main"
 
 [project.gui-scripts]
-typetrace-gui = "launcher:main"
+typepyyy-gui = "typepyyy.launcher:main"
 
-[tool.setuptools]
-# The package is a set of flat modules at the repository root rather than a
-# package directory, so that "python main.py" from a checkout keeps working
-# unchanged. py-modules preserves that layout when installed.
-py-modules = [
-    "benchmark",
-    "desktop_emitter",
-    "docs_emitter",
-    "emit_common",
-    "error_models",
-    "gui",
-    "macro_scripter",
-    "main",
-    "launcher",
-    "presets",
-    "pipeline",
-    "replay",
-    "timing_engine",
-]
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.pytest.ini_options]
 minversion = "7.0"
@@ -96,11 +82,9 @@ markers = [
     # stable. They are part of the default run; the marker exists so a quick
     # iteration loop can skip them with -m "not slow".
     "slow: statistical test over many samples or seeds",
+    # Tests requiring a live Tkinter display.
+    "gui: requires Tkinter and an active display",
 ]
-# The flat-module layout means tests import macro_scripter, pipeline and friends
-# directly. Stating the root explicitly keeps that working from a tests/
-# subdirectory as well as from the root.
-pythonpath = ["."]
 norecursedirs = [
     ".git",
     ".venv",
@@ -115,14 +99,14 @@ norecursedirs = [
 target-version = "py310"
 
 [tool.ruff.lint]
-# The rules that flag genuine defects - syntax errors, undefined names, unused
-# imports and variables, broken comparisons, f-strings with no placeholders -
-# rather than style. Deliberately not the full default set: E501 line-length
-# and the flake8-bugbear opinions are style calls, and a lint gate that is red
-# on a clean checkout teaches everyone to ignore it.
-#
-# This is wider than the previous ["E9", "F63", "F7", "F82"], which caught
-# syntax errors and little else. The whole of pyflakes (F) is clean on this
-# tree, so there is no cost to switching it on and it catches the dead import
-# and the unused local that the narrow set let through.
-select = ["E4", "E7", "E9", "F"]
+# Flag defects, bugbear traps, security pitfalls, and Ruff-specific hazards
+# (such as raw invisible Unicode separators).
+select = ["E4", "E7", "E9", "F", "B", "S", "RUF"]
+ignore = [
+    # Simulation PRNGs (random.Random) are intentionally non-cryptographic;
+    # unseeded secrets use secrets.randbelow().
+    "S311",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["S101", "S108", "S603", "RUF001", "RUF003", "RUF012", "RUF043"]

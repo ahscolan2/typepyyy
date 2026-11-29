@@ -1,5 +1,5 @@
 """
-Project TypeTrace - Emission timeline
+Project Typepyyy - Emission timeline
 
 Both emitters (docs_emitter for Google Docs, desktop_emitter for the focused
 window) replay the same artifact: the "keystrokes" list of a generated record.
@@ -12,31 +12,29 @@ into whatever its backend expects.
   time-ordered stream of (offset_s, event, keystroke) triples.
 - run_timeline() sleeps those offsets out against time.monotonic and calls the
   dispatch callback.
-
-This module needs nothing beyond the standard library; the browser and
-desktop automation dependencies live in the emitters, imported lazily there.
 """
 
+from collections.abc import Iterator
 import math
 import time
+from typing import Any, Callable, Optional
 import unicodedata
-from typing import Any, Callable, Dict, Iterator, Optional, Tuple
+
+from wcwidth import iter_graphemes
 
 # One merged timeline event: seconds from the start of emission, "down" or
 # "up", and the keystroke dict from the record.
-TimelineEvent = Tuple[float, str, Dict[str, Any]]
+TimelineEvent = tuple[float, str, dict[str, Any]]
 
-DispatchFn = Callable[[str, Dict[str, Any]], None]
+DispatchFn = Callable[[str, dict[str, Any]], None]
 AbortFn = Callable[[], bool]
 
 
 class ReplayCancelled(Exception):
     """A backend lost its target or was cancelled during a dispatch."""
 
-# Upper bound on one sleep slice while waiting for the next dispatch. The
-# remaining time is recomputed after every slice, so the cap costs no
-# accuracy; it only bounds how long an abort request can sit unnoticed during
-# a long gap.
+
+# Upper bound on one sleep slice while waiting for the next dispatch.
 _ABORT_POLL_S = 0.05
 
 # US-QWERTY physical keys, shared by the timing model and both emitters.
@@ -64,19 +62,46 @@ def finite_number(value: float, name: str, *, positive: bool = False) -> float:
     return float(value)
 
 
+def _is_cluster_piece(char: str, prev_char: Optional[str]) -> bool:
+    """True if `char` is a code point that editors may delete as part of a cluster."""
+    code = ord(char)
+    if (
+        unicodedata.category(char).startswith("M")
+        or char in ("\u200c", "\u200d")
+        or prev_char in ("\u200c", "\u200d")
+        or 0x1F1E6 <= code <= 0x1F1FF
+        or 0x1F3FB <= code <= 0x1F3FF
+        or 0x1100 <= code <= 0x11FF
+        or 0xA960 <= code <= 0xA97F
+        or 0xD7B0 <= code <= 0xD7FF
+        or 0xE0020 <= code <= 0xE007F
+    ):
+        return True
+    return False
+
+
+def _is_allowed_format_char(char: str) -> bool:
+    """Format code points that participate in visible grapheme clusters."""
+    code = ord(char)
+    return char in ("\u200c", "\u200d") or 0xE0020 <= code <= 0xE007F
+
+
 def validate_live_text(record: dict) -> None:
     """Reject keys that would invoke controls or split editor grapheme deletion."""
-    buffer = []
+    buffer: list[str] = []
     for key in record.get("keystrokes", []):
         if key["kind"] == "backspace":
             if not buffer:
                 raise ValueError("replay would backspace before the start of its text")
             char = buffer[-1]
-            code = ord(char)
-            if (unicodedata.category(char).startswith("M")
-                    or char == "\u200d" or (len(buffer) > 1 and buffer[-2] == "\u200d")
-                    or 0x1F1E6 <= code <= 0x1F1FF or 0x1F3FB <= code <= 0x1F3FF
-                    or 0x1100 <= code <= 0x11FF or 0xE0020 <= code <= 0xE007F):
+            prev_char = buffer[-2] if len(buffer) > 1 else None
+            # Check both explicit cluster pieces and UAX #29 grapheme clusters
+            # via wcwidth.iter_graphemes (catching Indic Virama conjuncts,
+            # Hangul Jamo Extended-A/B, Prepend chars, ZWNJ/ZWJ, etc.).
+            tail = "".join(buffer[-16:])
+            clusters = list(iter_graphemes(tail))
+            in_multi_cluster = bool(clusters and len(clusters[-1]) > 1)
+            if in_multi_cluster or _is_cluster_piece(char, prev_char):
                 raise ValueError(
                     "replay deletes within a Unicode grapheme (combined accent or emoji); "
                     "use text without these clusters, or disable typos and revisions"
@@ -84,42 +109,32 @@ def validate_live_text(record: dict) -> None:
             buffer.pop()
         else:
             char = key["char"]
-            if unicodedata.category(char) in ("Cc", "Cs") and char not in "\n\t":
-                raise ValueError(f"unsupported live-editor control character {char!r}; use LF newlines")
+            category = unicodedata.category(char)
+            if (
+                (category in ("Cc", "Cs", "Zl", "Zp") and char not in "\n\t")
+                or (category == "Cf" and not _is_allowed_format_char(char))
+            ):
+                raise ValueError(
+                    f"unsupported live-editor control character {char!r}; use LF newlines"
+                )
             buffer.append(char)
 
 
 def iter_timeline(
-    record: Dict[str, Any],
+    record: dict[str, Any],
     *,
     speed: float = 1.0,
     max_gap_s: Optional[float] = None,
 ) -> Iterator[TimelineEvent]:
-    """Yield (offset_s, "down"|"up", keystroke) for the whole record.
-
-    Every keystroke contributes its keydown and its keyup, merged into one
-    time order, with the first event at offset 0.0. `speed` > 1 compresses
-    time (2.0 replays twice as fast); 0 < speed < 1 stretches it.
-
-    With `max_gap_s`, any silence between one keystroke's keyup and the next
-    keystroke's keydown longer than that many seconds is shortened to exactly
-    `max_gap_s` - the practical consequence being that multi-hour session
-    gaps in the record can be replayed as short pauses. Dwell time (keydown
-    to keyup within one keystroke) is unchanged by gap capping. If a record
-    overlaps two presses of the same physical key, the earlier release is
-    brought forward to the next press: a key must come up before being
-    pressed again. The input record is left unchanged.
-    """
+    """Yield (offset_s, "down"|"up", keystroke) for the whole record."""
     speed = finite_number(speed, "speed", positive=True)
     if max_gap_s is not None:
         max_gap_s = finite_number(max_gap_s, "max_gap_s")
     if not isinstance(record, dict) or not isinstance(record.get("keystrokes"), list):
         raise ValueError("record must contain a keystrokes list")
 
-    # Shorten silences first: walk the keystrokes in stream order on an
-    # adjusted clock from which oversized gaps have been subtracted.
     validated = []
-    previous_by_key = {}
+    previous_by_key: dict[tuple[str, str], list[Any]] = {}
     previous_down_ms = -1.0
     for keystroke in record["keystrokes"]:
         if not isinstance(keystroke, dict) or keystroke.get("kind") not in ("key", "backspace"):
@@ -133,7 +148,11 @@ def iter_timeline(
         if down < previous_down_ms or up < down:
             raise ValueError("keystrokes must have ordered keydowns and keyup >= keydown")
         previous_down_ms = down
-        identity = physical_key("\b" if keystroke["kind"] == "backspace" else keystroke["char"])
+        identity = (
+            ("backspace", "")
+            if keystroke["kind"] == "backspace"
+            else ("key", physical_key(keystroke["char"]))
+        )
         previous = previous_by_key.get(identity)
         if previous is not None:
             previous[1] = min(previous[1], down)
@@ -145,15 +164,20 @@ def iter_timeline(
     removed_ms = 0.0
     previous_keyup_ms: Optional[float] = None
     for down, up, keystroke in validated:
+        dwell_ms = up - down
         down_ms = down - removed_ms
-        up_ms = up - removed_ms
+        up_ms = down_ms + dwell_ms
         if previous_keyup_ms is not None and max_gap_s is not None:
-            excess_ms = down_ms - previous_keyup_ms - max_gap_s * 1000.0
-            if excess_ms > 0.0:
-                removed_ms += excess_ms
-                down_ms -= excess_ms
-                up_ms -= excess_ms
-        previous_keyup_ms = max(previous_keyup_ms or 0.0, up_ms)
+            # Assign target_down_ms directly rather than subtracting excess_ms
+            # from down_ms, avoiding IEEE-754 rounding inversion when
+            # max_gap_s == 0.0 (which could place down_ms 1 ULP before
+            # previous_keyup_ms and reorder same-key or zero-dwell events).
+            target_down_ms = previous_keyup_ms + max_gap_s * 1000.0
+            if down_ms > target_down_ms:
+                removed_ms = down - target_down_ms
+                down_ms = target_down_ms
+                up_ms = down_ms + dwell_ms
+        previous_keyup_ms = up_ms if previous_keyup_ms is None else max(previous_keyup_ms, up_ms)
         adjusted.append((down_ms, up_ms, keystroke))
 
     # Merge keydowns and keyups into one stream. The sort key orders a keyup
@@ -177,19 +201,8 @@ def run_timeline(
     *,
     initial_delay_s: float = 0.0,
     should_abort: Optional[AbortFn] = None,
-) -> Dict[str, Any]:
-    """Replay `events` against time.monotonic, calling dispatch() on cue.
-
-    dispatch(event, keystroke) is called when the clock reaches each event's
-    offset; offsets are relative to the end of `initial_delay_s` (useful for
-    giving the user time to focus a target window). After every dispatch, if
-    `should_abort` is given and returns True, the run stops early; it is also
-    polled during sleeps so a long pause does not delay an abort by more than
-    a fraction of a second.
-
-    Returns {"dispatched": n, "aborted": bool, "duration_s": wall-clock
-    seconds from call to return, including the initial delay}.
-    """
+) -> dict[str, Any]:
+    """Replay `events` against time.monotonic, calling dispatch() on cue."""
     initial_delay_s = finite_number(initial_delay_s, "initial_delay_s")
     started_at = time.monotonic()
     origin = started_at + initial_delay_s
@@ -202,31 +215,32 @@ def run_timeline(
     previous_offset = 0.0
     try:
         aborted = abort_requested()
-        for offset_s, event, keystroke in events:
-            offset_s = finite_number(offset_s, "event offset")
-            if offset_s < previous_offset or event not in ("down", "up"):
-                raise ValueError("timeline events must be ordered down/up events")
-            previous_offset = offset_s
-            if aborted or abort_requested():
-                aborted = True
-                break
-            target = origin + offset_s
-            while True:
-                remaining = target - time.monotonic()
-                if remaining <= 0.0:
-                    break
+        if not aborted:
+            for raw_offset, event, keystroke in events:
+                offset_s = finite_number(raw_offset, "event offset")
+                if offset_s < previous_offset or event not in ("down", "up"):
+                    raise ValueError("timeline events must be ordered down/up events")
+                previous_offset = offset_s
                 if abort_requested():
                     aborted = True
                     break
-                time.sleep(min(remaining, _ABORT_POLL_S))
-            if aborted or abort_requested():
-                aborted = True
-                break
-            dispatch(event, keystroke)
-            dispatched += 1
-            if abort_requested():
-                aborted = True
-                break
+                target = origin + offset_s
+                while True:
+                    remaining = target - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    if abort_requested():
+                        aborted = True
+                        break
+                    time.sleep(min(remaining, _ABORT_POLL_S))
+                if aborted or abort_requested():
+                    aborted = True
+                    break
+                dispatch(event, keystroke)
+                dispatched += 1
+                if abort_requested():
+                    aborted = True
+                    break
     except (KeyboardInterrupt, ReplayCancelled):
         aborted = True
 

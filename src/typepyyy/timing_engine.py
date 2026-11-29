@@ -1,5 +1,5 @@
 """
-Project TypeTrace - Timing Engine
+Project Typepyyy - Timing Engine
 
 Generates micro-level keystroke timing (inter-key intervals and dwell times)
 for a stream of key actions.
@@ -24,10 +24,7 @@ autocorrelation of log(iki) is approximately
 
     rho = phi * var(a) / (var(a) + var(e) + var(log base_delay))
 
-which is why SIGMA_A is solved for a *target* rho rather than set by hand. The
-previous version applied AR(1) as a divisor on a linear-space Gumbel draw, where
-the noise term dominated so completely that the emitted autocorrelation was
-~0.02 against a documented target of 0.70.
+which is why SIGMA_A is solved for a *target* rho rather than set by hand.
 
 On top of the stationary model, three within-document dynamics multiply the
 emitted interval: a warmup decay over roughly the first minute, a slow fatigue
@@ -40,9 +37,10 @@ Their magnitudes are model choices (see the constants below), and each can be
 set to zero independently.
 """
 
-import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Optional, Sequence
+import math
+from typing import Optional
 
 import numpy as np
 
@@ -74,24 +72,18 @@ DEFAULT_TARGET_AUTOCORRELATION = 0.35
 # Variance and lag-1 autocorrelation of log(base_delay) over ordinary English
 # text, measured empirically across the digraph mix of a large English sample.
 #
-# Both are needed to solve for SIGMA_A. The base-delay sequence is *itself*
-# autocorrelated (rho ~ +0.16) because consecutive digraphs share a key: if key
-# i is a right-hand key, both digraph (i-1, i) and digraph (i, i+1) are
-# constrained by that. Ignoring this term undershoots the target by ~40%.
-#
 # These are fallbacks. calibrate() replaces them with the values measured on
-# the text actually being typed, which matters because the digraph mix varies
-# a lot between passages. Note that a text whose own base-delay sequence is
-# strongly autocorrelated imposes a floor: no setting of the latent process
-# can drive the emitted autocorrelation below what the digraph order already
-# supplies. In that case var_a clamps to zero and the achieved value sits
-# above the requested one.
-VAR_LOG_BASE_TYPICAL = 0.0583
-RHO_LOG_BASE_TYPICAL = 0.1608
+# the text actually being typed.
+VAR_LOG_BASE_TYPICAL = 0.0727
+RHO_LOG_BASE_TYPICAL = 0.1534
 
-# Absolute floor on an inter-key interval, ms. Physical key travel makes
-# anything below this implausible even during rollover.
+# Physical bounds on a single motor inter-key interval, ms. MIN_IKI_MS reflects
+# physical key travel; MAX_MOTOR_IKI_MS bounds extreme parameter combinations
+# (e.g. target_autocorrelation very close to phi or high fatigue) so motor
+# intervals stay finite and never explode into multi-hour silences or overflow.
 MIN_IKI_MS = 15.0
+MAX_MOTOR_IKI_MS = 60_000.0
+_MAX_LOG_IKI = 20.0
 
 # Bigram speedup.
 SPEED_BOOST_BIGRAM = 0.4
@@ -101,9 +93,9 @@ COMMON_BIGRAMS = {
     "st", "to", "nt", "ng", "se", "ha", "as", "ou", "io", "le",
 }
 
-# Profile multipliers. These are applied to the inter-key interval; `average`
-# is 1.0 by definition and the others are relative. Calibration of `average`
-# against TARGET_WPM_AVERAGE is handled by WPM_CALIBRATION below.
+# Profile multipliers. Applied to both inter-key intervals and key dwells
+# (with dwells always floored at DWELL_FLOOR); `average` is 1.0 by definition
+# and the others are relative.
 PROFILE_MULTIPLIERS = {
     "slow": 1.5,
     "average": 1.0,
@@ -112,43 +104,29 @@ PROFILE_MULTIPLIERS = {
 
 # Global scale factor applied to every inter-key interval so that
 # profile="average" lands near TARGET_WPM_AVERAGE on ordinary English prose.
-# Derived empirically with the default within-document dynamics enabled: the
-# raw Salthouse digraph baselines produce a faster stream than the Dhakal
-# population mean, because Salthouse measured skilled transcription typists,
-# and the familiarity speedup makes the generated stream faster still on
-# repetitive text. See tests/test_timing_engine.py::test_average_profile_wpm.
-WPM_CALIBRATION = 1.7344
+# Derived empirically with the default within-document dynamics enabled.
+# See tests/test_timing_engine.py::test_average_profile_types_at_the_target_rate.
+WPM_CALIBRATION = 1.7727
 
 # Probability that an *eligible* opposite-hand digraph is rolled over (the next
 # key goes down before the previous comes up).
 ROLLOVER_PROBABILITY = 0.30
 
 # Rollover is only physically meaningful when the previous key is still nearly
-# down as the next arrives. If releasing it naturally would already precede the
-# next keydown by more than this, the typist is not rolling over and no
-# extension is applied - forcing one would mean holding a key for the entire
-# interval, which produced 300ms "dwells" in an earlier revision of this model.
-# This gates the achieved rollover rate well below ROLLOVER_PROBABILITY; the
-# achieved rate is reported in the output statistics rather than assumed.
+# down as the next arrives.
 ROLLOVER_REACH_MS = 40.0
 
 # How far the previous key stays down past the next keydown, in ms.
 ROLLOVER_OVERLAP_RANGE = (5.0, 30.0)
 
 # --- Within-document dynamics --------------------------------------------------
-#
-# Model choices, not literature values: the sources behind the constants above
-# treat typing speed as stationary within a session, and supply no figures for
-# drift over the course of one document. The direction of each effect is
-# commonplace - hands tire, warm up, and speed through material they have
-# typed before - so the directions are fixed and the magnitudes are tuned
-# small enough that the headline statistics in the README stay within their
-# measured bands.
 
 # Fatigue: motor intervals inflate by this fraction per ten minutes of active
 # typing (typing time, not pauses or session gaps; the pipeline owns those).
 # 0.03 is a 3% slowdown over ten minutes; 0 disables the drift.
 FATIGUE_RATE = 0.03
+MAX_FATIGUE_RATE = 10.0
+MAX_WITHIN_DOC_MULTIPLIER = 100.0
 
 # Warmup: the first keystrokes of a session run this fraction slow, decaying
 # exponentially with time constant WARMUP_TAU_MS, so the effect is mostly gone
@@ -163,23 +141,22 @@ FAMILIARITY_BOOST = 0.08
 
 # --- Keyboard geometry -------------------------------------------------------
 
-# 'b' belongs to the left index finger, which is also what FINGER_MAP says
-# below (finger 5). It used to sit in RIGHT_HAND_KEYS while keeping finger 5,
-# and the two disagreeing made the same-finger branch of _base_delay
-# unreachable for it: 'gb' and 'tb' are one finger travelling, but came out
-# classified as alternate-hand, the fastest class instead of the slowest.
-LEFT_HAND_KEYS = set("qwertasdfgbzxcv12345`~!@#$%")
+# 'b' belongs to the left index finger, and Tab sits on the left pinky column.
+LEFT_HAND_KEYS = set("qwertasdfgbzxcv12345`~!@#$%\t")
 RIGHT_HAND_KEYS = set("yuiophjklnm67890-=[]\\;',./^&*()_+{}|:\"<>?")
 
-# Finger numbering: 1-5 left (1 = pinky ... 5 = index reaching inward),
-# 6-10 right (6 = index reaching inward ... 10 = pinky), 11 = thumb.
+# Finger numbering: 1-4 left (1 = pinky, 2 = ring, 3 = middle, 4 = index),
+# 7-10 right (7 = index, 8 = middle, 9 = ring, 10 = pinky), 11 = thumb.
+# Both index columns share a single finger ID per hand so cross-column
+# index-finger digraphs (e.g. 'rt', 'tr', 'un', 'nu', 'fb') are classified as
+# same-finger rather than different-finger.
 FINGER_MAP = {
-    'q': 1, 'a': 1, 'z': 1, '1': 1, '`': 1,
+    'q': 1, 'a': 1, 'z': 1, '1': 1, '`': 1, '\t': 1,
     'w': 2, 's': 2, 'x': 2, '2': 2,
     'e': 3, 'd': 3, 'c': 3, '3': 3,
     'r': 4, 'f': 4, 'v': 4, '4': 4,
-    't': 5, 'g': 5, 'b': 5, '5': 5,
-    'y': 6, 'h': 6, 'n': 6, '6': 6,
+    't': 4, 'g': 4, 'b': 4, '5': 4,
+    'y': 7, 'h': 7, 'n': 7, '6': 7,
     'u': 7, 'j': 7, 'm': 7, '7': 7,
     'i': 8, 'k': 8, ',': 8, '8': 8,
     'o': 9, 'l': 9, '.': 9, '9': 9,
@@ -200,7 +177,8 @@ SHIFTED_CHARS = {
 # Cost of the extra Shift press, as a multiplier on the inter-key interval.
 SHIFT_PENALTY = 1.18
 
-# Newline (Enter) and Backspace are both right-pinky reaches.
+# Tab is left-pinky; Enter and Backspace are right-pinky reaches.
+TAB_FINGER = 1
 ENTER_FINGER = 10
 BACKSPACE_FINGER = 10
 
@@ -208,21 +186,34 @@ BACKSPACE_FINGER = 10
 BACKSPACE = "\b"
 
 
+def _validate_real_number(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value}")
+    return float(value)
+
+
+def validate_seed(seed: Optional[int]) -> Optional[int]:
+    """Validate an optional RNG seed (None or non-negative integer, not bool)."""
+    if seed is None:
+        return None
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError(f"seed must be a non-negative integer, got {seed!r}")
+    return seed
+
+
 @dataclass
 class KeyTiming:
     """Timing for one key action. All values in milliseconds.
 
-    iki_ms is the interval from the *previous keydown* to this keydown. It is
-    the standard inter-key interval used in keystroke-dynamics literature.
+    iki_ms is the interval from the *previous keydown* to this keydown.
     dwell_ms is how long this key is held. The caller derives absolute
     timestamps and the keyup-to-keydown "flight" from these two.
 
     prev_overlap_ms is non-zero when this keystroke rolls over the previous one:
     the previous key stays down this many milliseconds past *this* key's
-    keydown. The caller applies it by extending the previous event's keyup.
-    Rollover is modelled as the previous key being released late rather than
-    this key arriving early, which is both what physically happens and what
-    leaves the inter-key interval series undisturbed.
+    keydown.
     """
 
     iki_ms: float
@@ -257,20 +248,33 @@ class TimingEngine:
                 f"unknown profile {profile!r}; expected one of "
                 f"{sorted(PROFILE_MULTIPLIERS)}"
             )
+        seed = validate_seed(seed)
+        phi = _validate_real_number(phi, "phi")
         if not 0.0 < phi < 1.0:
             raise ValueError(f"phi must be in (0, 1), got {phi}")
+        target_autocorrelation = _validate_real_number(
+            target_autocorrelation, "target_autocorrelation"
+        )
         if not 0.0 <= target_autocorrelation < phi:
             raise ValueError(
                 f"target_autocorrelation must be in [0, phi); got "
                 f"{target_autocorrelation} with phi={phi}. The emitted "
                 f"autocorrelation cannot reach the latent persistence."
             )
-        if not math.isfinite(fatigue_rate) or fatigue_rate < 0.0:
-            raise ValueError(f"fatigue_rate must be finite and >= 0, got {fatigue_rate}")
+        fatigue_rate = _validate_real_number(fatigue_rate, "fatigue_rate")
+        if not 0.0 <= fatigue_rate <= MAX_FATIGUE_RATE:
+            raise ValueError(
+                f"fatigue_rate must be finite and in [0, {MAX_FATIGUE_RATE}], "
+                f"got {fatigue_rate}"
+            )
+        warmup_strength = _validate_real_number(warmup_strength, "warmup_strength")
         if not 0.0 <= warmup_strength < 1.0:
             raise ValueError(
                 f"warmup_strength must be in [0, 1), got {warmup_strength}"
             )
+        familiarity_boost = _validate_real_number(
+            familiarity_boost, "familiarity_boost"
+        )
         if not 0.0 <= familiarity_boost < 1.0:
             raise ValueError(
                 f"familiarity_boost must be in [0, 1), got {familiarity_boost}"
@@ -287,41 +291,24 @@ class TimingEngine:
         # Per-instance RNGs. Nothing here touches the global random state.
         self._rng = np.random.Generator(np.random.PCG64(seed))
 
-        # Solve for the AR(1) stationary variance that yields the target
-        # autocorrelation in the *emitted* series. log(iki) is the sum of three
-        # terms, two of which are autocorrelated, so
-        #
-        #   rho = (phi * var_a + rho_base * var_base)
-        #         / (var_a + var_e + var_base)
-        #
-        # =>  var_a = (rho * (var_e + var_base) - rho_base * var_base)
-        #             / (phi - rho)
         self._var_e = (SIGMA_E * math.pi / math.sqrt(6.0)) ** 2
         self._solve_latent_variance(VAR_LOG_BASE_TYPICAL, RHO_LOG_BASE_TYPICAL)
 
         self.prev_key: Optional[str] = None
         self._prev_dwell: Optional[float] = None
 
-        # Within-document dynamics state: elapsed active-typing time summed
-        # from the emitted intervals (the engine has no other clock), and the
-        # digraphs typed so far in this document.
         self._active_ms = 0.0
-        self._familiar_digraphs: set = set()
+        self._familiar_digraphs: set[str] = set()
 
     def _solve_latent_variance(self, var_base: float, rho_base: float) -> None:
         """Set the AR(1) variance that yields the target autocorrelation."""
         rho = self.target_autocorrelation
         numerator = rho * (self._var_e + var_base) - rho_base * var_base
-        # A target below what the base-delay sequence already contributes on
-        # its own needs no latent process at all.
         self.var_a = max(0.0, numerator / (self.phi - rho))
         self.sigma_a = math.sqrt(self.var_a)
 
-        # Innovation sd that makes the AR(1) stationary with variance var_a.
         self._innovation_sd = self.sigma_a * math.sqrt(1.0 - self.phi * self.phi)
 
-        # Draw the latent speed from its stationary distribution so the very
-        # first keystrokes are not systematically average.
         self._a = (
             float(self._rng.normal(0.0, self.sigma_a)) if self.sigma_a > 0.0 else 0.0
         )
@@ -329,23 +316,12 @@ class TimingEngine:
     def calibrate(self, chars: Sequence[str]) -> None:
         """Re-solve the latent variance against the text about to be typed.
 
-        VAR_LOG_BASE_TYPICAL and RHO_LOG_BASE_TYPICAL are measured on one
-        English sample, but both quantities depend on the actual digraph mix -
-        a passage heavy in same-finger sequences has a different base-delay
-        variance than one that alternates. Using the defaults leaves the
-        emitted autocorrelation biased by up to about 0.06 on texts unlike the
-        calibration sample. Measuring the real sequence removes that.
-
         Call before generating. Does nothing for a sequence too short to
         estimate from.
         """
         logs = []
         prev: Optional[str] = None
-        # A private familiarity cache: the emitted base sequence depends on
-        # which digraphs repeat, so the calibration walk has to track them to
-        # measure it. Kept separate from self._familiar_digraphs, which only
-        # fills once generation actually runs.
-        seen: set = set()
+        seen: set[str] = set()
         for char in chars:
             if prev is not None:
                 logs.append(math.log(self._effective_base(prev, char, seen)))
@@ -356,17 +332,25 @@ class TimingEngine:
         if len(logs) < 30:
             return
 
-        mean = sum(logs) / len(logs)
-        var_base = sum((x - mean) ** 2 for x in logs) / len(logs)
-        if var_base <= 0.0:
-            # Every digraph is the same class, so the base sequence
-            # contributes no variance and no autocorrelation of its own.
+        if min(logs) == max(logs):
+            # Constant base-delay sequence has zero variance and autocorrelation.
             self._solve_latent_variance(0.0, 0.0)
             return
 
-        rho_base = sum(
-            (logs[i] - mean) * (logs[i + 1] - mean) for i in range(len(logs) - 1)
-        ) / sum((x - mean) ** 2 for x in logs)
+        mean = math.fsum(logs) / len(logs)
+        ss = math.fsum((x - mean) ** 2 for x in logs)
+        var_base = ss / len(logs)
+        if var_base <= 0.0:
+            self._solve_latent_variance(0.0, 0.0)
+            return
+
+        rho_base = (
+            math.fsum(
+                (logs[i] - mean) * (logs[i + 1] - mean)
+                for i in range(len(logs) - 1)
+            )
+            / ss
+        )
 
         self._solve_latent_variance(var_base, rho_base)
 
@@ -387,7 +371,8 @@ class TimingEngine:
         key = self._base_key(char)
         if key == ' ':
             return "thumb"
-        # Enter and Backspace both sit off the right edge of the board.
+        if key == '\t':
+            return "left"
         if key in ('\n', '\r', BACKSPACE):
             return "right"
         if key in LEFT_HAND_KEYS:
@@ -398,6 +383,8 @@ class TimingEngine:
 
     def _finger(self, char: str) -> int:
         key = self._base_key(char)
+        if key == '\t':
+            return TAB_FINGER
         if key in ('\n', '\r'):
             return ENTER_FINGER
         if key == BACKSPACE:
@@ -408,8 +395,6 @@ class TimingEngine:
         """Salthouse (1986) digraph classification."""
         p_hand, c_hand = self._hand(prev_char), self._hand(char)
 
-        # The space bar overlaps with either hand, so a digraph involving it is
-        # effectively an alternation.
         if p_hand == "thumb" or c_hand == "thumb":
             return BASE_DELAY_SPACE
 
@@ -438,19 +423,11 @@ class TimingEngine:
 
     def _sample_noise(self) -> float:
         """Centred Gumbel noise in log space (mean zero, scale SIGMA_E)."""
-        # numpy's gumbel(loc, scale) has mean loc + scale * euler_gamma.
         raw = float(self._rng.gumbel(0.0, SIGMA_E))
         return raw - SIGMA_E * np.euler_gamma
 
     def _sample_dwell(self) -> float:
-        """Dwell time, N(116, 20) truncated below at 40ms (Dhakal et al.).
-
-        Resampled rather than clamped so the emitted distribution is a genuine
-        truncated normal with no point mass at the floor. The practical
-        difference is small - 40ms is 3.8 sigma below the mean, so roughly 1 in
-        14000 draws is affected - but resampling keeps the distribution
-        analytically what the docstring says it is.
-        """
+        """Dwell time, N(116, 20) truncated below at 40ms (Dhakal et al.)."""
         for _ in range(16):
             dwell = float(self._rng.normal(DWELL_MEAN, DWELL_STD))
             if dwell >= DWELL_FLOOR:
@@ -479,25 +456,14 @@ class TimingEngine:
         self._prev_dwell = None
 
     def reset_speed(self) -> None:
-        """Redraw the latent speed from its stationary distribution.
-
-        Called after a session gap, where the typist returns in an unrelated
-        state. The fatigue and warmup clock restarts with the new session -
-        the typist has rested - while the familiarity cache persists: it
-        belongs to the document, not to the sitting.
-        """
+        """Redraw the latent speed from its stationary distribution."""
         self._a = float(self._rng.normal(0.0, self.sigma_a)) if self.sigma_a > 0 else 0.0
         self._active_ms = 0.0
 
     def _effective_base(
         self, prev_char: str, char: str, seen: Optional[set] = None
     ) -> float:
-        """Base interval for a digraph, including bigram and shift effects.
-
-        `seen` is the set of digraphs already typed in this document; a
-        repeated digraph gets the familiarity speedup. Callers with no
-        document state (isolated digraph probes) leave it None.
-        """
+        """Base interval for a digraph, including bigram and shift effects."""
         base = self._base_delay(prev_char, char)
         digraph = self._base_key(prev_char) + self._base_key(char)
         if digraph in COMMON_BIGRAMS:
@@ -509,12 +475,7 @@ class TimingEngine:
         return base
 
     def _within_document_factor(self) -> float:
-        """Warmup and fatigue multiplier for the next interval.
-
-        Both are driven by the elapsed active-typing time the engine has
-        summed so far: warmup slows the start of the document and decays away,
-        fatigue inflates intervals linearly at FATIGUE_RATE per ten minutes.
-        """
+        """Warmup and fatigue multiplier for the next interval."""
         factor = 1.0
         if self.warmup_strength > 0.0:
             factor *= 1.0 + self.warmup_strength * math.exp(
@@ -522,7 +483,7 @@ class TimingEngine:
             )
         if self.fatigue_rate > 0.0:
             factor *= 1.0 + self.fatigue_rate * (self._active_ms / 600_000.0)
-        return factor
+        return min(factor, MAX_WITHIN_DOC_MULTIPLIER)
 
     def next_keystroke(self, char: str) -> KeyTiming:
         """Timing for typing `char` given everything typed so far."""
@@ -530,7 +491,6 @@ class TimingEngine:
         e = self._sample_noise()
 
         if self.prev_key is None:
-            # No digraph context: use the same-hand baseline as a neutral start.
             base = BASE_DELAY_SAME_HAND_DIFF_FINGER
             if self._needs_shift(char):
                 base *= SHIFT_PENALTY
@@ -543,20 +503,15 @@ class TimingEngine:
                     self._base_key(self.prev_key) + self._base_key(char)
                 )
 
-        iki = math.exp(math.log(base) + a + e)
+        # Clamp exponent before math.exp so extreme autocorrelation targets
+        # close to phi never raise OverflowError or emit inf/NaN timestamps.
+        log_iki = max(-_MAX_LOG_IKI, min(_MAX_LOG_IKI, math.log(base) + a + e))
+        iki = math.exp(log_iki)
         iki *= self.multiplier * WPM_CALIBRATION * self._within_document_factor()
-        iki = max(MIN_IKI_MS, iki)
+        iki = min(MAX_MOTOR_IKI_MS, max(MIN_IKI_MS, iki))
 
-        dwell = self._sample_dwell() * self.multiplier
+        dwell = max(DWELL_FLOOR, self._sample_dwell() * self.multiplier)
 
-        # Rollover: the previous key is released *after* this one goes down.
-        # The old code instead shortened this key's interval (and used max(),
-        # so the overlap it documented never actually occurred). Extending the
-        # previous keyup is both physically right and leaves the interval
-        # series - and therefore its autocorrelation - untouched.
-        # Rollover only applies when the previous key would otherwise come up
-        # shortly before this one goes down. If it is still down anyway
-        # (iki < prev dwell) the overlap is already there and needs no help.
         overlap = 0.0
         if self.prev_key is not None and self._prev_dwell is not None:
             reach = iki - self._prev_dwell
@@ -568,7 +523,5 @@ class TimingEngine:
 
         self.prev_key = char
         self._prev_dwell = dwell
-        # The fatigue and warmup clocks run on active-typing time; deliberate
-        # pauses live in the pipeline and never reach this sum.
         self._active_ms += iki
         return KeyTiming(iki_ms=iki, dwell_ms=dwell, prev_overlap_ms=overlap)

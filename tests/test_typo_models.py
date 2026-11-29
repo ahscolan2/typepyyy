@@ -11,10 +11,10 @@ import json
 
 import pytest
 
-import error_models as em
-import macro_scripter as ms
-from macro_scripter import MacroScripter
-from pipeline import generate
+from typepyyy import error_models as em
+from typepyyy import macro_scripter as ms
+from typepyyy.macro_scripter import MacroScripter
+from typepyyy.pipeline import generate
 
 from conftest import EDGE_CASES
 
@@ -67,7 +67,7 @@ def test_a_bogus_typo_model_is_rejected():
 
 
 def test_the_cli_rejects_a_bogus_typo_model():
-    import main
+    from typepyyy import main
 
     with pytest.raises(SystemExit) as excinfo:
         main.build_parser().parse_args(["-t", "x", "--typo-model", "bogus"])
@@ -75,7 +75,7 @@ def test_the_cli_rejects_a_bogus_typo_model():
 
 
 def test_the_cli_accepts_both_models():
-    import main
+    from typepyyy import main
 
     for name in ms.TYPO_MODELS:
         args = main.build_parser().parse_args(["-t", "x", "--typo-model", name])
@@ -258,8 +258,10 @@ GOLDEN_SCRIPTS = (
     ("revisions", 11,
      {"r_burst_probability": 1.0, "structural_revision_rate": 1.0},
      "2c36ba0edff877a8a4eb82df5dad6e4a2debe2ecd3a2656d35de9a544906ccb9"),
+    # Rebaselined in v2.2.0: session gaps now start only before word tokens
+    # (never splitting CRLF or firing before trailing whitespace).
     ("sessions", 3, {"session_chars": 60},
-     "fa0b9d78277639315f593b3baf8c2ade65f43ea8a4af94614df5720c6b7a12bd"),
+     "92215fafbc4b3333081e3047b3310237bf51bb957a6df466f8cbde87c888dedb"),
 )
 
 

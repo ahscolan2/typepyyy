@@ -18,9 +18,9 @@ import statistics
 import numpy as np
 import pytest
 
-import timing_engine as te
-from pipeline import lag1_autocorrelation
-from timing_engine import BACKSPACE, KeyTiming, TimingEngine
+from typepyyy import timing_engine as te
+from typepyyy.pipeline import lag1_autocorrelation
+from typepyyy.timing_engine import BACKSPACE, KeyTiming, TimingEngine
 
 SEEDS = tuple(range(20))
 
@@ -584,7 +584,7 @@ def test_fatigue_makes_later_intervals_longer(prose):
         late_means.append(statistics.mean(ikis[-window:]))
 
     assert statistics.mean(late_means) > statistics.mean(early_means)
-    rising = sum(1 for early, late in zip(early_means, late_means) if late > early)
+    rising = sum(1 for early, late in zip(early_means, late_means, strict=True) if late > early)
     assert rising >= len(SEEDS) * 3 // 4
 
 
@@ -612,7 +612,7 @@ def test_warmup_makes_the_first_minute_slower(prose):
 
     assert statistics.mean(early_means) > statistics.mean(steady_means)
     slower = sum(
-        1 for early, steady in zip(early_means, steady_means) if early > steady
+        1 for early, steady in zip(early_means, steady_means, strict=True) if early > steady
     )
     assert slower >= len(SEEDS) // 2
 

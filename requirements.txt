@@ -1,17 +1,16 @@
-# Runtime dependencies. Lower bounds only: newer releases are expected to work,
-# and pip resolves a build appropriate to the interpreter on 3.10-3.14.
+# Runtime dependencies, aligned with pyproject.toml.
+# Supports Python 3.10-3.14.
 
 # timing_engine draws from np.random.Generator/PCG64.
-numpy>=1.24.0
+numpy>=1.24.0,<3
 
-# replay measures terminal cells and preserves Unicode grapheme boundaries.
-wcwidth>=0.3.0
+# replay and emit_common measure terminal cells and Unicode grapheme boundaries.
+wcwidth>=0.3.0,<2
 
-# Test and lint tools are NOT here: installing from this file should not put a
-# test runner in a runtime environment. See requirements-dev.txt, or
+# Test and lint tools are NOT here: see requirements-dev.txt, or
 # `pip install -e ".[dev]"`.
 
-# Optional emitter dependencies, used only by "python main.py --emit ...".
+# Optional emitter dependencies, used only by "typepyyy --emit ...".
 # The generator itself imports neither; uncomment only if you use --emit.
-# playwright>=1.40   # --emit docs; also run: playwright install chromium
-# pynput>=1.7        # --emit desktop
+# playwright>=1.40,<2   # --emit docs; also run: playwright install chromium
+# pynput>=1.8,<2        # --emit desktop

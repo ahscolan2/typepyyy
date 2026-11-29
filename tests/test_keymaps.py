@@ -12,9 +12,9 @@ whole module skips.
 
 import pytest
 
-pytest.importorskip("emit_common")
-docs = pytest.importorskip("docs_emitter")
-desktop = pytest.importorskip("desktop_emitter")
+pytest.importorskip("typepyyy.emit_common")
+docs = pytest.importorskip("typepyyy.docs_emitter")
+desktop = pytest.importorskip("typepyyy.desktop_emitter")
 
 
 def _keystroke(kind="key", char="a", index=0):

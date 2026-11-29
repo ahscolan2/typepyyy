@@ -11,9 +11,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-emit_common = pytest.importorskip("emit_common")
-docs_emitter = pytest.importorskip("docs_emitter")
-desktop_emitter = pytest.importorskip("desktop_emitter")
+emit_common = pytest.importorskip("typepyyy.emit_common")
+docs_emitter = pytest.importorskip("typepyyy.docs_emitter")
+desktop_emitter = pytest.importorskip("typepyyy.desktop_emitter")
 
 
 def _make_keystroke(index, char, keydown_ms, keyup_ms, kind="key"):

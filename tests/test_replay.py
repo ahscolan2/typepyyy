@@ -25,9 +25,9 @@ from itertools import groupby
 import pytest
 from wcwidth import wcswidth
 
-import main
-import replay
-from replay import (
+from typepyyy import main
+from typepyyy import replay
+from typepyyy.replay import (
     CURSOR,
     ELLIPSIS,
     display_char,
@@ -389,7 +389,7 @@ def test_unicode_tail_snapshot_keeps_combining_bases_and_deletes_one_codepoint()
     keys = record["keystrokes"]
     deletion = dict(keys[-1], kind="backspace", char=None, role="correction",
                     keydown_ms=keys[-1]["keyup_ms"] + 1)
-    record["keystrokes"] = keys + [deletion]
+    record["keystrokes"] = [*keys, deletion]
     moments = replay._moments(record, NO_PAUSES_MS, width=1)
     assert visible_tail(moments[-2]["text"], 1) == "…e\u0301|"
     assert visible_tail(moments[-1]["text"], 1) == "…e|"
@@ -656,11 +656,15 @@ def test_the_final_text_is_the_target_text(kwargs, full):
 @pytest.mark.parametrize("name", sorted(EDGE_CASES))
 def test_the_final_text_survives_every_edge_case(name):
     text = EDGE_CASES[name]
-    rendered = render(edge_case_record(name), full=True)
+    rec = edge_case_record(name)
+    rendered = render(rec, full=True)
     if not text:
         assert "(no keystrokes)" in rendered
         return
-    assert rendered.endswith(f"\nFinal text\n{'-' * 10}\n{text}\n")
+    expected_safe = replay.sanitize_terminal_text(text)
+    assert rendered.endswith(f"\nFinal text\n{'-' * 10}\n{expected_safe}\n")
+    raw = render(rec, full=True, sanitize_final=False)
+    assert raw.endswith(f"\nFinal text\n{'-' * 10}\n{text}\n")
 
 
 @pytest.mark.parametrize("name", sorted(EDGE_CASES))

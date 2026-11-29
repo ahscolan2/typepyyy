@@ -1,18 +1,15 @@
 """
-Project TypeTrace - Writing replay
+Project Typepyyy - Writing replay
 
 Renders a generated record as a readable account of the writing process:
 what the document looked like as it was being written, where the writer
 paused, what they mistyped, what they went back and rewrote, and where they
 stopped for the day.
-
-The JSON record is the machine-readable artifact. This is the one you read to
-see whether the generated process actually looks like someone writing.
 """
 
 import math
+from typing import Any, Optional
 import unicodedata
-from typing import Any, Dict, List, Optional
 
 from wcwidth import iter_graphemes, wcswidth
 
@@ -36,18 +33,6 @@ _CONTROL_DISPLAY = {
     "\u2029": "¶",  # PARAGRAPH SEPARATOR
 }
 
-# Everything in these categories either breaks the line, moves the cursor, or
-# opens an escape sequence when written to a terminal - U+000B and U+000C split
-# a line as surely as U+000A does, and U+001B would swallow the rest of the row.
-# The named glyphs above are the ones worth reading; anything else falls back to
-# the Unicode Control Pictures block, which has one printable glyph per C0 code.
-#
-# Cf matters as much as Cc here and is easy to miss, because a format character
-# is not a control character but is just as invisible: zero-width space, soft
-# hyphen, the bidi marks, word joiner and the byte order mark all occupy no
-# column. Left unmapped they make the DOCUMENT column silently narrower than the
-# character count says, which is exactly the kind of discrepancy this view exists
-# to expose.
 _INVISIBLE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 _CONTROL_PICTURES = 0x2400
 _SYMBOL_FOR_DELETE = "␡"
@@ -56,14 +41,11 @@ _UNKNOWN_CONTROL = "␦"
 
 
 def format_timestamp(ms: float) -> str:
-    """Elapsed time as a fixed-width, human-scaled string.
-
-    Session gaps can push a document across days, so the format widens rather
-    than rolling over silently at an hour.
-    """
-    total_seconds = ms / 1000.0
+    """Elapsed time as a fixed-width, human-scaled string."""
+    sign = "-" if ms < 0 else ""
+    total_seconds = abs(ms) / 1000.0
     whole = int(total_seconds)
-    milliseconds = int(round((total_seconds - whole) * 1000))
+    milliseconds = round((total_seconds - whole) * 1000)
     if milliseconds == 1000:
         whole += 1
         milliseconds = 0
@@ -73,10 +55,10 @@ def format_timestamp(ms: float) -> str:
     minutes, seconds = divmod(remainder, 60)
 
     if days:
-        return f"{days}d {hours:02d}:{minutes:02d}:{seconds:02d}"
+        return f"{sign}{days}d {hours:02d}:{minutes:02d}:{seconds:02d}"
     if hours:
-        return f"{hours}:{minutes:02d}:{seconds:02d}.{milliseconds:03d}"
-    return f"{minutes:02d}:{seconds:02d}.{milliseconds:03d}"
+        return f"{sign}{hours}:{minutes:02d}:{seconds:02d}.{milliseconds:03d}"
+    return f"{sign}{minutes:02d}:{seconds:02d}.{milliseconds:03d}"
 
 
 def format_duration(ms: float) -> str:
@@ -110,12 +92,29 @@ def display_char(char: Optional[str]) -> str:
     return char
 
 
-def visible_tail(text: str, width: int) -> str:
-    """The last `width` terminal cells of `text`, with the cursor marked.
+def sanitize_terminal_text(text: str, *, preserve_whitespace: bool = True) -> str:
+    """Replace terminal escape/control/BiDi characters with visible pictures.
 
-    Keep complete graphemes: a combining accent stays with its base and an
-    emoji sequence stays together. Controls retain their visible stand-ins.
+    When `preserve_whitespace` is True, LF (`\\n`) and Tab (`\\t`) are kept for
+    readable multi-line text while ANSI ESC, C0/C1 controls, BiDi overrides,
+    and Unicode line/paragraph separators are neutralized.
     """
+    out: list[str] = []
+    for cluster in iter_graphemes(text):
+        for index, ch in enumerate(cluster):
+            if preserve_whitespace and ch in ("\n", "\t"):
+                out.append(ch)
+            elif ch == "\u200d" and 0 < index < len(cluster) - 1:
+                out.append(ch)
+            elif unicodedata.category(ch) in _INVISIBLE_CATEGORIES:
+                out.append(display_char(ch))
+            else:
+                out.append(ch)
+    return "".join(out)
+
+
+def visible_tail(text: str, width: int) -> str:
+    """The last `width` terminal cells of `text`, with the cursor marked."""
     clusters = list(iter_graphemes(text))
     tail = []
     cells = 0
@@ -136,23 +135,26 @@ def _display_cluster(cluster: str) -> str:
         ch if ch == "\u200d" and 0 < index < len(cluster) - 1 else display_char(ch)
         for index, ch in enumerate(cluster)
     )
-    # A leading, unattached accent must not decorate the table's padding or
-    # ellipsis. A dotted circle gives it its own visible cell.
-    return "◌" + rendered if wcswidth(rendered) == 0 else rendered
+    # A leading, unattached combining mark must not decorate the table's
+    # padding or ellipsis, even when paired with a width-1 character later in
+    # the cluster (e.g. "\u0301\u200c").
+    if wcswidth(rendered) == 0 or (
+        rendered and unicodedata.category(rendered[0]).startswith("M")
+    ):
+        return "◌" + rendered
+    return rendered
 
 
 def _moments(
-    record: Dict[str, Any],
+    record: dict[str, Any],
     pause_threshold_ms: float,
     width: int = DEFAULT_WIDTH,
-) -> List[dict]:
+) -> list[dict]:
     """Merge intervals and keys, retaining only the visible document tail."""
     intervals = sorted(record.get("intervals", []), key=lambda item: item["start_ms"])
     interval_index = 0
-    moments: List[dict] = []
-    # Keep the editable buffer as graphemes. Updating only its final cluster
-    # avoids rebuilding the full document for every keystroke.
-    buffer: List[str] = []
+    moments: list[dict] = []
+    buffer: list[str] = []
 
     def snapshot() -> str:
         tail = []
@@ -161,7 +163,7 @@ def _moments(
             tail.append(cluster)
             cells += wcswidth(_display_cluster(cluster))
             if cells > width:
-                break  # One overflow cluster lets visible_tail mark clipping.
+                break
         return "".join(reversed(tail))
 
     def add_interval(interval: dict) -> None:
@@ -192,13 +194,15 @@ def _moments(
             interval_index += 1
 
         # Older records lack explicit intervals. Keep their pause estimate,
-        # but attach it to the pre-keystroke document like modern records.
+        # clamping the start timestamp to event["keydown_ms"] so rollovers
+        # cannot place an inferred pause after the next keydown.
         if "intervals" not in record and previous is not None:
             pause_ms = max(0.0, event["iki_ms"] - event["motor_iki_ms"])
             if pause_ms > 0.0:
+                is_gap = event["motor_iki_ms"] == 0.0 and pause_ms >= 60_000.0
                 add_interval({
-                    "kind": "pause",
-                    "start_ms": previous["keyup_ms"],
+                    "kind": "session_gap" if is_gap else "pause",
+                    "start_ms": min(previous["keyup_ms"], event["keydown_ms"]),
                     "duration_ms": pause_ms,
                 })
 
@@ -231,8 +235,6 @@ def _moments(
     return moments
 
 
-# Kinds where a run of identical keystrokes says nothing extra per line, and
-# folds into one line reporting how many there were.
 FOLDABLE_KINDS = {
     "typing": "run",
     "revision_delete": "revision_delete_run",
@@ -240,17 +242,10 @@ FOLDABLE_KINDS = {
 }
 
 
-def _collapse(moments: List[dict]) -> List[dict]:
-    """Fold consecutive keystrokes of the same routine kind into one line.
-
-    A keystroke-by-keystroke listing of an essay is thousands of lines and
-    unreadable, and a revision that deletes forty characters should not be
-    forty lines saying "delete back". Runs become one line reporting the count;
-    anything the writer actually decided - hesitating, mistyping, noticing it -
-    keeps its own line.
-    """
-    collapsed: List[dict] = []
-    run: List[dict] = []
+def _collapse(moments: list[dict]) -> list[dict]:
+    """Fold consecutive keystrokes of the same routine kind into one line."""
+    collapsed: list[dict] = []
+    run: list[dict] = []
 
     def flush() -> None:
         if not run:
@@ -302,36 +297,51 @@ def _describe(moment: dict) -> str:
     if kind == "session_gap":
         return f"STOP - {format_duration(moment['duration_ms'])} until the next session"
     if kind == "typing":
+        if moment.get("is_backspace"):
+            return "backspace"
         return f"type {display_char(moment['char'])!r}"
-    return kind
+    return sanitize_terminal_text(str(kind), preserve_whitespace=False)
 
 
 def render(
-    record: Dict[str, Any],
+    record: dict[str, Any],
     full: bool = False,
     width: int = DEFAULT_WIDTH,
     pause_threshold_ms: float = DEFAULT_PAUSE_THRESHOLD_MS,
+    *,
+    sanitize_final: bool = True,
 ) -> str:
     """Render `record` as a plain-text replay of the writing process.
 
     With `full`, every keystroke gets its own line. Otherwise runs of ordinary
     typing are collapsed and only the interesting moments are listed.
+    `sanitize_final` (default True) neutralizes terminal escape/control/BiDi
+    sequences in the trailing `Final text` block and metadata header.
     """
     if isinstance(width, bool) or not isinstance(width, int) or width < 0:
         raise ValueError("width must be a non-negative integer")
-    if not math.isfinite(pause_threshold_ms) or pause_threshold_ms < 0:
+    if (
+        isinstance(pause_threshold_ms, bool)
+        or not isinstance(pause_threshold_ms, (int, float))
+        or not math.isfinite(pause_threshold_ms)
+        or pause_threshold_ms < 0
+    ):
         raise ValueError("pause_threshold_ms must be finite and >= 0")
 
     stats = record["statistics"]
     meta = record["metadata"]
     target = record["target_text"]
+    safe_profile = sanitize_terminal_text(
+        str(meta["profile"]), preserve_whitespace=False
+    )
+    rendered_target = sanitize_terminal_text(target) if sanitize_final else target
 
     lines = [
-        "TypeTrace writing replay",
-        "=" * 24,
+        "Typepyyy writing replay",
+        "=" * 23,
         "",
         f"  characters : {meta['input_chars']}  ({meta['input_words']} words)",
-        f"  profile    : {meta['profile']}"
+        f"  profile    : {safe_profile}"
         + (f", seed {meta['seed']}" if meta.get("seed") is not None else ""),
         f"  elapsed    : {format_duration(stats['active_time_ms'])} writing"
         + (
@@ -342,7 +352,7 @@ def render(
         f"  speed      : {stats['wpm_active']:.1f} WPM",
         f"  keystrokes : {stats['keystrokes']}"
         f" ({stats['backspaces']} backspaces,"
-        f" {stats['typo_keystrokes']} typo events,"
+        f" {stats['typo_keystrokes']} typo keystrokes,"
         f" {stats['session_gaps']} session gaps)",
         "",
     ]
@@ -367,11 +377,11 @@ def render(
             lines.append("")
             continue
         document = visible_tail(moment["text"], width)
-        padding = " " * (width + 2 - wcswidth(document))
+        padding = " " * max(0, width + 2 - wcswidth(document))
         lines.append(
             f"  {format_timestamp(moment['at_ms']):>12}  "
             f"{document}{padding} {_describe(moment)}"
         )
 
-    lines.extend(["", "Final text", "-" * 10, target, ""])
+    lines.extend(["", "Final text", "-" * 10, rendered_target, ""])
     return "\n".join(lines)

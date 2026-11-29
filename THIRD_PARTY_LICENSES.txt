@@ -1,0 +1,102 @@
+THIRD-PARTY SOFTWARE LICENSES AND NOTICES FOR TYPEPYYY
+======================================================
+
+Typepyyy itself is licensed under the MIT License (see LICENSE).
+The standalone Windows binary distribution (`Typepyyy.exe`) bundles the
+following third-party open-source components. Their respective copyright and
+license terms are reproduced or referenced below.
+
+------------------------------------------------------------------------------
+1. pynput (GNU Lesser General Public License v3.0 — LGPL-3.0)
+------------------------------------------------------------------------------
+Upstream: https://github.com/moses-palmer/pynput
+License:  GNU Lesser General Public License v3.0 (LGPL-3.0-only)
+
+LGPL-3.0 Section 4 Compliance & Relinking Notice:
+`Typepyyy.exe` uses the unmodified `pynput` library for optional desktop
+keyboard input replay. In accordance with LGPL-3.0 Section 4(d):
+
+  - The complete Minimal Corresponding Source for Typepyyy — including all
+    Python source files (`src/typepyyy/`), `Typepyyy.spec`, `Typepyyy.manifest`,
+    `pyproject.toml`, and `build_exe.py` — is publicly available under the MIT
+    License at:
+        https://github.com/ahscolan2/typepyyy
+  - Any recipient may rebuild and relink `Typepyyy.exe` (either `--onefile` or
+    `--onedir`) against a modified version of `pynput` by installing their
+    modified `pynput` into a Windows Python 3.10+ virtual environment alongside
+    `python -m pip install -e ".[build]"` and running:
+        python build_exe.py --clean
+    (or `python build_exe.py --clean --onedir` to produce an unpacked directory
+    layout where individual library files can be replaced directly).
+  - Full texts of the GNU General Public License v3.0 and GNU Lesser General
+    Public License v3.0 are available at:
+        https://www.gnu.org/licenses/gpl-3.0.txt
+        https://www.gnu.org/licenses/lgpl-3.0.txt
+    and are included in the `pynput` wheel metadata distributed inside the build.
+
+GNU LESSER GENERAL PUBLIC LICENSE, Version 3, 29 June 2007 (Summary of Terms):
+Everyone is permitted to copy and distribute verbatim copies of this license
+document, but changing it is not allowed. This version of the GNU Lesser
+General Public License incorporates the terms and conditions of version 3 of
+the GNU General Public License, supplemented by the additional permissions in
+Sections 0-6 of LGPL-3.0. `pynput` is distributed WITHOUT ANY WARRANTY; without
+even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+PURPOSE.
+
+------------------------------------------------------------------------------
+2. Playwright for Python & Playwright Node.js Driver (Apache-2.0 / MIT)
+------------------------------------------------------------------------------
+Upstream: https://github.com/microsoft/playwright-python
+          https://github.com/microsoft/playwright
+Copyright (c) Microsoft Corporation.
+License:  Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+
+Playwright bundles a Node.js runtime (MIT License, Copyright OpenJS Foundation
+and Node.js contributors; see https://raw.githubusercontent.com/nodejs/node/main/LICENSE).
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+this file except in compliance with the License. Unless required by applicable
+law or agreed to in writing, software distributed under the License is
+distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
+either express or implied.
+
+------------------------------------------------------------------------------
+3. NumPy & OpenBLAS (BSD-3-Clause)
+------------------------------------------------------------------------------
+Upstream: https://numpy.org/
+Copyright (c) 2005-2026, NumPy Developers. All rights reserved.
+License:  BSD 3-Clause License
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+  1. Redistributions of source code must retain the above copyright notice,
+     this list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+  3. Neither the name of the NumPy Developers nor the names of any contributors
+     may be used to endorse or promote products derived from this software
+     without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED.
+
+------------------------------------------------------------------------------
+4. wcwidth (MIT License)
+------------------------------------------------------------------------------
+Upstream: https://github.com/jquast/wcwidth
+Copyright (c) 2014-2026 Jeff Quast.
+License:  MIT License
+
+------------------------------------------------------------------------------
+5. Python, Tcl/Tk, and PyInstaller Bootloader
+------------------------------------------------------------------------------
+- CPython: Python Software Foundation License Version 2 (PSF-2.0)
+  https://docs.python.org/3/license.html
+- Tcl/Tk: Tcl/Tk License (BSD-style)
+  https://www.tcl-lang.org/software/tcltk/license.html
+- PyInstaller Bootloader: GPL-2.0-or-later WITH Bootloader-exception
+  (https://pyinstaller.org/en/stable/license.html) — permits distribution of
+  bundled applications under any license.

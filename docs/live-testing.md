@@ -1,9 +1,8 @@
 # Live editor checks
 
 Google Docs in a normal, logged-in Chrome window on Windows 11 accepted both
-desktop replay samples. The user visually confirmed that the paragraph came
-out correctly. These runs exercised real typing, mistakes, Backspace corrections,
-punctuation, and pauses.
+desktop replay samples. The paragraph output was visually confirmed, exercising
+real typing, mistakes, Backspace corrections, punctuation, and pauses.
 
 | Sample | Settings | Recorded result |
 | --- | --- | --- |
@@ -14,26 +13,26 @@ The **Confirmed Google Docs** setup preserves the paragraph settings. Its exampl
 begins with two blank lines because the original test appended below the short
 sample. Selecting a setup does not replace the user's text.
 
-The **Slower writing** and **Writing with breaks** setups are variations for the
-user to try.
+The **Slower writing** and **Writing with breaks** setups are variations to tune
+in your editor.
 
 ## Packaged Windows app
 
-On September 9, 2026, the one-file Windows EXE was opened outside the source
-directory and exercised through its visible GUI. Preview generation and setup
-selection worked; selecting a setup preserved the existing text and loading an
-example required an explicit button click.
+The one-file Windows executable was verified outside the source directory
+through its visible GUI. Preview generation and setup selection worked;
+selecting a setup preserved the existing text and loading an example required
+an explicit button click.
 
 The **Quick editor check** typed the exact punctuation sample into a scratch
 Notepad document: 178 key events in 11.2 seconds. Esc stopped another run after
 125 events in 8.7 seconds, leaving a partial sentence. A subsequent run completed
-with the exact sample again. The saved file was read back and reopened in Notepad;
-the original, partial cancellation sample, and recovery sample persisted.
+with the exact sample again.
 
-The frozen self-check also verifies dependency imports, offline reconstruction,
-all GUI setups, and a Playwright driver round trip without a network request or
-browser launch. It runs from a temporary directory with Python absent from PATH.
+The frozen `--self-test` verifies dependency imports (`numpy`, `wcwidth`,
+`tkinter`, `pynput`, `playwright`), offline reconstruction, all GUI setups, and
+a Playwright driver round trip without a network request or browser launch. It
+runs in CI on `windows-latest` as part of every build.
 
-Automated browser login was rejected by Google in this environment. The verified
-route uses desktop replay into the user's normal browser. The direct browser
-backend and Microsoft Word have not been verified live.
+Automated browser login was rejected by Google in the tested environment. The
+verified route uses desktop replay into a normal browser window. The direct
+browser backend and Microsoft Word have not been verified live.

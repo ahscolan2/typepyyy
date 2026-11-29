@@ -11,16 +11,17 @@ every statistic derivable from the script and keystroke lists that the record
 also ships.
 """
 
+from itertools import pairwise
 import json
 import math
 
 import pytest
 
-import macro_scripter as ms
-import pipeline
-import timing_engine as te
-from macro_scripter import MacroScripter, ScriptEvent
-from pipeline import (
+from typepyyy import macro_scripter as ms
+from typepyyy import pipeline
+from typepyyy import timing_engine as te
+from typepyyy.macro_scripter import MacroScripter, ScriptEvent
+from typepyyy.pipeline import (
     KIND_BACKSPACE,
     KIND_KEY,
     Timeline,
@@ -31,7 +32,7 @@ from pipeline import (
     script_key_sequence,
     summarize,
 )
-from timing_engine import BACKSPACE, TimingEngine
+from typepyyy.timing_engine import BACKSPACE, TimingEngine
 
 from conftest import EDGE_CASES
 
@@ -155,7 +156,7 @@ def test_first_keystroke_has_no_interval(record):
 
 def test_flight_is_negative_exactly_when_the_keys_overlap(long_prose):
     _script, timeline = make_timeline(long_prose, seed=8)
-    for previous, event in zip(timeline.events, timeline.events[1:]):
+    for previous, event in pairwise(timeline.events):
         overlapped = event.keydown_ms < previous.keyup_ms
         assert (event.flight_ms < 0.0) is overlapped
         assert event.flight_ms == pytest.approx(
@@ -343,7 +344,7 @@ def test_a_key_is_not_held_down_across_a_thinking_pause(long_prose):
 def test_the_keystroke_after_a_silence_never_overlaps_the_one_before(long_prose):
     record = generate(long_prose, seed=11, session_chars=SHORT_SESSION)
     events = record["keystrokes"]
-    for previous, event in zip(events, events[1:]):
+    for _previous, event in pairwise(events):
         silence = event["iki_ms"] - event["motor_iki_ms"]
         if silence > 1.0 or event["motor_iki_ms"] == 0.0:
             assert event["flight_ms"] >= 0.0, (
@@ -702,17 +703,21 @@ def test_backspace_events_carry_no_character(gappy_record):
 def test_script_key_sequence_expands_deletes():
     script = [
         ScriptEvent(ms.OP_TYPE, char="a"),
+        ScriptEvent(ms.OP_TYPE, char="b"),
+        ScriptEvent(ms.OP_TYPE, char="c"),
         ScriptEvent(ms.OP_PAUSE, duration_ms=10.0),
         ScriptEvent(ms.OP_DELETE, count=3),
-        ScriptEvent(ms.OP_TYPE, char="b"),
+        ScriptEvent(ms.OP_TYPE, char="d"),
     ]
-    assert script_key_sequence(script) == ["a", BACKSPACE, BACKSPACE, BACKSPACE, "b"]
+    assert script_key_sequence(script) == [
+        "a", "b", "c", BACKSPACE, BACKSPACE, BACKSPACE, "d"
+    ]
 
 
 def test_reconstruct_ignores_a_backspace_on_an_empty_buffer():
     # reconstruct is a description of what the keystrokes do, not a validator;
     # replay() is where a malformed script is rejected.
-    from pipeline import KeyEvent
+    from typepyyy.pipeline import KeyEvent
 
     event = KeyEvent(
         index=0, kind=KIND_BACKSPACE, char=None, keydown_ms=0.0, keyup_ms=1.0,
