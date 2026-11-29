@@ -1,0 +1,13 @@
+include LICENSE
+include THIRD_PARTY_LICENSES.txt
+include README.md
+include requirements.txt
+include requirements-dev.txt
+include Typepyyy.spec
+include Typepyyy.manifest
+include build_exe.py
+include main.py
+include gui.py
+include benchmark.py
+recursive-include docs *.md
+recursive-include tests *.py

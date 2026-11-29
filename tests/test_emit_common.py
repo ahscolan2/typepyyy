@@ -11,7 +11,7 @@ not on disk.
 
 import pytest
 
-emit_common = pytest.importorskip("emit_common")
+emit_common = pytest.importorskip("typepyyy.emit_common")
 
 
 def _keystroke(index, keydown_ms, keyup_ms, kind="key", char="a"):

@@ -1,5 +1,5 @@
 """
-Project TypeTrace - Macro Scripter
+Project Typepyyy - Macro Scripter
 
 Generates the high-level writing process: bursts of fluent typing separated by
 pauses, typos that get corrected, revisions that delete and retype, and gaps
@@ -13,11 +13,13 @@ Based on Chenoweth & Hayes (P-bursts and R-bursts) and Leijten & Van Waes
 (revision behaviour).
 """
 
+from dataclasses import dataclass
 import math
 import random
+from typing import Optional
 import unicodedata
-from dataclasses import dataclass
-from typing import Dict, List, Optional
+
+from typepyyy.timing_engine import validate_seed
 
 # Operation names.
 OP_TYPE = "TYPE"
@@ -39,41 +41,22 @@ R_BURST_RANGE = (3, 7)
 R_BURST_PROBABILITY = 0.20
 
 # Probability, rolled at each completed sentence, that the writer deletes the
-# whole sentence back and retypes it verbatim. This is the sentence/paragraph
-# scale of revision that the R-burst below does not cover: the deletion is
-# measured from the sentence's start, so it reaches back across the boundary
-# of the burst that produced it, and across a paragraph break when the
-# sentence trails one. The retype emits the identical characters from the
-# target text, so the replay invariant holds by construction. 0 disables it.
-#
-# 0.08 is a model choice, not a literature figure: the sources behind the
-# other constants do not pin down a sentence-scale revision rate, and this is
-# picked small enough that roughly one sentence in twelve is reworked.
+# whole sentence back and retypes it verbatim.
 STRUCTURAL_REVISION_RATE = 0.08
 
 # When a structural revision fires and the previous sentence was the trailing
 # sentence of the paragraph before this one, the chance the writer reaches
-# back over the paragraph break to rework that sentence instead. Model choice.
+# back over the paragraph break to rework that sentence instead.
 STRUCTURAL_BACK_ACROSS_PARAGRAPH = 0.3
 
 # Lognormal pause parameters (mu, sigma) on log-milliseconds. Medians are
-# exp(mu): 90ms, 181ms, 493ms, 1097ms respectively. Verified in
-# tests/test_macro_scripter.py::test_pause_medians.
+# exp(mu): 90ms, 181ms, 493ms, 1097ms respectively.
 PAUSE_WORD = (4.5, 0.4)
 PAUSE_CLAUSE = (5.2, 0.5)
 PAUSE_SENTENCE = (6.2, 0.6)
 PAUSE_PARAGRAPH = (7.0, 0.7)
 
 # How often a syntactic boundary inside a burst actually becomes a PAUSE op.
-# Plain word boundaries are absent from the table and never pause: hesitation
-# between words already lives in the inter-key variance of the timing engine,
-# and pausing after nearly every word produced one pause every couple of
-# seconds of output. Sentence boundaries pause sometimes, clause boundaries
-# less often, and a paragraph break always pauses. Burst-end pauses are a
-# separate mechanism (the P-burst/R-burst structure of Chenoweth & Hayes) and
-# are unaffected. The probabilities are model choices, not literature figures:
-# the sources fix the burst structure and the pause magnitudes, but say
-# nothing about how often a boundary turns into a measurable pause.
 BOUNDARY_PAUSE_PROBABILITIES = {
     "clause": 0.2,
     "sentence": 0.4,
@@ -81,11 +64,7 @@ BOUNDARY_PAUSE_PROBABILITIES = {
 }
 
 # Hard ceiling on any single recorded silence - thinking pause or session
-# gap - in milliseconds. The product rule is that no fifteen-minute-plus
-# silence appears in a record. The session-gap table below is expressed in
-# minutes and drawn entirely below this ceiling, so the clamp is a guard
-# rather than the thing that decides the value. The lognormal pause sampler
-# reaches the ceiling only in its far tail.
+# gap - in milliseconds (15 minutes).
 MAX_SILENCE_MS = 900_000.0
 
 # Reaction time before noticing and fixing a typo, ms.
@@ -96,45 +75,19 @@ REVISION_PAUSE_RANGE = (400.0, 1500.0)
 
 TYPO_RATE = 0.03
 
-# Which repertoire of typing errors _maybe fires when the typo budget rolls.
-# "neighbor" is the original single-character neighbour-key substitution.
-# "rich" adds error_models' cognitive kinds - exchange, stutter, anticipation,
-# perseveration - splitting the same TYPO_RATE budget across whichever kinds
-# are physically applicable at each position. The default stays "neighbor"
-# and, with it, the generated script for a given seed stays byte-identical to
-# what it was before "rich" existed.
 TYPO_MODELS = ("neighbor", "rich")
 TYPO_MODEL_DEFAULT = "neighbor"
 
-# The kind name the counter below uses for a plain neighbour-key slip, next
-# to error_models' KIND_* names for the cognitive kinds.
 KIND_NEIGHBOR = "neighbor"
 
 # Fraction of a completed R-burst that gets deleted and retyped.
-#
-# With R_BURST_PROBABILITY at the cited 0.20, this burst-local revision alone
-# yields a deletion ratio of roughly 0.09; STRUCTURAL_REVISION_RATE adds the
-# sentence-scale deletion on top, bringing the combined ratio into the
-# 0.10-0.30 range reported for real composition. Raising r_burst_probability
-# higher is not the way to get there: burst-local deletion is mechanically
-# capped by the burst it revises.
 REVISION_FRACTION_RANGE = (0.4, 1.0)
 
-# A writing session runs 20-90 minutes. Converted to characters using a nominal
-# composition rate, since this module works in characters rather than time.
+# A writing session runs 20-90 minutes at nominal composition rate.
 SESSION_MINUTES_RANGE = (20.0, 90.0)
 NOMINAL_COMPOSITION_CPM = 160.0
 
-# Gaps between sessions, in minutes. A break long enough that the typist's
-# rhythm and digraph context do not carry over, but still inside the fifteen
-# minute ceiling on any recorded silence: getting up, making coffee, taking a
-# call. The weights lean short, because most interruptions are.
-#
-# An earlier revision drew 0.5-48 hours here and let MAX_SILENCE_MS clamp the
-# result. Every gap then came out at exactly 900000.0 ms, which is a constant
-# rather than a distribution and is trivially learnable by anything trained on
-# these records. The table is now written in the units it is actually sampled
-# in, so what the record contains is what this table says.
+# Gaps between sessions, in minutes.
 SESSION_GAP_MINUTES = (3.0, 5.0, 8.0, 11.0, 13.0)
 SESSION_GAP_WEIGHTS = (0.22, 0.28, 0.24, 0.16, 0.10)
 
@@ -142,7 +95,7 @@ SENTENCE_ENDERS = frozenset(".!?")
 CLAUSE_ENDERS = frozenset(",;:")
 
 # Physically adjacent keys on a QWERTY board, used for substitution typos.
-NEIGHBOR_KEYS: Dict[str, List[str]] = {
+NEIGHBOR_KEYS: dict[str, list[str]] = {
     'q': ['w', 'a', 's'],
     'w': ['q', 'e', 'a', 's', 'd'],
     'e': ['w', 'r', 's', 'd', 'f'],
@@ -170,6 +123,22 @@ NEIGHBOR_KEYS: Dict[str, List[str]] = {
     'n': ['b', 'h', 'j', 'm'],
     'm': ['n', 'j', 'k'],
 }
+
+# Punctuation neighbors that change glyph when Shift is held (e.g. Shift+';' -> ':').
+_SHIFTED_NEIGHBORS: dict[str, str] = {
+    ";": ":",
+}
+
+
+def _validate_probability(value: object, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not 0.0 <= value <= 1.0
+    ):
+        raise ValueError(f"{name} must be in [0, 1], got {value}")
+    return float(value)
 
 
 @dataclass
@@ -224,13 +193,9 @@ def validate_script_event(event: ScriptEvent) -> None:
         raise ValueError(f"unknown script op {event.op!r}")
 
 
-def replay(events: List[ScriptEvent]) -> str:
-    """Apply the script to an empty buffer and return the resulting text.
-
-    This is the ground truth for what a script produces. DELETE is a backspace
-    at the end of the buffer, matching how the events are emitted.
-    """
-    buffer: List[str] = []
+def replay(events: list[ScriptEvent]) -> str:
+    """Apply the script to an empty buffer and return the resulting text."""
+    buffer: list[str] = []
     for event in events:
         validate_script_event(event)
         if event.op == OP_TYPE:
@@ -246,21 +211,14 @@ def replay(events: List[ScriptEvent]) -> str:
 
 
 def _is_newline(ch: str) -> bool:
-    return ch in ("\n", "\r", " ", " ")
+    return ch in ("\n", "\r", "\u2028", "\u2029")
 
 
-def tokenize(text: str) -> List[str]:
-    """Split into word tokens and individual whitespace characters.
-
-    Whitespace is emitted one character at a time so each space, tab and
-    newline becomes its own keystroke. Every other run of non-space characters
-    is one word token. Concatenating the result reproduces the input exactly.
-    """
-    tokens: List[str] = []
-    current: List[str] = []
+def tokenize(text: str) -> list[str]:
+    """Split into word tokens and individual whitespace characters."""
+    tokens: list[str] = []
+    current: list[str] = []
     for ch in text:
-        # str.isspace() is true for unicode separators too, which is what we
-        # want - they are all single keystrokes or pasted whitespace.
         if ch.isspace():
             if current:
                 tokens.append("".join(current))
@@ -274,11 +232,7 @@ def tokenize(text: str) -> List[str]:
 
 
 class MacroScripter:
-    """Generates a writing-process script for a target text.
-
-    Owns its own Random instance, so two scripters with the same seed produce
-    identical scripts regardless of any other use of randomness in the process.
-    """
+    """Generates a writing-process script for a target text."""
 
     def __init__(
         self,
@@ -289,21 +243,18 @@ class MacroScripter:
         structural_revision_rate: float = STRUCTURAL_REVISION_RATE,
         typo_model: str = TYPO_MODEL_DEFAULT,
     ):
-        if not 0.0 <= typo_rate <= 1.0:
-            raise ValueError(f"typo_rate must be in [0, 1], got {typo_rate}")
+        seed = validate_seed(seed)
+        typo_rate = _validate_probability(typo_rate, "typo_rate")
         if typo_model not in TYPO_MODELS:
             raise ValueError(
                 f"typo_model must be one of {TYPO_MODELS}, got {typo_model!r}"
             )
-        if not 0.0 <= r_burst_probability <= 1.0:
-            raise ValueError(
-                f"r_burst_probability must be in [0, 1], got {r_burst_probability}"
-            )
-        if not 0.0 <= structural_revision_rate <= 1.0:
-            raise ValueError(
-                "structural_revision_rate must be in [0, 1], got "
-                f"{structural_revision_rate}"
-            )
+        r_burst_probability = _validate_probability(
+            r_burst_probability, "r_burst_probability"
+        )
+        structural_revision_rate = _validate_probability(
+            structural_revision_rate, "structural_revision_rate"
+        )
         if session_chars is not None and (
             isinstance(session_chars, bool)
             or not isinstance(session_chars, int)
@@ -319,16 +270,10 @@ class MacroScripter:
         self.structural_revision_rate = structural_revision_rate
         self.session_chars = session_chars
         self.typo_model = typo_model
-        # What each fired error was, by kind name, filled in as generate_script
-        # runs. Not part of the record - the schema does not change - but a
-        # test or a curious caller can read the mix off the scripter directly.
-        self.error_kinds: Dict[str, int] = {}
-        # The rich model draws its candidates from error_models, which imports
-        # this module for the ScriptEvent vocabulary - so the import back must
-        # be lazy, exactly like main.py's emitter imports, or the two modules
-        # would form a cycle at load time.
+        self.error_kinds: dict[str, int] = {}
         if typo_model == "rich":
-            import error_models
+            from typepyyy import error_models
+
             self._error_models = error_models
         else:
             self._error_models = None
@@ -351,6 +296,12 @@ class MacroScripter:
         minutes = self._rng.uniform(*SESSION_MINUTES_RANGE)
         return int(minutes * NOMINAL_COMPOSITION_CPM)
 
+    @staticmethod
+    def _apply_shift_to_neighbor(char: str, typo: str) -> str:
+        if char.isupper():
+            return _SHIFTED_NEIGHBORS.get(typo, typo.upper())
+        return typo
+
     def _maybe_typo(self, char: str) -> Optional[str]:
         """Return a neighbour-key substitution for `char`, or None."""
         if self._rng.random() >= self.typo_rate:
@@ -358,27 +309,13 @@ class MacroScripter:
         neighbors = NEIGHBOR_KEYS.get(char.lower())
         if not neighbors:
             return None
-        typo = self._rng.choice(neighbors)
-        if char.isupper():
-            typo = typo.upper()
-        # A "typo" identical to the intended character is not a typo. It cannot
-        # happen with the current table, but the guard keeps the invariant
-        # explicit if the table is ever edited.
+        typo = self._apply_shift_to_neighbor(char, self._rng.choice(neighbors))
         if typo == char:
             return None
         return typo
 
     def _rich_error(self, text: str, index: int):
-        """One planned error at `text[index]` under the rich model, or None.
-
-        Spends the same budget as _maybe_typo - a single Bernoulli(typo_rate)
-        roll per position - and on a hit chooses uniformly among everything
-        physically applicable there: the cognitive kinds from
-        error_models.candidate_edits plus the plain neighbour-key slip. A
-        position where nothing applies (whitespace, punctuation, an isolated
-        letter) consumes the roll and produces nothing, exactly as the
-        neighbour model consumes its roll on a character with no neighbours.
-        """
+        """One planned error at `text[index]` under the rich model, or None."""
         if self._rng.random() >= self.typo_rate:
             return None
         em = self._error_models
@@ -390,15 +327,15 @@ class MacroScripter:
             return None
         choice = self._rng.choice(options)
         if choice == KIND_NEIGHBOR:
-            typo = self._rng.choice(NEIGHBOR_KEYS[char.lower()])
-            if char.isupper():
-                typo = typo.upper()
+            typo = self._apply_shift_to_neighbor(
+                char, self._rng.choice(NEIGHBOR_KEYS[char.lower()])
+            )
             if typo == char:
                 return None
             choice = em.ErrorEdit(KIND_NEIGHBOR, index, char, typo)
         return choice
 
-    def _burst_limit(self) -> tuple:
+    def _burst_limit(self) -> tuple[int, bool]:
         """Return (word_limit, is_revision_burst) for the next burst."""
         if self._rng.random() < self.r_burst_probability:
             return self._rng.randint(*R_BURST_RANGE), True
@@ -409,7 +346,6 @@ class MacroScripter:
         """Classify the pause that should follow a word token."""
         if not token:
             return "word"
-        # Trailing punctuation may be followed by a quote or bracket.
         for ch in reversed(token):
             if ch in SENTENCE_ENDERS:
                 return "sentence"
@@ -417,25 +353,20 @@ class MacroScripter:
                 return "clause"
             category = unicodedata.category(ch)
             # Skip closing punctuation and quotes to find the real terminator.
-            if category in ("Pe", "Pf", "Po") and ch in "\"')]}’”":
+            if category in ("Pe", "Pf", "Po") and ch in "\"')]}'\u2019\u201d":
                 continue
             break
         return "word"
 
     @staticmethod
-    def _paragraph_trailing(text: str, sentence_start: int, next_start: int) -> bool:
-        """True if the sentence at `sentence_start` trails its paragraph.
-
-        Everything between two consecutive sentence starts is whitespace by
-        construction, so a blank line in that span can only mean the earlier
-        sentence ended its paragraph.
-        """
-        between = text[sentence_start:next_start].replace("\r", "")
-        return "\n\n" in between
+    def _paragraph_trailing(text: str, prev_end: int, next_start: int) -> bool:
+        """True if the whitespace gap `[prev_end, next_start)` holds a paragraph break."""
+        between = text[prev_end:next_start].replace("\r\n", "\n").replace("\r", "\n")
+        return "\n\n" in between or "\u2029" in between
 
     # -- script construction -------------------------------------------------
 
-    def generate_script(self, text: str) -> List[ScriptEvent]:
+    def generate_script(self, text: str) -> list[ScriptEvent]:
         """Build the full writing-process script for `text`.
 
         Guarantees `replay(result) == text`.
@@ -443,7 +374,7 @@ class MacroScripter:
         if not isinstance(text, str):
             raise TypeError(f"text must be str, got {type(text).__name__}")
         self.error_kinds.clear()
-        events: List[ScriptEvent] = []
+        events: list[ScriptEvent] = []
         if not text:
             return events
 
@@ -455,25 +386,69 @@ class MacroScripter:
         session_limit = self.session_chars or self._next_session_length()
         chars_this_session = 0
 
-        # Characters of the target text committed so far, used to bound how far
-        # a revision may delete back.
         committed = 0
-        # Where the current burst started, in committed characters.
         burst_start = 0
 
         pending_context: Optional[str] = None
+        newlines_since_word = 0
 
-        # Offsets where each sentence in the target text began, so a
-        # structural revision can delete one back whole rather than stopping
-        # at the burst boundary.
-        sentence_starts: List[int] = []
+        # Track completed sentence spans (start, end) within the current
+        # session so structural revisions stay inside the current session and
+        # _paragraph_trailing inspects only inter-sentence whitespace.
+        sentence_spans: list[tuple[int, int]] = []
+        current_sentence_start: Optional[int] = None
         sentence_opens = True
 
-        for token in tokens:
-            is_whitespace = token.isspace()
+        token_index = 0
+        while token_index < len(tokens):
+            piece = tokens[token_index]
+            is_whitespace = piece.isspace()
 
-            # Check before typing the token, including the final one. A gap
-            # therefore always has work after it and never splits a word.
+            if is_whitespace:
+                # Treat CRLF as one indivisible logical newline so pauses and
+                # session gaps never split \r from \n.
+                is_crlf = (
+                    piece == "\r"
+                    and token_index + 1 < len(tokens)
+                    and tokens[token_index + 1] == "\n"
+                )
+                unit_chars = ("\r", "\n") if is_crlf else (piece,)
+                unit_is_newline = is_crlf or _is_newline(piece)
+
+                if unit_is_newline:
+                    newlines_since_word += 1
+
+                if pending_context is not None:
+                    context = pending_context
+                    pending_context = None
+                elif unit_is_newline and (newlines_since_word >= 2 or piece == "\u2029"):
+                    context = "paragraph"
+                else:
+                    context = "word"
+
+                if unit_is_newline and (newlines_since_word == 2 or piece == "\u2029"):
+                    # A blank line ends any unpunctuated heading/line above it.
+                    sentence_opens = True
+
+                if self._rng.random() < BOUNDARY_PAUSE_PROBABILITIES.get(
+                    context, 0.0
+                ):
+                    events.append(
+                        ScriptEvent(
+                            OP_PAUSE, duration_ms=self._pause_ms(context)
+                        )
+                    )
+
+                for ch in unit_chars:
+                    events.append(ScriptEvent(OP_TYPE, char=ch))
+                    committed += 1
+                    chars_this_session += 1
+
+                token_index += 2 if is_crlf else 1
+                continue
+
+            # Word token. Check session boundaries before starting a word so a
+            # session gap never fires before trailing whitespace or splits CRLF.
             if chars_this_session >= session_limit:
                 events.append(
                     ScriptEvent(
@@ -484,40 +459,20 @@ class MacroScripter:
                 chars_this_session = 0
                 session_limit = self.session_chars or self._next_session_length()
                 pending_context = None
-                # Returning to the document restarts the burst.
                 burst_limit, is_r_burst = self._burst_limit()
                 words_in_burst = 0
                 burst_start = committed
+                # Structural revisions cannot reach back across a session gap.
+                sentence_spans.clear()
+                current_sentence_start = None
+                sentence_opens = True
 
-            if is_whitespace:
-                context = pending_context or (
-                    "paragraph" if _is_newline(token) else "word"
-                )
-                # A boundary becomes a thinking pause only sometimes; plain
-                # word boundaries (probability 0) never do.
-                if self._rng.random() < BOUNDARY_PAUSE_PROBABILITIES.get(
-                    context, 0.0
-                ):
-                    events.append(
-                        ScriptEvent(
-                            OP_PAUSE, duration_ms=self._pause_ms(context)
-                        )
-                    )
-                events.append(ScriptEvent(OP_TYPE, char=token))
-                committed += 1
-                chars_this_session += 1
-                pending_context = None
-                continue
+            newlines_since_word = 0
 
-            # Word token. The first word token of a sentence fixes where that
-            # sentence began, before any revision at the burst boundary can
-            # move the burst start.
             if sentence_opens:
-                sentence_starts.append(committed)
+                current_sentence_start = committed
                 sentence_opens = False
 
-            # If the burst is finished, pause and start a new one -
-            # possibly revising what was just written first.
             if words_in_burst >= burst_limit:
                 if is_r_burst and committed > burst_start:
                     events.extend(self._revise(text, burst_start, committed))
@@ -528,20 +483,13 @@ class MacroScripter:
                 words_in_burst = 0
                 burst_start = committed
 
-            # Characters an error at an earlier position already produced -
-            # the second half of an exchange - and which therefore must not be
-            # typed (or rolled for) again. Always 0 under the neighbour model.
             consumed_by_error = 0
-            for char in token:
+            for char in piece:
                 if consumed_by_error:
                     consumed_by_error -= 1
                     continue
 
                 if self.typo_model == "rich":
-                    # `committed` is the absolute offset of this character in
-                    # `text` - the revision machinery already relies on that -
-                    # so the error model sees real surrounding context, not
-                    # just the token.
                     edit = self._rich_error(text, committed)
                     if edit is not None:
                         events.extend(
@@ -590,35 +538,34 @@ class MacroScripter:
                 chars_this_session += 1
 
             words_in_burst += 1
-            pending_context = self._context_after(token)
+            pending_context = self._context_after(piece)
             if pending_context == "sentence":
+                if current_sentence_start is not None:
+                    sentence_spans.append((current_sentence_start, committed))
                 sentence_opens = True
 
-            # A completed sentence is eligible for a structural revision:
-            # delete it back whole - across the burst boundary, and sometimes
-            # across a paragraph break when the previous sentence trailed one -
-            # and retype it verbatim. The rate check comes first so a disabled
-            # rate consumes no randomness and the stream above is undisturbed.
             if (
                 pending_context == "sentence"
                 and self.structural_revision_rate > 0.0
-                and committed > sentence_starts[-1]
+                and sentence_spans
+                and committed > sentence_spans[-1][0]
                 and self._rng.random() < self.structural_revision_rate
             ):
-                span_start = sentence_starts[-1]
-                if (
-                    len(sentence_starts) > 1
-                    and self._paragraph_trailing(
-                        text, sentence_starts[-2], sentence_starts[-1]
-                    )
-                    and self._rng.random() < STRUCTURAL_BACK_ACROSS_PARAGRAPH
-                ):
-                    span_start = sentence_starts[-2]
+                curr_start, _curr_end = sentence_spans[-1]
+                span_start = curr_start
+                if len(sentence_spans) > 1:
+                    prev_start, prev_end = sentence_spans[-2]
+                    if (
+                        self._paragraph_trailing(text, prev_end, curr_start)
+                        and self._rng.random() < STRUCTURAL_BACK_ACROSS_PARAGRAPH
+                    ):
+                        span_start = prev_start
                 events.extend(self._revise(text, span_start, committed, 1.0))
-                # The retype is its own burst of work; the meter restarts.
                 burst_limit, is_r_burst = self._burst_limit()
                 words_in_burst = 0
                 burst_start = committed
+
+            token_index += 1
 
         return events
 
@@ -626,11 +573,7 @@ class MacroScripter:
         minutes = self._rng.choices(
             SESSION_GAP_MINUTES, weights=SESSION_GAP_WEIGHTS
         )[0]
-        # Jitter so gaps are not all exactly round numbers of minutes.
         minutes *= self._rng.uniform(0.85, 1.15)
-        # The table tops out at 13 minutes and the jitter at +15%, so this is
-        # a guard on the product rule rather than the thing that sets the
-        # value: gaps keep their spread instead of piling up on the ceiling.
         return min(minutes * 60_000.0, MAX_SILENCE_MS)
 
     def _revise(
@@ -639,30 +582,21 @@ class MacroScripter:
         span_start: int,
         committed: int,
         fraction: Optional[float] = None,
-    ) -> List[ScriptEvent]:
-        """Delete back over a span of the target text and retype it verbatim.
-
-        For an R-burst `span_start` is where the burst began and the deleted
-        fraction is sampled from REVISION_FRACTION_RANGE; for a structural
-        revision `span_start` is where the sentence began and the whole
-        sentence goes (fraction 1.0), which may lie several bursts - or one
-        paragraph break - before the current position. Either way the deleted
-        span is retyped verbatim from the target text, so the buffer ends
-        where it started and the replay invariant holds.
-        """
+    ) -> list[ScriptEvent]:
+        """Delete back over a span of the target text and retype it verbatim."""
         span = committed - span_start
         if span <= 0:
             return []
 
         if fraction is None:
             fraction = self._rng.uniform(*REVISION_FRACTION_RANGE)
-        delete_count = max(1, min(span, int(round(span * fraction))))
+        delete_count = max(1, min(span, round(span * fraction)))
 
         retyped = text[committed - delete_count:committed]
         if not retyped:
             return []
 
-        events: List[ScriptEvent] = [
+        events: list[ScriptEvent] = [
             ScriptEvent(
                 OP_PAUSE,
                 duration_ms=self._rng.uniform(*REVISION_PAUSE_RANGE),
@@ -683,7 +617,7 @@ class MacroScripter:
         )
         return events
 
-    def verify_script(self, text: str, events: List[ScriptEvent]) -> bool:
+    def verify_script(self, text: str, events: list[ScriptEvent]) -> bool:
         """True if replaying `events` reproduces `text` exactly."""
         try:
             return replay(events) == text

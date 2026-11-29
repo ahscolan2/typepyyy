@@ -25,8 +25,8 @@ import statistics
 
 import pytest
 
-import macro_scripter as ms
-from error_models import (
+from typepyyy import macro_scripter as ms
+from typepyyy.error_models import (
     ANTICIPATION_DISTANCES,
     CONFUSION_SETS,
     CONFUSIONS,
@@ -43,7 +43,7 @@ from error_models import (
     Substitution,
     is_suffix_edit,
 )
-from macro_scripter import replay
+from typepyyy.macro_scripter import replay
 
 from conftest import EDGE_CASES
 
@@ -865,7 +865,7 @@ def test_the_replacement_takes_the_case_of_the_word_it_replaces(text, expected):
 
 def test_a_single_upper_case_letter_is_not_treated_as_shouting():
     # len(source) > 1 guards the all-caps branch, so "A" keeps title case.
-    text, substitution = SemanticSubstitution(seed=1).maybe_substitute("To the point")
+    _text, substitution = SemanticSubstitution(seed=1).maybe_substitute("To the point")
     assert substitution.original == "To"
     assert substitution.replacement == "Too"
 

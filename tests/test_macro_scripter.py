@@ -13,8 +13,8 @@ import statistics
 
 import pytest
 
-import macro_scripter as ms
-from macro_scripter import (
+from typepyyy import macro_scripter as ms
+from typepyyy.macro_scripter import (
     MacroScripter,
     ScriptEvent,
     replay,

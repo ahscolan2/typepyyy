@@ -2,12 +2,12 @@
 
 import pytest
 
-import macro_scripter as ms
-import replay
-from error_models import SemanticSubstitution
-from macro_scripter import MacroScripter, ScriptEvent
-from pipeline import build_timeline
-from timing_engine import KeyTiming, TimingEngine
+from typepyyy import macro_scripter as ms
+from typepyyy import replay
+from typepyyy.error_models import SemanticSubstitution
+from typepyyy.macro_scripter import MacroScripter, ScriptEvent
+from typepyyy.pipeline import build_timeline
+from typepyyy.timing_engine import KeyTiming, TimingEngine
 
 
 class FixedEngine:

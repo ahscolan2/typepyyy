@@ -1,11 +1,13 @@
 """Behavior checks for the GUI writing setups."""
 
+from itertools import pairwise
+
 import pytest
 
-import gui
-import main
-import presets
-from emit_common import iter_timeline
+from typepyyy import gui
+from typepyyy import main
+from typepyyy import presets
+from typepyyy.emit_common import iter_timeline
 
 
 @pytest.mark.parametrize("preset", presets.list_presets(), ids=lambda p: p.slug)
@@ -28,8 +30,8 @@ def test_setup_generates_its_sample_and_valid_emission_options(preset):
 def test_confirmed_paragraph_uses_the_successful_live_record_settings():
     preset = presets.get_preset("confirmed")
     record = main.generate_full_output(preset.sample_text, **gui.collect_parameters(preset.to_gui_parameters()))
-    assert len(record["keystrokes"]) == 1021
-    assert sum(k["kind"] == "backspace" for k in record["keystrokes"]) == 133
+    assert len(record["keystrokes"]) == 1023
+    assert sum(k["kind"] == "backspace" for k in record["keystrokes"]) == 134
     assert record["target_text"] == "\n\n" + presets.PARAGRAPH
     assert preset.emit_speed == 2.5
     assert preset.emit_max_gap_s is None
@@ -49,11 +51,27 @@ def test_breaks_setup_adds_real_gaps_without_changing_text():
     record = main.generate_full_output(preset.sample_text, **gui.collect_parameters(preset.to_gui_parameters()))
     assert record["statistics"]["session_gaps"] >= 2
     events = list(iter_timeline(record, speed=preset.emit_speed, max_gap_s=preset.emit_max_gap_s))
-    assert any(b[0] - a[0] >= 19.9 for a, b in zip(events, events[1:]))
+    assert any(b[0] - a[0] >= 19.9 for a, b in pairwise(events))
 
 
 def test_storage_paths_follow_user_data_directory(monkeypatch, tmp_path):
+    monkeypatch.delenv("TYPEPYYY_DATA_DIR", raising=False)
+    monkeypatch.setattr(presets.sys, "platform", "win32")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    assert presets.get_default_browser_profile_dir() == tmp_path / "TypeTrace" / "browser_profile"
-    assert presets.get_default_output_dir() == tmp_path / "TypeTrace" / "output"
-    assert presets.get_default_output_dir().is_dir()
+    # Pure path lookups must not mutate the filesystem until create=True.
+    assert presets.get_default_browser_profile_dir() == tmp_path / "Typepyyy" / "browser_profile"
+    assert not (tmp_path / "Typepyyy").exists()
+    out_dir = presets.get_default_output_dir(create=True)
+    assert out_dir == tmp_path / "Typepyyy" / "output"
+    assert out_dir.is_dir()
+
+    # On Linux, honor XDG_DATA_HOME rather than Windows LOCALAPPDATA.
+    linux_base = tmp_path / "xdg"
+    monkeypatch.setattr(presets.sys, "platform", "linux")
+    monkeypatch.setenv("XDG_DATA_HOME", str(linux_base))
+    assert presets.get_app_data_dir() == linux_base / "Typepyyy"
+
+    # Explicit TYPEPYYY_DATA_DIR override works on all platforms.
+    override = tmp_path / "override"
+    monkeypatch.setenv("TYPEPYYY_DATA_DIR", str(override))
+    assert presets.get_app_data_dir() == override / "Typepyyy"

@@ -11,15 +11,17 @@ python benchmark.py --seeds 4 --repeat 1 --skip-tracking
 
 Statistical tests run by default. For a shorter iteration, use
 `python -m pytest -q -m "not slow"`, then run the full suite before submitting a
-model change. GUI tests need Tk and a display; skipped GUI tests do not establish
-that the app works on that environment.
+model change. GUI tests need Tk and a display (`-m "not gui"` skips GUI tests
+on headless environments); skipped GUI tests do not establish that the app works
+on that environment.
 
-CI runs tests on Windows with Python 3.10–3.13 and macOS with Python 3.12. It also
-installs the package, checks the console entry point, reconstructs a generated
-record, smoke-tests the benchmark, and runs Ruff. Automated green test results
-confirm timing logic, protocol contracts, and validation, but do not prove
-live-editor correctness in Google Docs or Word. Local live-editor checks are
-tracked and performed separately from automated CI checks.
+CI runs tests on Windows (Python 3.10–3.14), macOS (Python 3.12), and Linux
+(Python 3.12). It installs the built wheel before running `pytest`, verifies
+`sdist`/`wheel` packaging, smoke-tests the `typepyyy` entry point and benchmark,
+runs Ruff (`E4, E7, E9, F, B, S, RUF`), and compiles + self-tests `Typepyyy.exe`
+on `windows-latest`. Automated green tests confirm timing logic, protocol
+contracts, and validation, but do not prove live-editor correctness in Google
+Docs or Word. Local live-editor checks are tracked separately.
 
 ## Editor smoke test
 
@@ -39,21 +41,24 @@ change, at normal speed and a moderate accelerated speed:
 
 Record the editor/browser version, OS, keyboard layout, generator revision,
 options, and observed result. Distinguish key-dispatch success, visible text
-correctness, and saved-document correctness. A local textarea test is useful for
-input regressions but does not substitute for testing Google Docs or Word.
+correctness, and saved-document correctness.
 
 ## Code map
 
 | File | Responsibility |
 | --- | --- |
-| `main.py`, `gui.py` | CLI/GUI input, output, and replay controls |
-| `macro_scripter.py`, `error_models.py` | Editing actions and corrected errors |
-| `timing_engine.py` | Motor intervals and key holds |
-| `pipeline.py` | Absolute timeline, reconstruction checks, statistics |
-| `replay.py` | Readable replay rendering |
-| `emit_common.py` | Replay scheduling shared by both backends |
-| `docs_emitter.py`, `desktop_emitter.py` | Browser and OS key dispatch |
-| `benchmark.py` | Statistical measurements on fixed samples |
+| `src/typepyyy/main.py`, `src/typepyyy/gui.py` | CLI/GUI input, output, and replay controls |
+| `src/typepyyy/launcher.py` | Packaged app entry point, stream sanitization, crash logging, `--self-test` |
+| `src/typepyyy/presets.py` | Built-in writing setups and per-user data/profile/output paths |
+| `src/typepyyy/macro_scripter.py`, `src/typepyyy/error_models.py` | Editing actions and corrected errors |
+| `src/typepyyy/timing_engine.py` | Motor intervals and key holds |
+| `src/typepyyy/pipeline.py` | Absolute timeline, reconstruction checks, statistics |
+| `src/typepyyy/replay.py` | Readable replay rendering with terminal sanitization |
+| `src/typepyyy/emit_common.py` | Replay scheduling and Unicode validation shared by both backends |
+| `src/typepyyy/docs_emitter.py`, `src/typepyyy/desktop_emitter.py` | Browser and OS key dispatch |
+| `src/typepyyy/benchmark.py` | Statistical measurements on fixed samples |
+| `build_exe.py`, `Typepyyy.spec`, `Typepyyy.manifest` | Windows executable packaging, provenance metadata, and UAC/DPI manifest |
+| `main.py`, `gui.py`, `benchmark.py` | Thin repo-checkout wrappers delegating to `src/typepyyy/` |
 
 Keep generated records in `datasets/` and browser login profiles out of commits.
 If changing a schema or parameter, update the relevant reference page alongside

@@ -10,6 +10,7 @@ venv/
 build/
 dist/
 *.egg-info/
+src/*.egg-info/
 
 # Test and lint caches
 .pytest_cache/
@@ -17,11 +18,11 @@ dist/
 .coverage
 htmlcov/
 
-# Generated records. --output writes wherever it is told; this is the
-# conventional place to put them, and nothing generated belongs in the history.
+# Generated records and self-test reports.
 datasets/
-# The name the quickstart and the CI smoke test both write to.
 record.json
+report.json
+self-test-result.json
 
 # Local environment and editor state
 .env
@@ -30,8 +31,9 @@ record.json
 .idea/
 .DS_Store
 
-# Persistent browser profile used by --emit docs to keep the Google login.
+# Legacy or custom persistent browser profiles used by --emit docs.
 .typetrace-browser-profile/
+.typepyyy-browser-profile/
 
 # Scratch
 *.log

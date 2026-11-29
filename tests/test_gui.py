@@ -15,8 +15,8 @@ import pytest
 
 tk = pytest.importorskip("tkinter")
 
-import main  # noqa: E402
-import gui  # noqa: E402
+from typepyyy import main  # noqa: E402
+from typepyyy import gui  # noqa: E402
 
 TEXT = "Academic integrity matters.\nSecond line."
 
@@ -298,8 +298,11 @@ def test_collect_emit_options_rejects_bad_values(patch, fragment):
 
 
 def test_browser_profile_default_is_writable_user_storage():
-    from presets import get_default_browser_profile_dir
-    assert gui.DEFAULT_BROWSER_PROFILE == str(get_default_browser_profile_dir())
+    from typepyyy.presets import get_default_browser_profile_dir
+
+    assert gui.default_emit_options()["browser_profile"] == str(
+        get_default_browser_profile_dir()
+    )
 
 
 # --- emitter availability ------------------------------------------------------
@@ -329,6 +332,7 @@ def test_emit_support_points_at_the_pip_command_when_missing(monkeypatch):
 # --- the window itself ---------------------------------------------------------
 
 
+@pytest.mark.gui
 def test_window_builds_with_cli_defaults(app):
     assert app.profile.get() == "average"
     assert app.format.get() == gui.DEFAULT_FORMAT
@@ -339,6 +343,7 @@ def test_window_builds_with_cli_defaults(app):
     assert str(app._speed_entry.cget("state")) == "disabled"
 
 
+@pytest.mark.gui
 def test_a_bad_parameter_shows_a_dialog_and_does_not_start_work(app, dialogs):
     app.rows["typo_rate"].variable.set("9")
     app._generate()
@@ -348,6 +353,7 @@ def test_a_bad_parameter_shows_a_dialog_and_does_not_start_work(app, dialogs):
     assert app._record is None
 
 
+@pytest.mark.gui
 def test_emitting_without_a_doc_id_shows_a_dialog(app, dialogs):
     app.set_emit_support({"docs": (True, ""), "desktop": (True, "")})
     app.emit_enabled.set(True)
@@ -358,6 +364,7 @@ def test_emitting_without_a_doc_id_shows_a_dialog(app, dialogs):
     assert app._busy is False
 
 
+@pytest.mark.gui
 def test_emit_controls_follow_availability(app):
     app.set_emit_support({
         "docs": (True, ""),
@@ -378,6 +385,7 @@ def test_emit_controls_follow_availability(app):
     assert "pip install" in app._emit_hint_var.get()
 
 
+@pytest.mark.gui
 def test_emit_controls_sleep_while_the_checkbox_is_off(app):
     app.set_emit_support({"docs": (True, ""), "desktop": (True, "")})
     app.emit_enabled.set(False)
@@ -394,6 +402,7 @@ def test_emit_controls_sleep_while_the_checkbox_is_off(app):
         assert str(widget.cget("state")) == "disabled"
 
 
+@pytest.mark.gui
 def test_desktop_target_disables_the_docs_only_fields(app):
     app.set_emit_support({"docs": (True, ""), "desktop": (True, "")})
     app.emit_enabled.set(True)
@@ -405,6 +414,7 @@ def test_desktop_target_disables_the_docs_only_fields(app):
         assert str(widget.cget("state")) == "disabled"
 
 
+@pytest.mark.gui
 def test_generation_through_the_window_matches_the_cli(app, dialogs):
     app.rows["seed"].variable.set("11")
     app._generate()
@@ -424,6 +434,7 @@ def test_generation_through_the_window_matches_the_cli(app, dialogs):
     assert str(app.save_button.cget("state")) == "normal"
 
 
+@pytest.mark.gui
 def test_gui_stop_button_signals_abort_and_disables_itself(app):
     app._stop_requested.clear()
     app.stop_button.configure(state="normal")
@@ -433,6 +444,7 @@ def test_gui_stop_button_signals_abort_and_disables_itself(app):
     assert app.status.get() == "Stopping replay…"
 
 
+@pytest.mark.gui
 def test_gui_replay_preserves_record_and_enables_save_on_abort(app, monkeypatch):
     def fake_emit(record, emit_ns, should_abort=None, on_status=None):
         if on_status:
@@ -501,6 +513,7 @@ def test_gui_replay_preserves_record_and_shows_dialog_on_emission_error(
     assert len(app.output.get("1.0", "end").strip()) > 0
 
 
+@pytest.mark.gui
 def test_gui_replay_completion_updates_status_and_enables_save(app, monkeypatch):
     def fake_emit_success(record, emit_ns, should_abort=None, on_status=None):
         return {
@@ -528,6 +541,7 @@ def test_gui_replay_completion_updates_status_and_enables_save(app, monkeypatch)
     assert str(app.generate_button.cget("state")) == "normal"
 
 
+@pytest.mark.gui
 def test_gui_close_sets_stop_event(app, monkeypatch):
     # Keep the shared Tk interpreter alive for fixture teardown.
     monkeypatch.setattr(app.winfo_toplevel(), "destroy", lambda: None)
@@ -536,6 +550,7 @@ def test_gui_close_sets_stop_event(app, monkeypatch):
     assert app._stop_requested.is_set() is True
 
 
+@pytest.mark.gui
 def test_setup_applies_live_settings_without_replacing_text(app):
     app.text_input.delete("1.0", "end")
     app.text_input.insert("1.0", "My own paragraph.")
@@ -552,9 +567,86 @@ def test_setup_applies_live_settings_without_replacing_text(app):
     assert gui.collect_emit_options(app._raw_emit_options()) is None
 
 
+@pytest.mark.gui
 def test_setup_example_is_explicit(app):
     app.setup.set("Quick editor check")
     app._apply_setup()
     assert app._current_text() == gui.DEFAULT_TEXT
     app._use_example()
     assert app._current_text().startswith("Hello Google Docs!")
+
+
+@pytest.mark.gui
+def test_gui_close_while_busy_cancels_drain_and_suppresses_post_close_dialogs(
+    app, dialogs, monkeypatch
+):
+    import threading
+
+    entered = threading.Event()
+    gate = threading.Event()
+
+    def slow_emit(*_a, **_k):
+        entered.set()
+        gate.wait(timeout=2.0)
+        raise RuntimeError("late error after close")
+
+    monkeypatch.setattr(gui, "emit_record", slow_emit)
+    destroyed = []
+    monkeypatch.setattr(app.winfo_toplevel(), "destroy", lambda: destroyed.append(True))
+
+    app.set_emit_support({"docs": (True, ""), "desktop": (True, "")})
+    app.emit_enabled.set(True)
+    app.emit_target.set("desktop")
+    app._update_emit_state()
+    app._generate()
+
+    # Worker must not capture a bound reference to `app`.
+    worker = app._worker_thread
+    assert worker is not None
+    assert worker._target is gui._run_worker
+    # Wait until the worker is actually inside slow_emit before closing so
+    # close() exercises the busy-worker deferral path deterministically.
+    assert entered.wait(timeout=5.0), "worker did not enter slow_emit"
+
+    app.close()
+    assert app._closing is True
+    assert app._drain_job is None
+    assert app._close_job is not None
+    assert destroyed == []
+    gate.set()
+    worker.join(timeout=5.0)
+    app._drain()
+    # No modal dialog may appear after close().
+    assert dialogs == []
+    # Once the worker has exited, the deferred close completes cleanly.
+    app.close()
+    assert destroyed == [True]
+    assert app._worker_thread is None
+
+
+@pytest.mark.gui
+def test_gui_save_handles_directory_and_avoids_cli_force_wording(
+    app, dialogs, monkeypatch, tmp_path
+):
+    app._record = main.generate_full_output("Hello.", seed=1)
+    monkeypatch.setattr(
+        gui.filedialog, "asksaveasfilename", lambda **_k: str(tmp_path)
+    )
+    app._save()
+    assert dialogs and dialogs[-1][0] == "showerror"
+    assert "directory" in dialogs[-1][1][1].lower()
+
+    existing = tmp_path / "taken.json"
+    existing.write_text("old", encoding="utf-8")
+    monkeypatch.setattr(
+        gui.filedialog, "asksaveasfilename", lambda **_k: str(existing)
+    )
+    # Simulate race where FileExistsError is raised inside write_output.
+    monkeypatch.setattr(
+        gui, "write_output",
+        lambda *_a, **_k: (_ for _ in ()).throw(FileExistsError("exists")),
+    )
+    app.overwrite_var.set(True)
+    app._save()
+    assert "--force" not in dialogs[-1][1][1]
+    assert "Overwrite existing files" in dialogs[-1][1][1]

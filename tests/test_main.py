@@ -17,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
-import main
-from main import WATERMARK, build_parser, generate_full_output, load_text
+from typepyyy import main
+from typepyyy.main import WATERMARK, build_parser, generate_full_output, load_text
 
 UNICODE_TEXT = (
     "Résumé: 日本語のテキスト, привет, \U0001f642 — and a tab\there.\n"
@@ -100,8 +100,8 @@ def test_help_lists_the_emit_options():
 
 
 def test_defaults_match_the_library_defaults():
-    import timing_engine as te
-    import macro_scripter as ms
+    from typepyyy import timing_engine as te
+    from typepyyy import macro_scripter as ms
 
     args = build_parser().parse_args(["-t", "x"])
     assert args.profile == "average"
@@ -121,7 +121,7 @@ def test_defaults_match_the_library_defaults():
     assert args.emit_speed == 1.0
     assert args.emit_max_gap_s is None
     assert args.headless is False
-    assert args.browser_profile == ".typetrace-browser-profile"
+    assert args.browser_profile is None
 
 
 # --- model flags ---------------------------------------------------------------
@@ -179,8 +179,18 @@ def _block_emitter_dependencies(monkeypatch):
 def test_the_core_modules_import():
     import importlib
 
-    for name in ("main", "pipeline", "macro_scripter", "timing_engine",
-                 "error_models", "replay", "gui"):
+    for name in (
+        "typepyyy.main",
+        "typepyyy.pipeline",
+        "typepyyy.macro_scripter",
+        "typepyyy.timing_engine",
+        "typepyyy.error_models",
+        "typepyyy.replay",
+        "typepyyy.gui",
+        "typepyyy.launcher",
+        "typepyyy.presets",
+        "typepyyy.benchmark",
+    ):
         importlib.import_module(name)
 
 
@@ -199,10 +209,10 @@ def test_help_works_without_the_emitter_dependencies(monkeypatch, capsys):
 
 
 def test_emitters_are_not_imported_on_a_plain_run(monkeypatch):
-    for name in ("emit_common", "docs_emitter", "desktop_emitter"):
+    for name in ("typepyyy.docs_emitter", "typepyyy.desktop_emitter"):
         monkeypatch.delitem(sys.modules, name, raising=False)
     assert main.main(["--text", "Hello.", "--seed", "1"]) == 0
-    for name in ("emit_common", "docs_emitter", "desktop_emitter"):
+    for name in ("typepyyy.docs_emitter", "typepyyy.desktop_emitter"):
         assert name not in sys.modules
 
 
@@ -220,8 +230,12 @@ def test_emit_docs_passes_the_cli_arguments_through(monkeypatch):
         return {"dispatched": 0, "aborted": False, "duration_s": 0.0}
 
     monkeypatch.setitem(
-        sys.modules, "docs_emitter",
-        types.SimpleNamespace(emit_to_google_docs=emit_to_google_docs),
+        sys.modules,
+        "typepyyy.docs_emitter",
+        types.SimpleNamespace(
+            emit_to_google_docs=emit_to_google_docs,
+            normalize_doc_id=lambda v: v,
+        ),
     )
     assert main.main([
         "--text", "Hi.", "--seed", "1", "--emit", "docs",
@@ -250,7 +264,8 @@ def test_emit_desktop_passes_the_cli_arguments_through(monkeypatch):
         return {"dispatched": 0, "aborted": False, "duration_s": 0.0}
 
     monkeypatch.setitem(
-        sys.modules, "desktop_emitter",
+        sys.modules,
+        "typepyyy.desktop_emitter",
         types.SimpleNamespace(emit_to_desktop=emit_to_desktop),
     )
     assert main.main([
@@ -554,7 +569,7 @@ def test_aborted_replay_returns_interrupt_exit_code(monkeypatch):
 
 
 def test_unknown_emit_target_does_not_fall_back_to_desktop(monkeypatch):
-    monkeypatch.setitem(sys.modules, "desktop_emitter", None)
+    monkeypatch.setitem(sys.modules, "typepyyy.desktop_emitter", None)
     args = build_parser().parse_args(["-t", "hello"])
     args.emit = "invalid"
     with pytest.raises(ValueError, match="unknown emission target"):
@@ -572,7 +587,11 @@ def test_browser_options_and_callbacks_reach_the_emitter(monkeypatch):
     def emit(record, **kwargs):
         captured.update(kwargs)
         return {}
-    monkeypatch.setitem(sys.modules, "docs_emitter", types.SimpleNamespace(emit_to_google_docs=emit))
+    monkeypatch.setitem(
+        sys.modules,
+        "typepyyy.docs_emitter",
+        types.SimpleNamespace(emit_to_google_docs=emit, normalize_doc_id=lambda v: v),
+    )
     args = build_parser().parse_args([
         "-t", "x", "--emit", "docs", "--doc-id", "abc", "--browser-channel", "msedge",
         "--editor-timeout-s", "45",
