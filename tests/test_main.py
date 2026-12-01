@@ -77,7 +77,7 @@ def test_text_is_required():
         build_parser().parse_args([])
 
 
-@pytest.mark.parametrize("profile", ["slow", "average", "fast"])
+@pytest.mark.parametrize("profile", ["novice", "slow", "average", "fast", "expert"])
 def test_profiles_are_accepted(profile):
     assert build_parser().parse_args(["-t", "x", "-p", profile]).profile == profile
 
@@ -186,6 +186,8 @@ def test_the_core_modules_import():
         "typepyyy.timing_engine",
         "typepyyy.error_models",
         "typepyyy.replay",
+        "typepyyy.diagnostics",
+        "typepyyy.gui_state",
         "typepyyy.gui",
         "typepyyy.launcher",
         "typepyyy.presets",
@@ -606,3 +608,161 @@ def test_browser_options_and_callbacks_reach_the_emitter(monkeypatch):
     assert captured["editor_timeout_s"] == 45
     assert captured["should_abort"] is abort
     assert captured["on_status"] is status
+
+
+# --- 5 profiles, --stats, --preset, --list-presets ---------------------------
+
+
+@pytest.mark.parametrize("profile", ["novice", "slow", "average", "fast", "expert"])
+def test_main_generates_for_all_five_profiles(profile, capsys):
+    assert main.main(["--text", "Hello world.", "--profile", profile, "--seed", "3"]) == 0
+    record = json.loads(capsys.readouterr().out)
+    assert record["metadata"]["profile"] == profile
+    assert record["target_text"] == "Hello world."
+
+
+def test_stats_flag_writes_realism_report_to_stderr_only(capsys):
+    assert main.main(["--text", "Hello realism stats.", "--seed", "7", "--stats"]) == 0
+    captured = capsys.readouterr()
+    record = json.loads(captured.out)
+    assert record["target_text"] == "Hello realism stats."
+    assert "Profile:" in captured.err
+    assert "Timing (ms):" in captured.err
+    assert "Replay est.:" in captured.err
+    assert "Seed: 7" in captured.err
+
+
+def test_list_presets_exits_zero_without_text(capsys):
+    from typepyyy import presets
+
+    assert main.main(["--list-presets"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    for preset in presets.list_presets():
+        assert preset.slug in captured.out
+        assert preset.name in captured.out
+        assert preset.to_gui_parameters()["profile"] in captured.out
+        assert preset.description in captured.out
+
+
+def test_preset_applies_generator_defaults_and_cli_flags_override(capsys):
+    # Preset sets profile=novice, typo_model=rich, typo_rate=0.05, fatigue_rate=0.05.
+    assert main.main(["--text", "Testing preset.", "--preset", "novice-draft", "--seed", "9"]) == 0
+    rec = json.loads(capsys.readouterr().out)
+    assert rec["metadata"]["profile"] == "novice"
+    assert rec["metadata"]["typo_model"] == "rich"
+    assert rec["metadata"]["typo_rate"] == pytest.approx(0.05)
+    assert rec["metadata"]["fatigue_rate"] == pytest.approx(0.05)
+    assert rec["metadata"]["seed"] == 9
+
+    # Explicitly passing library defaults still overrides preset values!
+    assert main.main([
+        "--text", "Override defaults.",
+        "--preset", "novice-draft",
+        "--profile", "average",
+        "--typo-model", "neighbor",
+        "--typo-rate", "0.03",
+        "--seed", "9",
+    ]) == 0
+    overridden = json.loads(capsys.readouterr().out)
+    assert overridden["metadata"]["profile"] == "average"
+    assert overridden["metadata"]["typo_model"] == "neighbor"
+    assert overridden["metadata"]["typo_rate"] == pytest.approx(0.03)
+    # Non-overridden preset parameters remain active.
+    assert overridden["metadata"]["fatigue_rate"] == pytest.approx(0.05)
+
+
+def test_preset_confirmed_does_not_auto_enable_live_emission(monkeypatch, capsys):
+    for name in ("typepyyy.docs_emitter", "typepyyy.desktop_emitter"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    assert main.main(["--text", "Safe preset.", "--preset", "confirmed"]) == 0
+    rec = json.loads(capsys.readouterr().out)
+    assert rec["metadata"]["seed"] == 23
+    assert rec["metadata"]["typo_rate"] == pytest.approx(0.06)
+    assert "typepyyy.desktop_emitter" not in sys.modules
+    assert "typepyyy.docs_emitter" not in sys.modules
+
+
+def test_unknown_preset_returns_exit_code_one(capsys):
+    assert main.main(["--text", "Hello.", "--preset", "no-such-preset"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error:" in captured.err
+    assert "no-such-preset" in captured.err
+
+
+@pytest.mark.parametrize("empty_preset", ["", "   "])
+def test_empty_preset_flag_returns_exit_code_one(empty_preset, capsys):
+    assert main.main(["--text", "Hello.", "--preset", empty_preset]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error:" in captured.err
+    assert "available presets" in captured.err
+
+
+def test_load_text_normalizes_crlf_and_cr_files_for_live_validation(tmp_path):
+    from typepyyy import emit_common
+
+    crlf_path = tmp_path / "windows.txt"
+    crlf_path.write_bytes(
+        b"\xef\xbb\xbfFirst line.\r\nSecond line.\r\nThird line.\rFourth line."
+    )
+    loaded = load_text(f"@{crlf_path}")
+    assert "\r" not in loaded
+    assert loaded == "First line.\nSecond line.\nThird line.\nFourth line."
+
+    record = generate_full_output(loaded, seed=42)
+    emit_common.validate_live_text(record)
+    assert record["target_text"] == loaded
+
+
+# --- load_text & exclusive-write hardening -----------------------------------
+
+
+def test_load_text_rejects_directory_nul_and_oversized_files(tmp_path):
+    with pytest.raises(ValueError, match="directory"):
+        load_text(f"@{tmp_path}")
+
+    with pytest.raises(ValueError, match="NUL"):
+        load_text("@bad\x00path.txt")
+
+    big = tmp_path / "big.txt"
+    big.write_bytes(b"a" * 100)
+    with pytest.raises(ValueError, match="exceeding"):
+        load_text(f"@{big}", max_bytes=50)
+
+
+def test_load_text_bounded_read_catches_growing_file_past_fstat(tmp_path, monkeypatch):
+    growing = tmp_path / "growing.txt"
+    growing.write_bytes(b"x" * 128)
+    real_fstat = os.fstat
+
+    class _ZeroSizeStat:
+        def __init__(self, wrapped):
+            self.st_mode = wrapped.st_mode
+            self.st_size = 0
+
+    monkeypatch.setattr(main.os, "fstat", lambda fd: _ZeroSizeStat(real_fstat(fd)))
+    with pytest.raises(ValueError, match="exceeds"):
+        load_text(f"@{growing}", max_bytes=32)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX FIFO/device semantics")
+def test_load_text_rejects_fifo_and_char_device_without_blocking(tmp_path):
+    fifo = tmp_path / "pipe.fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="not a regular file"):
+        load_text(f"@{fifo}", max_bytes=1024)
+
+    dev_zero = Path("/dev/zero")
+    if dev_zero.exists():
+        with pytest.raises(ValueError, match="not a regular file"):
+            load_text(f"@{dev_zero}", max_bytes=1024)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_write_exclusive_posix_uses_owner_only_mode(tmp_path):
+    target = tmp_path / "private.json"
+    main._write_exclusive_posix(target, "{}\n")
+    mode = target.stat().st_mode & 0o777
+    assert mode == 0o600

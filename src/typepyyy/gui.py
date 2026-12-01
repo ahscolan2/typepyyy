@@ -7,10 +7,8 @@ touches widgets. Launch with ``typepyyy-gui`` or ``python gui.py``.
 
 import argparse
 import contextlib
-from dataclasses import dataclass
 import gc
-import importlib.util
-import math
+import importlib.util  # noqa: F401 - re-exported for test monkeypatching
 from pathlib import Path
 import queue
 import sys
@@ -19,383 +17,81 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import traceback
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 import numpy.random  # noqa: F401 - preload on main thread before worker starts
 
-from typepyyy import docs_emitter
-from typepyyy import macro_scripter as ms
-from typepyyy import timing_engine as te
+from typepyyy import diagnostics
+from typepyyy import docs_emitter as docs_emitter
+from typepyyy import macro_scripter as ms  # noqa: F401 - re-exported
+from typepyyy import timing_engine as te  # noqa: F401 - re-exported
+from typepyyy.gui_state import (
+    CLOSE_TIMEOUT_S as CLOSE_TIMEOUT_S,
+    DEFAULT_FORMAT as DEFAULT_FORMAT,
+    DEFAULT_GUI_BROWSER_CHANNEL as DEFAULT_GUI_BROWSER_CHANNEL,
+    DEFAULT_TEXT as DEFAULT_TEXT,
+    EMIT_EXTRAS as EMIT_EXTRAS,
+    EMIT_TARGETS as EMIT_TARGETS,
+    FORMAT_EXTENSIONS as FORMAT_EXTENSIONS,
+    GENERATOR_FIELDS as GENERATOR_FIELDS,
+    LARGE_FILE_CONFIRM_CHARS as LARGE_FILE_CONFIRM_CHARS,
+    MAX_PREVIEW_CHARS as MAX_PREVIEW_CHARS,
+    MONO as MONO,
+    OUTPUT_FORMATS as OUTPUT_FORMATS,
+    POLL_MS as POLL_MS,
+    PROFILE_DEFAULT as PROFILE_DEFAULT,
+    PROFILES as PROFILES,
+    WINDOW_TITLE as WINDOW_TITLE,
+    Field as Field,
+    ParameterValidationError as ParameterValidationError,
+    _autocorrelation as _autocorrelation,
+    _below_1 as _below_1,
+    _default_browser_profile as _default_browser_profile,
+    _fatigue_range as _fatigue_range,
+    _format_preview_text as _format_preview_text,
+    _integer as _integer,
+    _non_negative as _non_negative,
+    _number as _number,
+    _positive as _positive,
+    _probability as _probability,
+    _typo_model as _typo_model,
+    _typo_model_name as _typo_model_name,
+    collect_emit_options as collect_emit_options,
+    collect_parameters as collect_parameters,
+    default_emit_options as default_emit_options,
+    default_mono_font as default_mono_font,
+    emit_support as emit_support,
+    format_char_count_status,
+    format_emit_hint,
+    format_profile_hint,
+    render_output as render_output,
+    safe_emit_timing_options,
+)
 from typepyyy.main import (
-    MAX_INPUT_BYTES,
-    emit_record,
-    generate_full_output,
-    load_text,
-    render_record,
-    summary_line,
-    write_output,
+    MAX_INPUT_BYTES as MAX_INPUT_BYTES,
+    emit_record as emit_record,
+    generate_full_output as generate_full_output,
+    load_text as load_text,
+    render_record as render_record,
+    summary_line as summary_line,
+    write_output as write_output,
 )
 from typepyyy.presets import (
-    PARAGRAPH,
+    PARAGRAPH as PARAGRAPH,
     default_parameter_strings as default_parameter_strings,
-    get_default_browser_profile_dir,
-    get_default_output_dir,
-    get_preset,
-    list_presets,
+    get_default_browser_profile_dir as get_default_browser_profile_dir,
+    get_default_output_dir as get_default_output_dir,
+    get_preset as get_preset,
+    list_presets as list_presets,
 )
 from typepyyy.timing_engine import (
-    AR1_PHI,
-    DEFAULT_TARGET_AUTOCORRELATION,
-    MAX_FATIGUE_RATE,
-)
-
-WINDOW_TITLE = "Typepyyy"
-DEFAULT_TEXT = PARAGRAPH
-
-# Poll interval for results coming back from the worker thread, ms.
-POLL_MS = 60
-
-# Maximum time close() waits for a cancelled worker before destroying root.
-CLOSE_TIMEOUT_S = 10.0
-
-# Cap huge JSON/replay text inserted into tk.Text so rendering cannot freeze
-# the UI thread during a live replay countdown.
-MAX_PREVIEW_CHARS = 512_000
-
-MONO = ("Consolas", 10)
-
-PROFILES = ("slow", "average", "fast")
-PROFILE_DEFAULT = "average"
-
-OUTPUT_FORMATS = (
-    ("json", "JSON record (machine-readable)"),
-    ("replay", "Writing replay (readable)"),
-    ("replay-full", "Every keystroke, one per line"),
-)
-DEFAULT_FORMAT = "json"
-FORMAT_EXTENSIONS = {"json": ".json", "replay": ".txt", "replay-full": ".txt"}
-
-# Default browser channel for the desktop GUI (uses installed Chrome so the
-# packaged Windows EXE does not require bundled Playwright Chromium binaries).
-DEFAULT_GUI_BROWSER_CHANNEL = "chrome"
-
-# Live replay is an optional feature with its own dependencies (the CLI's
-# [docs] and [desktop] extras); the generator itself needs neither.
-EMIT_EXTRAS = {
-    "docs": (
-        "playwright",
-        'pip install ".[docs]", then playwright install chromium',
-    ),
-    "desktop": ("pynput", 'pip install ".[desktop]"'),
-}
-EMIT_TARGETS = tuple(EMIT_EXTRAS)
-
-
-def _default_browser_profile() -> str:
-    """Resolve the default browser profile path lazily without filesystem I/O."""
-    return str(get_default_browser_profile_dir())
-
-
-# -- parameter rules ---------------------------------------------------------
-
-
-def _integer(raw: str) -> int:
-    try:
-        return int(raw)
-    except ValueError:
-        raise ValueError(f"{raw!r} is not an integer") from None
-
-
-def _number(raw: str) -> float:
-    try:
-        value = float(raw)
-    except ValueError:
-        raise ValueError(f"{raw!r} is not a number") from None
-    if not math.isfinite(value):
-        raise ValueError("must be a finite number")
-    return value
-
-
-def _typo_model_name(raw: str) -> str:
-    return raw.strip().lower()
-
-
-def _typo_model(value: str) -> Optional[str]:
-    if value in ms.TYPO_MODELS:
-        return None
-    options = " or ".join(repr(name) for name in ms.TYPO_MODELS)
-    return f"must be {options}, got {value!r}"
-
-
-def _probability(value: float) -> Optional[str]:
-    if 0.0 <= value <= 1.0:
-        return None
-    return f"must be in [0, 1], got {value}"
-
-
-def _positive(value: float) -> Optional[str]:
-    if value > 0:
-        return None
-    return f"must be positive, got {value}"
-
-
-def _non_negative(value: float) -> Optional[str]:
-    if value >= 0.0:
-        return None
-    return f"must be 0 or more, got {value}"
-
-
-def _fatigue_range(value: float) -> Optional[str]:
-    if 0.0 <= value <= MAX_FATIGUE_RATE:
-        return None
-    return f"must be in [0, {MAX_FATIGUE_RATE}], got {value}"
-
-
-def _below_1(value: float) -> Optional[str]:
-    if 0.0 <= value < 1.0:
-        return None
-    return f"must be in [0, 1), got {value}"
-
-
-def _autocorrelation(value: float) -> Optional[str]:
-    if 0.0 <= value < AR1_PHI:
-        return None
-    return f"must be in [0, {AR1_PHI}), got {value}"
-
-
-@dataclass(frozen=True)
-class Field:
-    """One model parameter: how to label it, parse it, and check it."""
-
-    key: str
-    label: str
-    default: str
-    hint: str
-    parse: Callable[[str], Any]
-    check: Optional[Callable[[Any], Optional[str]]] = None
-    blank_is_default: bool = False
-
-
-GENERATOR_FIELDS: tuple[Field, ...] = (
-    Field(
-        key="seed",
-        label="Seed",
-        default="",
-        hint="integer; blank for a random run (e.g. 42)",
-        parse=_integer,
-        check=_non_negative,
-    ),
-    Field(
-        key="typo_rate",
-        label="Typo rate",
-        default=str(ms.TYPO_RATE),
-        hint="per character, 0-1",
-        parse=_number,
-        check=_probability,
-        blank_is_default=True,
-    ),
-    Field(
-        key="typo_model",
-        label="Typo model",
-        default=ms.TYPO_MODEL_DEFAULT,
-        hint="neighbor or rich; rich adds the cognitive error kinds",
-        parse=_typo_model_name,
-        check=_typo_model,
-        blank_is_default=True,
-    ),
-    Field(
-        key="r_burst_probability",
-        label="Revision probability",
-        default=str(ms.R_BURST_PROBABILITY),
-        hint="0-1; chance a burst ends in a rewrite",
-        parse=_number,
-        check=_probability,
-        blank_is_default=True,
-    ),
-    Field(
-        key="structural_revision_rate",
-        label="Structural revision rate",
-        default=str(ms.STRUCTURAL_REVISION_RATE),
-        hint="0-1; chance a finished sentence is deleted and retyped",
-        parse=_number,
-        check=_probability,
-        blank_is_default=True,
-    ),
-    Field(
-        key="session_chars",
-        label="Session length",
-        default="",
-        hint="characters; blank for 20-90 real minutes",
-        parse=_integer,
-        check=_positive,
-    ),
-    Field(
-        key="target_autocorrelation",
-        label="Rhythm autocorrelation",
-        default="",
-        hint=(
-            f"blank for {DEFAULT_TARGET_AUTOCORRELATION}; "
-            f"must be under {AR1_PHI}"
-        ),
-        parse=_number,
-        check=_autocorrelation,
-    ),
-    Field(
-        key="fatigue_rate",
-        label="Fatigue rate",
-        default=str(te.FATIGUE_RATE),
-        hint=f"0-{MAX_FATIGUE_RATE}; slowdown added per 10 min of typing",
-        parse=_number,
-        check=_fatigue_range,
-        blank_is_default=True,
-    ),
-    Field(
-        key="warmup_strength",
-        label="Warmup strength",
-        default=str(te.WARMUP_STRENGTH),
-        hint="0-1; initial slowness, gone in about a minute",
-        parse=_number,
-        check=_below_1,
-        blank_is_default=True,
-    ),
-    Field(
-        key="familiarity_boost",
-        label="Familiarity boost",
-        default=str(te.FAMILIARITY_BOOST),
-        hint="0-1; speedup on digraphs already typed in this document",
-        parse=_number,
-        check=_below_1,
-        blank_is_default=True,
-    ),
+    AR1_PHI as AR1_PHI,
+    DEFAULT_TARGET_AUTOCORRELATION as DEFAULT_TARGET_AUTOCORRELATION,
+    MAX_FATIGUE_RATE as MAX_FATIGUE_RATE,
 )
 
 
-def collect_parameters(raw: dict[str, str]) -> dict[str, Any]:
-    """Turn the raw field strings into keyword arguments for generate_full_output."""
-    if raw["profile"] not in PROFILES:
-        raise ValueError(f"Profile: choose one of {', '.join(PROFILES)}")
-    kwargs: dict[str, Any] = {"profile": raw["profile"]}
-    for field in GENERATOR_FIELDS:
-        text = raw[field.key].strip()
-        if not text:
-            if not field.blank_is_default:
-                kwargs[field.key] = None
-            continue
-        try:
-            value = field.parse(text)
-        except ValueError as exc:
-            raise ValueError(f"{field.label}: {exc}") from None
-        if field.check is not None:
-            problem = field.check(value)
-            if problem is not None:
-                raise ValueError(f"{field.label}: {problem}")
-        kwargs[field.key] = value
-    return kwargs
-
-
-# -- emission options --------------------------------------------------------
-
-
-def default_emit_options() -> dict[str, Any]:
-    """The untouched GUI emission controls (off by default; Chrome for Docs)."""
-    return {
-        "enabled": False,
-        "target": "desktop",
-        "doc_id": "",
-        "emit_speed": "1.0",
-        "emit_max_gap_s": "",
-        "headless": False,
-        "browser_profile": _default_browser_profile(),
-        "browser_channel": DEFAULT_GUI_BROWSER_CHANNEL,
-        "editor_timeout_s": "300",
-    }
-
-
-def collect_emit_options(raw: dict[str, Any]) -> Optional[argparse.Namespace]:
-    """Turn the emission controls into the namespace main.emit_record consumes."""
-    if not raw["enabled"]:
-        return None
-    target = raw["target"]
-    if target not in EMIT_TARGETS:
-        raise ValueError(f"Unknown replay target: {target!r}")
-
-    speed_text = raw["emit_speed"].strip() or "1.0"
-    try:
-        speed = _number(speed_text)
-    except ValueError as exc:
-        raise ValueError(f"Emission speed: {exc}") from None
-    if speed <= 0.0:
-        raise ValueError(f"Emission speed: must be above 0, got {speed}")
-
-    gap_text = raw["emit_max_gap_s"].strip()
-    max_gap_s: Optional[float] = None
-    if gap_text:
-        try:
-            max_gap_s = _number(gap_text)
-        except ValueError as exc:
-            raise ValueError(f"Silence cap: {exc}") from None
-        if max_gap_s < 0.0:
-            raise ValueError(f"Silence cap: must be 0 or more, got {max_gap_s}")
-
-    doc_id = raw["doc_id"].strip()
-    if target == "docs":
-        if not doc_id:
-            raise ValueError("Doc ID: required for Google Docs emission")
-        try:
-            docs_emitter.normalize_doc_id(doc_id)
-        except ValueError as exc:
-            raise ValueError(f"Doc ID: {exc}") from None
-
-    browser_profile = raw["browser_profile"].strip() or _default_browser_profile()
-    browser_channel = raw.get("browser_channel", DEFAULT_GUI_BROWSER_CHANNEL)
-    if browser_channel not in ("chromium", "chrome", "msedge"):
-        raise ValueError("Browser: choose chromium, chrome, or msedge")
-    try:
-        timeout = _number(str(raw.get("editor_timeout_s", "300")).strip() or "300")
-    except ValueError as exc:
-        raise ValueError(f"Editor timeout: {exc}") from None
-    if timeout <= 0:
-        raise ValueError("Editor timeout: must be above 0")
-
-    return argparse.Namespace(
-        emit=target,
-        doc_id=doc_id or None,
-        emit_speed=speed,
-        emit_max_gap_s=max_gap_s,
-        headless=bool(raw["headless"]),
-        browser_profile=browser_profile,
-        browser_channel=browser_channel,
-        editor_timeout_s=timeout,
-    )
-
-
-def emit_support() -> dict[str, tuple[bool, str]]:
-    """Whether each emission target's dependency is importable."""
-    support = {}
-    for target, (module, install) in EMIT_EXTRAS.items():
-        available = importlib.util.find_spec(module) is not None
-        support[target] = (available, "" if available else install)
-    return support
-
-
-# -- output & worker ---------------------------------------------------------
-
-
-def render_output(record: dict[str, Any], fmt: str) -> str:
-    """Serialise `record` in one of the CLI's output formats."""
-    return render_record(record, fmt)
-
-
-def _format_preview_text(record: dict[str, Any], fmt: str) -> str:
-    """Render output for the preview widget, truncating huge payloads safely."""
-    rendered = render_output(record, fmt).removesuffix("\n")
-    if len(rendered) > MAX_PREVIEW_CHARS:
-        return (
-            rendered[:MAX_PREVIEW_CHARS]
-            + "\n\n... [Preview truncated for responsiveness; click Save output… "
-            "to write the complete file.]"
-        )
-    return rendered
+# -- worker ------------------------------------------------------------------
 
 
 def _run_worker(
@@ -405,40 +101,55 @@ def _run_worker(
     kwargs: dict[str, Any],
     emit_ns: Optional[argparse.Namespace],
     preview_fmt: str,
+    run_id: int = 0,
+    existing_record: Optional[dict[str, Any]] = None,
 ) -> None:
     """Background worker free of any references to Tk widgets or variables."""
-    try:
-        record = generate_full_output(text=text, **kwargs)
-        preview = _format_preview_text(record, preview_fmt)
-    except Exception as exc:  # surfaced in the dialog, not swallowed
-        results.put(("error", exc, None))
-        return
-    results.put(("record", (record, preview_fmt, preview), emit_ns is not None))
+    if existing_record is None:
+        try:
+            record = generate_full_output(text=text, **kwargs)
+            preview = _format_preview_text(record, preview_fmt)
+        except Exception as exc:  # surfaced in the dialog, not swallowed
+            results.put((run_id, "error", exc, None))
+            return
+        results.put(
+            (run_id, "record", (record, preview_fmt, preview), emit_ns is not None)
+        )
+    else:
+        record = existing_record
+
     if emit_ns is None:
-        results.put(("done", None, None))
+        results.put((run_id, "done", None, None))
         return
     if stop_requested.is_set():
-        results.put(("done", None, {"aborted": True, "dispatched": 0, "duration_s": 0.0}))
+        results.put(
+            (
+                run_id,
+                "done",
+                None,
+                {"aborted": True, "dispatched": 0, "duration_s": 0.0},
+            )
+        )
         return
     try:
-        results.put(("status", "Preparing live replay...", None))
+        results.put((run_id, "status", "Preparing live replay...", None))
         emission = emit_record(
             record,
             emit_ns,
             should_abort=stop_requested.is_set,
-            on_status=lambda message: results.put(("status", message, None)),
+            on_status=lambda message: results.put((run_id, "status", message, None)),
         )
     except Exception as exc:
-        results.put(("emission_error", exc, None))
+        results.put((run_id, "emission_error", exc, None))
     else:
-        results.put(("done", None, emission))
+        results.put((run_id, "done", None, emission))
 
 
 # -- widgets -----------------------------------------------------------------
 
 
 class ParameterRow:
-    """One labelled entry, built from a Field."""
+    """One labelled entry or readonly combobox, built from a Field."""
 
     def __init__(self, parent: tk.Widget, row: int, field: Field):
         self.field = field
@@ -447,7 +158,16 @@ class ParameterRow:
         ttk.Label(parent, text=field.label).grid(
             row=row, column=0, sticky="w", padx=(0, 8), pady=3
         )
-        self.entry = ttk.Entry(parent, textvariable=self.variable, width=16)
+        if field.choices:
+            self.entry: tk.Widget = ttk.Combobox(
+                parent,
+                textvariable=self.variable,
+                values=list(field.choices),
+                state="readonly",
+                width=14,
+            )
+        else:
+            self.entry = ttk.Entry(parent, textvariable=self.variable, width=16)
         self.entry.grid(row=row, column=1, sticky="w", pady=3)
         ttk.Label(parent, text=field.hint, foreground="grey").grid(
             row=row, column=2, sticky="w", padx=(8, 0), pady=3
@@ -467,34 +187,42 @@ class Application(ttk.Frame):
         self._record: Optional[dict[str, Any]] = None
         self._busy = False
         self._closing = False
+        self._run_id = 0
         self._close_deadline: Optional[float] = None
         self._close_job: Optional[str] = None
         self._stop_requested = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
         self._support = emit_support()
+        self._shortcut_sequences: list[str] = []
+        self._text_shortcut_sequences: list[str] = []
 
         self._build_setups()
         self._settings = ttk.Notebook(self)
         self._settings.grid(row=1, column=0, sticky="nsew")
         self._input_page = ttk.Frame(self._settings, padding=8)
-        model_page = ttk.Frame(self._settings, padding=8)
-        replay_page = ttk.Frame(self._settings, padding=8)
+        self._model_page = ttk.Frame(self._settings, padding=8)
+        self._replay_page = ttk.Frame(self._settings, padding=8)
         for page, title in (
             (self._input_page, "Text"),
-            (model_page, "Model"),
-            (replay_page, "Live replay"),
+            (self._model_page, "Model"),
+            (self._replay_page, "Live replay"),
         ):
             page.columnconfigure(0, weight=1)
             page.rowconfigure(0, weight=1)
             self._settings.add(page, text=title)
         self._build_input()
-        self._build_parameters(model_page)
-        self._build_emission(replay_page)
+        self._build_parameters(self._model_page)
+        self._build_emission(self._replay_page)
         self._build_actions()
         self._result_tabs = ttk.Notebook(self)
         self._result_tabs.grid(row=3, column=0, sticky="nsew", pady=(10, 0))
         self._build_preview()
+        self._build_summary()
         self._build_status()
+        self._bind_live_traces()
+        self._bind_shortcuts()
+        self._update_emit_state()
+        self._update_duration_estimates()
 
         self._drain_job: Optional[str] = self.after(POLL_MS, self._drain)
         self.bind("<Destroy>", self._on_destroy)
@@ -508,13 +236,94 @@ class Application(ttk.Frame):
                 pass
             setattr(self, attr, None)
 
-    def _on_destroy(self, _event: tk.Event) -> None:
+    def _on_destroy(self, event: tk.Event) -> None:
+        if event.widget is not self:
+            return
         self._closing = True
+        self._run_id += 1
         self._stop_requested.set()
         self._cancel_timer("_drain_job")
         self._cancel_timer("_close_job")
+        self._unbind_shortcuts()
         self.rows.clear()
         gc.collect()
+
+    def _bind_shortcuts(self) -> None:
+        root = self.winfo_toplevel()
+        bindings = [
+            ("<Control-s>", self._shortcut_save),
+            ("<Control-Return>", self._shortcut_generate),
+        ]
+        text_generate_sequences = ["<Control-Return>"]
+        if sys.platform == "darwin":
+            bindings.extend(
+                [
+                    ("<Command-s>", self._shortcut_save),
+                    ("<Command-Return>", self._shortcut_generate),
+                ]
+            )
+            text_generate_sequences.append("<Command-Return>")
+        for sequence, handler in bindings:
+            with contextlib.suppress(tk.TclError):
+                root.bind(sequence, handler)
+                self._shortcut_sequences.append(sequence)
+        # Also bind directly on `text_input` so returning "break" fires before
+        # Tk's Text class <Return> binding and never inserts a stray newline.
+        for sequence in text_generate_sequences:
+            with contextlib.suppress(tk.TclError):
+                self.text_input.bind(sequence, self._shortcut_generate)
+                self._text_shortcut_sequences.append(sequence)
+
+    def _unbind_shortcuts(self) -> None:
+        if self._shortcut_sequences:
+            with contextlib.suppress(tk.TclError):
+                root = self.winfo_toplevel()
+                for sequence in self._shortcut_sequences:
+                    with contextlib.suppress(tk.TclError):
+                        root.unbind(sequence)
+            self._shortcut_sequences.clear()
+        if self._text_shortcut_sequences:
+            with contextlib.suppress(tk.TclError):
+                if hasattr(self, "text_input") and self.text_input.winfo_exists():
+                    for sequence in self._text_shortcut_sequences:
+                        with contextlib.suppress(tk.TclError):
+                            self.text_input.unbind(sequence)
+            self._text_shortcut_sequences.clear()
+
+    def _shortcut_save(self, _event: tk.Event) -> str:
+        if not self._closing and self.winfo_exists():
+            self._save()
+        return "break"
+
+    def _shortcut_generate(self, _event: tk.Event) -> str:
+        if not self._closing and self.winfo_exists():
+            self._generate()
+        return "break"
+
+    def _bind_live_traces(self) -> None:
+        def _on_param_change(*_args: Any) -> None:
+            if self._closing or not self.winfo_exists():
+                return
+            self._update_duration_estimates()
+
+        def _on_emit_change(*_args: Any) -> None:
+            if self._closing or not self.winfo_exists():
+                return
+            self._update_duration_estimates()
+            if self._record is not None:
+                self._refresh_summary()
+
+        self.profile.trace_add("write", lambda *_a: self._on_profile_changed())
+        for key in (
+            "typo_rate",
+            "typo_model",
+            "r_burst_probability",
+            "structural_revision_rate",
+        ):
+            if key in self.rows:
+                self.rows[key].variable.trace_add("write", _on_param_change)
+        self.emit_speed.trace_add("write", _on_emit_change)
+        self.emit_max_gap.trace_add("write", _on_emit_change)
 
     # -- layout --------------------------------------------------------------
 
@@ -545,6 +354,7 @@ class Application(ttk.Frame):
         preset = get_preset(self.setup.get())
         parameters = preset.to_gui_parameters()
         self.profile.set(parameters["profile"])
+        self.profile_hint.set(format_profile_hint(parameters["profile"]))
         for key, row in self.rows.items():
             row.variable.set(parameters[key])
         emit_opts = preset.to_gui_emit_options()
@@ -554,6 +364,7 @@ class Application(ttk.Frame):
         self.emit_max_gap.set(emit_opts["emit_max_gap_s"])
         self.setup_description.set(preset.description)
         self._update_emit_state()
+        self._update_duration_estimates()
         self.status.set(f"{preset.name} selected. Your text is unchanged.")
 
     def _use_example(self) -> None:
@@ -612,18 +423,52 @@ class Application(ttk.Frame):
             width=14,
         )
         self._profile_combo.grid(row=0, column=1, sticky="w", pady=3)
-        ttk.Label(frame, text="average is ~52 WPM", foreground="grey").grid(
-            row=0, column=2, sticky="w", padx=(8, 0), pady=3
-        )
+        self._profile_combo.bind("<<ComboboxSelected>>", self._on_profile_changed)
+        self.profile_hint = tk.StringVar(value=format_profile_hint(PROFILE_DEFAULT))
+        ttk.Label(
+            frame,
+            textvariable=self.profile_hint,
+            foreground="grey",
+            wraplength=520,
+            justify="left",
+        ).grid(row=0, column=2, sticky="w", padx=(8, 0), pady=3)
 
         self.rows: dict[str, ParameterRow] = {}
         for index, field in enumerate(GENERATOR_FIELDS, start=1):
             self.rows[field.key] = ParameterRow(frame, index, field)
 
+        self.reset_defaults_button = ttk.Button(
+            frame, text="Reset defaults", command=self._reset_defaults
+        )
+        self.reset_defaults_button.grid(
+            row=len(GENERATOR_FIELDS) + 1,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=(8, 0),
+        )
+
+    def _on_profile_changed(self, _event: Optional[tk.Event] = None) -> None:
+        if self._closing or not self.winfo_exists():
+            return
+        self.profile_hint.set(format_profile_hint(self.profile.get()))
+        self._update_duration_estimates()
+
+    def _reset_defaults(self) -> None:
+        if self._busy:
+            return
+        defaults = default_parameter_strings()
+        self.profile.set(defaults["profile"])
+        self.profile_hint.set(format_profile_hint(defaults["profile"]))
+        for key, row in self.rows.items():
+            row.variable.set(defaults[key])
+        self._update_duration_estimates()
+        self.status.set("Model parameters reset to defaults.")
+
     def _build_output_options(self, parent: tk.Widget) -> None:
         frame = ttk.Frame(parent)
-        frame.grid(row=0, column=0, sticky="ew")
-        frame.columnconfigure(0, weight=1)
+        frame.grid(row=0, column=0, columnspan=2, sticky="ew")
+        frame.columnconfigure(len(OUTPUT_FORMATS), weight=1)
 
         self.format = tk.StringVar(value=DEFAULT_FORMAT)
         for index, (value, label) in enumerate(OUTPUT_FORMATS):
@@ -634,6 +479,11 @@ class Application(ttk.Frame):
                 variable=self.format,
                 command=self._refresh_view,
             ).grid(row=0, column=index, sticky="w", padx=(0, 12), pady=2)
+
+        self.copy_output_button = ttk.Button(
+            frame, text="Copy output", command=self._copy_output, state="disabled"
+        )
+        self.copy_output_button.grid(row=0, column=len(OUTPUT_FORMATS), sticky="e")
 
     def _build_emission(self, parent: tk.Widget) -> None:
         frame = ttk.Frame(parent)
@@ -750,7 +600,7 @@ class Application(ttk.Frame):
         self._emit_hint_var = tk.StringVar()
         ttk.Label(
             frame, textvariable=self._emit_hint_var, foreground="grey",
-            wraplength=340, justify="left",
+            wraplength=720, justify="left",
         ).grid(row=9, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         self._update_emit_state()
@@ -763,6 +613,10 @@ class Application(ttk.Frame):
             bar, text="Generate preview", command=self._generate
         )
         self.generate_button.pack(side="left")
+        self.replay_button = ttk.Button(
+            bar, text="Replay record", command=self._replay_record, state="disabled"
+        )
+        self.replay_button.pack(side="left", padx=(8, 0))
         self.save_button = ttk.Button(
             bar, text="Save output…", command=self._save, state="disabled"
         )
@@ -779,6 +633,7 @@ class Application(ttk.Frame):
 
     def _build_preview(self) -> None:
         frame = ttk.Frame(self._result_tabs, padding=8)
+        self._preview_page = frame
         self._result_tabs.add(frame, text="Preview")
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(1, weight=1)
@@ -799,8 +654,37 @@ class Application(ttk.Frame):
             yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set
         )
 
+    def _build_summary(self) -> None:
+        frame = ttk.Frame(self._result_tabs, padding=8)
+        self._summary_page = frame
+        self._result_tabs.add(frame, text="Summary")
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(1, weight=1)
+
+        toolbar = ttk.Frame(frame)
+        toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        toolbar.columnconfigure(0, weight=1)
+        ttk.Label(
+            toolbar,
+            text="Realism diagnostics for the latest generated record",
+            foreground="grey",
+        ).grid(row=0, column=0, sticky="w")
+        self.copy_seed_button = ttk.Button(
+            toolbar, text="Copy seed", command=self._copy_seed, state="disabled"
+        )
+        self.copy_seed_button.grid(row=0, column=1, sticky="e")
+
+        self.summary_text = tk.Text(
+            frame, height=8, wrap="word", font=MONO, state="disabled"
+        )
+        self.summary_text.grid(row=1, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(frame, command=self.summary_text.yview)
+        scroll.grid(row=1, column=1, sticky="ns")
+        self.summary_text.configure(yscrollcommand=scroll.set)
+
     def _build_status(self) -> None:
         frame = ttk.Frame(self._result_tabs, padding=8)
+        self._log_page = frame
         self._result_tabs.add(frame, text="Log")
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
@@ -824,12 +708,16 @@ class Application(ttk.Frame):
         return self.text_input.get("1.0", "end-1c")
 
     def _raw_parameters(self) -> dict[str, str]:
+        if not hasattr(self, "profile") or not hasattr(self, "rows"):
+            return default_parameter_strings()
         raw = {"profile": self.profile.get()}
         for key, row in self.rows.items():
             raw[key] = row.variable.get()
         return raw
 
     def _raw_emit_options(self) -> dict[str, Any]:
+        if not hasattr(self, "emit_enabled"):
+            return default_emit_options()
         return {
             "enabled": self.emit_enabled.get(),
             "target": self.emit_target.get(),
@@ -842,6 +730,44 @@ class Application(ttk.Frame):
             "editor_timeout_s": self.editor_timeout.get(),
         }
 
+    def _focus_validation_error(self, exc: ValueError) -> None:
+        """Select the offending settings tab and focus the failing control."""
+        tab = getattr(exc, "tab", None)
+        field_key = getattr(exc, "field_key", None)
+        page_map = {
+            "text": self._input_page,
+            "model": self._model_page,
+            "replay": self._replay_page,
+        }
+        page = page_map.get(tab)
+        if page is not None:
+            with contextlib.suppress(tk.TclError):
+                self._settings.select(page)
+
+        widget: Optional[tk.Widget] = None
+        if field_key == "profile":
+            widget = self._profile_combo
+        elif field_key in self.rows:
+            widget = self.rows[field_key].entry
+        elif field_key == "target":
+            widget = self._emit_target_combo
+        elif field_key == "doc_id":
+            widget = self._doc_id_entry
+        elif field_key == "emit_speed":
+            widget = self._speed_entry
+        elif field_key == "emit_max_gap_s":
+            widget = self._gap_entry
+        elif field_key == "browser_channel":
+            widget = self._browser_combo
+        elif field_key == "editor_timeout_s":
+            widget = self._timeout_entry
+        elif field_key == "browser_profile":
+            widget = self._profile_entry
+
+        if widget is not None:
+            with contextlib.suppress(tk.TclError):
+                widget.focus_set()
+
     # -- emission & busy controls ----------------------------------------------
 
     def set_emit_support(self, support: dict[str, tuple[bool, str]]) -> None:
@@ -853,6 +779,41 @@ class Application(ttk.Frame):
         for widget in widgets:
             widget.configure(state=state)
 
+    def _can_replay_existing(self) -> bool:
+        if self._busy or self._record is None:
+            return False
+        if not self.emit_enabled.get():
+            return False
+        target = self.emit_target.get()
+        available, _install = self._support.get(target, (False, ""))
+        return available
+
+    def _refresh_record_action_buttons(self) -> None:
+        has_record = self._record is not None
+        seed = (
+            self._record.get("metadata", {}).get("seed")
+            if isinstance(self._record, dict)
+            else None
+        )
+        has_seed = isinstance(seed, int) and not isinstance(seed, bool)
+
+        if hasattr(self, "save_button"):
+            self.save_button.configure(
+                state="normal" if (has_record and not self._busy) else "disabled"
+            )
+        if hasattr(self, "replay_button"):
+            self.replay_button.configure(
+                state="normal" if self._can_replay_existing() else "disabled"
+            )
+        if hasattr(self, "copy_output_button"):
+            self.copy_output_button.configure(
+                state="normal" if (has_record and not self._busy) else "disabled"
+            )
+        if hasattr(self, "copy_seed_button"):
+            self.copy_seed_button.configure(
+                state="normal" if (has_seed and not self._busy) else "disabled"
+            )
+
     def _set_busy_controls(self, busy: bool, *, emitting: bool = False) -> None:
         self._setup_combo.configure(state="disabled" if busy else "readonly")
         self._sample_button.configure(state="disabled" if busy else "normal")
@@ -861,11 +822,18 @@ class Application(ttk.Frame):
         self._clear_button.configure(state="disabled" if busy else "normal")
         self.text_input.configure(state="disabled" if busy else "normal")
         self._profile_combo.configure(state="disabled" if busy else "readonly")
+        self.reset_defaults_button.configure(state="disabled" if busy else "normal")
         self._emit_check.configure(state="disabled" if busy else "normal")
         for row in self.rows.values():
-            row.entry.configure(state="disabled" if busy else "normal")
+            idle_state = "readonly" if row.field.choices else "normal"
+            row.entry.configure(state="disabled" if busy else idle_state)
         if busy:
             self.save_button.configure(state="disabled")
+            self.replay_button.configure(state="disabled")
+            if hasattr(self, "copy_output_button"):
+                self.copy_output_button.configure(state="disabled")
+            if hasattr(self, "copy_seed_button"):
+                self.copy_seed_button.configure(state="disabled")
             self.stop_button.configure(state="normal" if emitting else "disabled")
             self._set_state(
                 [
@@ -883,10 +851,24 @@ class Application(ttk.Frame):
             )
         else:
             self.stop_button.configure(state="disabled")
-            self.save_button.configure(
-                state="normal" if self._record is not None else "disabled"
-            )
             self._update_emit_state()
+            self._refresh_record_action_buttons()
+
+    def _update_duration_estimates(self) -> None:
+        if not hasattr(self, "text_input") or not hasattr(self, "char_count"):
+            return
+        text = self._current_text()
+        raw_params = self._raw_parameters()
+        raw_emit = self._raw_emit_options()
+        self.char_count.set(
+            format_char_count_status(text, raw_params, raw_emit, record=self._record)
+        )
+        if hasattr(self, "_emit_hint_var"):
+            self._emit_hint_var.set(
+                format_emit_hint(
+                    raw_emit, self._support, text, raw_params, record=self._record
+                )
+            )
 
     def _update_emit_state(self, _event: Optional[tk.Event] = None) -> None:
         if self._busy:
@@ -897,7 +879,7 @@ class Application(ttk.Frame):
                 text="Generate and type…" if enabled else "Generate preview"
             )
         target = self.emit_target.get()
-        available, install = self._support.get(target, (False, ""))
+        available, _install = self._support.get(target, (False, ""))
 
         self._emit_target_combo.configure(
             state="readonly" if enabled else "disabled"
@@ -921,17 +903,10 @@ class Application(ttk.Frame):
             state="readonly" if (live and target == "docs") else "disabled"
         )
 
-        if enabled and not available:
-            self._emit_hint_var.set(
-                f"'{target}' emission is not installed. Enable it with: {install}"
-            )
-        elif enabled and target == "desktop":
-            self._emit_hint_var.set(
-                "Focus the destination editor during the five-second countdown. "
-                "Press Esc or Stop replay to cancel."
-            )
-        else:
-            self._emit_hint_var.set("")
+        self._update_duration_estimates()
+        self._refresh_record_action_buttons()
+        if self._record is not None and hasattr(self, "summary_text"):
+            self._refresh_summary()
 
     # -- actions ---------------------------------------------------------------
 
@@ -943,7 +918,7 @@ class Application(ttk.Frame):
             self.browser_profile.set(path)
 
     def _update_char_count(self) -> None:
-        self.char_count.set(f"{len(self._current_text())} characters")
+        self._update_duration_estimates()
 
     def _text_modified(self, _event: tk.Event) -> None:
         if self.text_input.edit_modified():
@@ -970,14 +945,29 @@ class Application(ttk.Frame):
         except (OSError, ValueError) as exc:
             messagebox.showerror("Could not read the file", str(exc))
             return
+        if len(content) > LARGE_FILE_CONFIRM_CHARS:
+            proceed = messagebox.askyesno(
+                "Large file",
+                (
+                    f"{Path(path).name} contains {len(content):,} characters "
+                    f"(over {LARGE_FILE_CONFIRM_CHARS:,}). Loading very large "
+                    "files into the editor may feel slow. Continue?"
+                ),
+            )
+            if not proceed:
+                self.status.set("Cancelled loading large file.")
+                return
         self.text_input.delete("1.0", "end")
         self.text_input.insert("1.0", content)
         self._update_char_count()
         self.status.set(f"Loaded {len(content)} characters from {Path(path).name}")
         self._log(f"loaded @{path}")
 
+    def _worker_alive(self) -> bool:
+        return self._worker_thread is not None and self._worker_thread.is_alive()
+
     def _generate(self) -> None:
-        if self._busy:
+        if self._busy or self._worker_alive():
             return
 
         text = self._current_text()
@@ -993,15 +983,20 @@ class Application(ttk.Frame):
                     emit_ns.emit, (False, "")
                 )
                 if not available:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"'{emit_ns.emit}' emission is not installed. "
-                        f"Enable it with: {install}"
+                        f"Enable it with: {install}",
+                        tab="replay",
+                        field_key="target",
                     )
         except ValueError as exc:
+            self._focus_validation_error(exc)
             messagebox.showerror("Check the parameters", str(exc))
             self._log(f"error: {exc}")
             return
 
+        self._run_id += 1
+        run_id = self._run_id
         self._busy = True
         self._stop_requested.clear()
         self._set_busy_controls(True, emitting=emit_ns is not None)
@@ -1022,6 +1017,64 @@ class Application(ttk.Frame):
                 kwargs,
                 emit_ns,
                 self.format.get(),
+                run_id,
+            ),
+            daemon=True,
+        )
+        self._worker_thread.start()
+
+    def _replay_record(self) -> None:
+        if self._busy or self._worker_alive():
+            return
+        record = self._record
+        if record is None:
+            messagebox.showinfo("Nothing to replay", "Generate a record first.")
+            return
+
+        try:
+            emit_ns = collect_emit_options(self._raw_emit_options())
+            if emit_ns is None:
+                raise ParameterValidationError(
+                    "Enable live replay before replaying an existing record.",
+                    tab="replay",
+                    field_key="target",
+                )
+            available, install = self._support.get(emit_ns.emit, (False, ""))
+            if not available:
+                raise ParameterValidationError(
+                    f"'{emit_ns.emit}' emission is not installed. "
+                    f"Enable it with: {install}",
+                    tab="replay",
+                    field_key="target",
+                )
+        except ValueError as exc:
+            self._focus_validation_error(exc)
+            messagebox.showerror("Check the parameters", str(exc))
+            self._log(f"error: {exc}")
+            return
+
+        self._run_id += 1
+        run_id = self._run_id
+        self._busy = True
+        self._stop_requested.clear()
+        self._set_busy_controls(True, emitting=True)
+        self.status.set("Replaying existing record…")
+        self._log(
+            f"replaying existing record "
+            f"(target={emit_ns.emit}, speed={emit_ns.emit_speed:g}x)…"
+        )
+
+        self._worker_thread = threading.Thread(
+            target=_run_worker,
+            args=(
+                self._results,
+                self._stop_requested,
+                record.get("target_text", ""),
+                {},
+                emit_ns,
+                self.format.get(),
+                run_id,
+                record,
             ),
             daemon=True,
         )
@@ -1037,6 +1090,7 @@ class Application(ttk.Frame):
         self._stop_requested.set()
         if not self._closing:
             self._closing = True
+            self._run_id += 1
             self._close_deadline = time.monotonic() + CLOSE_TIMEOUT_S
             self._cancel_timer("_drain_job")
         self._cancel_timer("_close_job")
@@ -1062,13 +1116,62 @@ class Application(ttk.Frame):
         self.output.insert("1.0", text)
         self.output.configure(state="disabled")
 
+    def _set_summary_text(self, text: str) -> None:
+        self.summary_text.configure(state="normal")
+        self.summary_text.delete("1.0", "end")
+        self.summary_text.insert("1.0", text)
+        self.summary_text.configure(state="disabled")
+
+    def _refresh_summary(self) -> None:
+        if not hasattr(self, "summary_text"):
+            return
+        record = self._record
+        if record is None:
+            self._set_summary_text("")
+            return
+        speed, max_gap_s, target, _delay = safe_emit_timing_options(
+            self._raw_emit_options()
+        )
+        report = diagnostics.format_realism_report(
+            record,
+            emit_speed=speed,
+            emit_max_gap_s=max_gap_s,
+            emit_target=target,
+        )
+        self._set_summary_text(report)
+
+    def _copy_seed(self) -> None:
+        if self._busy or self._record is None:
+            return
+        seed = self._record.get("metadata", {}).get("seed")
+        if not isinstance(seed, int) or isinstance(seed, bool):
+            return
+        self.clipboard_clear()
+        self.clipboard_append(str(seed))
+        self.status.set(f"Copied seed {seed} to clipboard.")
+
+    def _copy_output(self) -> None:
+        if self._busy or self._record is None:
+            return
+        fmt = self.format.get()
+        payload = render_output(self._record, fmt)
+        self.clipboard_clear()
+        self.clipboard_append(payload)
+        self.status.set(f"Copied {fmt} output to clipboard.")
+
     def _drain(self) -> None:
         self._drain_job = None
         if self._closing or not self.winfo_exists():
             return
         try:
             while True:
-                status, payload, emission = self._results.get_nowait()
+                item = self._results.get_nowait()
+                if len(item) == 4:
+                    msg_run_id, status, payload, emission = item
+                    if msg_run_id != self._run_id:
+                        continue
+                else:
+                    status, payload, emission = item
                 if self._closing or not self.winfo_exists():
                     return
                 if status == "status":
@@ -1082,6 +1185,8 @@ class Application(ttk.Frame):
                         self._set_preview_text(pre_rendered)
                     else:
                         self._refresh_view()
+                    self._refresh_summary()
+                    self._update_duration_estimates()
                     self.save_button.configure(
                         state="disabled" if emission else "normal"
                     )
@@ -1133,6 +1238,8 @@ class Application(ttk.Frame):
         except Exception as exc:
             # Never allow an unexpected UI error to permanently kill polling or
             # lock the application in the busy state.
+            self._run_id += 1
+            self._stop_requested.set()
             self._busy = False
             try:
                 self._set_busy_controls(False)

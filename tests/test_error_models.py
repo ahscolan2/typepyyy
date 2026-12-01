@@ -31,9 +31,17 @@ from typepyyy.error_models import (
     CONFUSION_SETS,
     CONFUSIONS,
     DEFAULT_ERROR_RATE,
+    EXTENDED_STUTTER_KEYS,
+    HAND_MIRROR_MAP,
     KIND_ANTICIPATION,
     KIND_EXCHANGE,
+    KIND_HAND_MIRROR,
+    KIND_INSERTION,
+    KIND_LEXICAL_SLIP,
+    KIND_OMISSION,
     KIND_PERSEVERATION,
+    KIND_SHIFT_MISS,
+    KIND_SHIFT_STICKY,
     KIND_STUTTER,
     PERSEVERATION_DISTANCES,
     STUTTER_KEYS,
@@ -41,7 +49,11 @@ from typepyyy.error_models import (
     ErrorEdit,
     SemanticSubstitution,
     Substitution,
+    delayed_correction_events,
+    extended_candidate_edits,
+    is_grapheme_safe_span,
     is_suffix_edit,
+    lexical_slip_candidate,
 )
 from typepyyy.macro_scripter import replay
 
@@ -757,7 +769,7 @@ def test_the_table_is_lower_case():
 
 
 def test_a_text_without_confusable_words_is_returned_unchanged():
-    text = "Nothing here can be mistaken for another word."
+    text = "Nothing inside this sentence can be mistaken for another word."
     assert SemanticSubstitution(seed=1).maybe_substitute(text) == (text, None)
 
 
@@ -923,3 +935,263 @@ def test_substitution_leaves_the_text_a_valid_target(sample_corpus):
     for text in sample_corpus[::4]:
         new_text, _substitution = substituter.maybe_substitute(text)
         assert replay(scripter.generate_script(new_text)) == new_text
+
+
+# --- extended rich error models, grapheme safety, and delayed correction -----
+
+
+def test_error_edit_and_substitution_use_slots():
+    edit = ErrorEdit(KIND_STUTTER, 0, "t", "tt")
+    sub = Substitution(0, "its", "it's")
+    assert hasattr(ErrorEdit, "__slots__")
+    assert hasattr(Substitution, "__slots__")
+    assert not hasattr(edit, "__dict__")
+    assert not hasattr(sub, "__dict__")
+
+
+def test_apply_edits_rejects_negative_index_with_clear_message(model):
+    bad = ErrorEdit(KIND_STUTTER, -1, "a", "aa")
+    with pytest.raises(ValueError, match="edit index must be >= 0"):
+        model.apply_edits("abc", [bad])
+
+
+def test_expanded_confusion_sets_preserve_originals_and_add_pairs():
+    for expected_pair in (
+        ("their", "there", "they're"),
+        ("its", "it's"),
+        ("led", "lead"),
+        ("where", "were"),
+        ("here", "hear"),
+        ("know", "no"),
+        ("right", "write"),
+        ("piece", "peace"),
+        ("break", "brake"),
+        ("quiet", "quite"),
+    ):
+        assert expected_pair in CONFUSION_SETS
+        for word in expected_pair:
+            assert word in CONFUSIONS
+
+
+def test_extended_stutter_keys_and_hand_mirror_invariants():
+    assert STUTTER_KEYS <= EXTENDED_STUTTER_KEYS
+    assert len(EXTENDED_STUTTER_KEYS) > len(STUTTER_KEYS)
+    assert HAND_MIRROR_MAP
+    for key, mirror in HAND_MIRROR_MAP.items():
+        assert key != mirror
+        assert HAND_MIRROR_MAP[mirror] == key
+
+
+def test_is_grapheme_safe_span_guards_combining_zwj_vs_and_flags():
+    assert is_grapheme_safe_span("hello world", 0, 5)
+    assert is_grapheme_safe_span("hello world", 2, 2)
+
+    # Combining mark (e + combining acute accent)
+    combining = "e\u0301cole"
+    assert not is_grapheme_safe_span(combining, 0, 1)
+    assert not is_grapheme_safe_span(combining, 1, 2)
+    assert not is_grapheme_safe_span(combining, 0, 2)
+    assert not is_grapheme_safe_span(combining, 1, 1)
+    assert is_grapheme_safe_span(combining, 2, 2)
+    assert is_grapheme_safe_span(combining, 2, 6)
+
+    # ZWJ family emoji
+    zwj = "a\U0001f469\u200d\U0001f467b"
+    assert is_grapheme_safe_span(zwj, 0, 1)
+    assert not is_grapheme_safe_span(zwj, 1, 2)
+    assert not is_grapheme_safe_span(zwj, 2, 3)
+    assert not is_grapheme_safe_span(zwj, 3, 4)
+    assert is_grapheme_safe_span(zwj, 4, 5)
+
+    # Variation selector (heart + VS16)
+    vs = "\u2764\ufe0f!"
+    assert not is_grapheme_safe_span(vs, 0, 1)
+    assert not is_grapheme_safe_span(vs, 1, 2)
+    assert is_grapheme_safe_span(vs, 2, 3)
+
+    # Regional indicators (flag)
+    flag = "x\U0001f1fa\U0001f1f8y"
+    assert is_grapheme_safe_span(flag, 0, 1)
+    assert not is_grapheme_safe_span(flag, 1, 2)
+    assert not is_grapheme_safe_span(flag, 2, 3)
+    assert not is_grapheme_safe_span(flag, 1, 3)
+    assert not is_grapheme_safe_span(flag, 2, 2)
+    assert is_grapheme_safe_span(flag, 3, 4)
+
+    # Out-of-bounds / invalid indices
+    assert not is_grapheme_safe_span("abc", -1, 1)
+    assert not is_grapheme_safe_span("abc", 0, 4)
+    assert not is_grapheme_safe_span("abc", 2, 1)
+    assert not is_grapheme_safe_span("abc", True, 2)
+
+
+def test_extended_candidate_edits_emits_all_character_kinds_with_clean_casing():
+    # "The" at 0 -> shift_miss, neighbor, insertion, exchange ("Ht", not "hT"),
+    # stutter, hand_mirror, anticipation ("E").
+    at_cap = extended_candidate_edits("The", 0, neighbor_keys=ms.NEIGHBOR_KEYS)
+    kinds_at_cap = {e.kind for e in at_cap}
+    assert {
+        ms.KIND_NEIGHBOR, KIND_INSERTION, KIND_EXCHANGE, KIND_STUTTER,
+        KIND_SHIFT_MISS, KIND_HAND_MIRROR, KIND_ANTICIPATION,
+    } <= kinds_at_cap
+    exchanges = [e for e in at_cap if e.kind == KIND_EXCHANGE]
+    assert exchanges == [ErrorEdit(KIND_EXCHANGE, 0, "Th", "Ht")]
+    shift_misses = [e for e in at_cap if e.kind == KIND_SHIFT_MISS]
+    assert shift_misses == [ErrorEdit(KIND_SHIFT_MISS, 0, "T", "t")]
+
+    # "The" at 1 ('h') -> shift_sticky ('H'), omission ("he" -> "e"),
+    # perseveration ('t', NOT spurious uppercase 'T').
+    after_cap = extended_candidate_edits("The", 1, neighbor_keys=ms.NEIGHBOR_KEYS)
+    assert ErrorEdit(KIND_SHIFT_STICKY, 1, "h", "H") in after_cap
+    assert ErrorEdit(KIND_OMISSION, 1, "he", "e") in after_cap
+    persev = [e for e in after_cap if e.kind == KIND_PERSEVERATION]
+    assert all(e.typed.islower() for e in persev)
+    assert ErrorEdit(KIND_PERSEVERATION, 1, "h", "t") in persev
+
+    # "camelCase" at 2 ('m') -> anticipation of index 5 ('C') stays lowercase 'c'.
+    camel = extended_candidate_edits("camelCase", 2, neighbor_keys=ms.NEIGHBOR_KEYS)
+    antic = [e for e in camel if e.kind == KIND_ANTICIPATION]
+    assert all(e.typed.islower() for e in antic)
+    assert ErrorEdit(KIND_ANTICIPATION, 2, "m", "c") in antic
+
+    # allow_omission=False disables omission.
+    no_om = extended_candidate_edits(
+        "writing", 2, neighbor_keys=ms.NEIGHBOR_KEYS, allow_omission=False
+    )
+    assert all(e.kind != KIND_OMISSION for e in no_om)
+
+    # Accepts string-valued neighbor_keys as well as list-valued ones.
+    str_neighbors = extended_candidate_edits("the", 0, neighbor_keys={"t": "ry"})
+    assert {e.typed for e in str_neighbors if e.kind == ms.KIND_NEIGHBOR} == {"r", "y"}
+    assert {e.typed for e in str_neighbors if e.kind == KIND_INSERTION} == {"tr", "ty"}
+
+    # Grapheme-unsafe positions emit no candidates.
+    assert extended_candidate_edits("e\u0301cole", 0, neighbor_keys=ms.NEIGHBOR_KEYS) == []
+    assert extended_candidate_edits("e\u0301cole", 1, neighbor_keys=ms.NEIGHBOR_KEYS) == []
+    assert extended_candidate_edits("e\u0301cole", 2, neighbor_keys=ms.NEIGHBOR_KEYS)
+
+    with pytest.raises(IndexError):
+        extended_candidate_edits("abc", 3, neighbor_keys=ms.NEIGHBOR_KEYS)
+    with pytest.raises(IndexError):
+        extended_candidate_edits("abc", True, neighbor_keys=ms.NEIGHBOR_KEYS)
+
+
+def test_lexical_slip_candidate_respects_boundaries_case_and_apostrophes():
+    edit = lexical_slip_candidate("Their house is near.", 0)
+    assert edit is not None
+    assert edit.kind == KIND_LEXICAL_SLIP
+    assert edit.index == 0
+    assert edit.intended == "Their"
+    assert edit.typed in ("There", "They're")
+    assert replay(delayed_correction_events(edit, " ", 300.0)) == "Their "
+
+    # Mid-word and dirty boundaries are rejected.
+    assert lexical_slip_candidate("bits and its", 1) is None
+    assert lexical_slip_candidate("their's_foo", 0) is None
+    assert lexical_slip_candidate("its'", 0) is None
+    assert lexical_slip_candidate("its\u0301", 0) is None
+    assert lexical_slip_candidate("plain words", 0) is None
+
+    # Quoted words and typographic apostrophes work.
+    quoted = lexical_slip_candidate("'its'", 1)
+    assert quoted == ErrorEdit(KIND_LEXICAL_SLIP, 1, "its", "it's")
+    typo_apos = lexical_slip_candidate("The dog\u2019s bowl lost its lid.", 20)
+    assert typo_apos == ErrorEdit(KIND_LEXICAL_SLIP, 20, "its", "it\u2019s")
+
+    # RNG explores all alternatives in multi-member sets.
+    seen = {
+        lexical_slip_candidate("their book", 0, rng=random.Random(seed)).typed
+        for seed in range(20)
+    }
+    assert seen == {"there", "they're"}
+
+    with pytest.raises(IndexError):
+        lexical_slip_candidate("their", 5)
+
+
+def test_delayed_correction_events_handles_spillover_reorient_and_instant_stutter():
+    # General error with spillover + reorient pause.
+    edit = ErrorEdit(ms.KIND_NEIGHBOR, 0, "h", "j")
+    events = delayed_correction_events(
+        edit, "el", 360.0, reorient_pause_ms=85.0
+    )
+    assert replay(events) == "hel"
+    assert [e.op for e in events] == [
+        ms.OP_TYPE, ms.OP_TYPE, ms.OP_TYPE,
+        ms.OP_PAUSE, ms.OP_DELETE, ms.OP_PAUSE,
+        ms.OP_TYPE, ms.OP_TYPE, ms.OP_TYPE,
+    ]
+    assert [e.role for e in events[:3]] == [ms.ROLE_TYPO, ms.ROLE_TEXT, ms.ROLE_TEXT]
+    assert events[3].tag == "typo_detect" and events[3].role == ms.ROLE_TYPO
+    assert events[4].count == 3 and events[4].tag == "typo_backspace"
+    assert events[5].tag == "typo_reorient" and events[5].role == ms.ROLE_CORRECTION
+    assert [e.char for e in events[6:]] == ["h", "e", "l"]
+
+    # Instant single-delete stutter removes only the 1 duplicate char.
+    stutter = ErrorEdit(KIND_STUTTER, 0, "t", "tt")
+    instant = delayed_correction_events(stutter, "", 280.0)
+    assert replay(instant) == "t"
+    assert [e.op for e in instant] == [
+        ms.OP_TYPE, ms.OP_TYPE, ms.OP_PAUSE, ms.OP_DELETE,
+    ]
+    assert [e.role for e in instant] == [
+        ms.ROLE_TEXT, ms.ROLE_TYPO, ms.ROLE_TYPO, ms.ROLE_CORRECTION,
+    ]
+    assert instant[2].tag == "typo_detect"
+    assert instant[3].count == 1 and instant[3].tag == "typo_backspace"
+
+    # Disabling instant_stutter_single_delete or adding spillover deletes full span.
+    full_stutter = delayed_correction_events(
+        stutter, "", 280.0, instant_stutter_single_delete=False
+    )
+    assert replay(full_stutter) == "t"
+    assert any(e.op == ms.OP_DELETE and e.count == 2 for e in full_stutter)
+
+    spilled_stutter = delayed_correction_events(stutter, "he", 280.0)
+    assert replay(spilled_stutter) == "the"
+    assert any(e.op == ms.OP_DELETE and e.count == 4 for e in spilled_stutter)
+
+    # Omission with spillover replays cleanly.
+    omission = ErrorEdit(KIND_OMISSION, 2, "it", "t")
+    om_events = delayed_correction_events(omission, "ng", 320.0)
+    assert replay(om_events) == "itng"
+    assert any(e.op == ms.OP_DELETE and e.count == 3 for e in om_events)
+
+    # Validation on pause durations.
+    for bad in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="reaction_pause_ms"):
+            delayed_correction_events(edit, "", bad)
+        with pytest.raises(ValueError, match="reorient_pause_ms"):
+            delayed_correction_events(edit, "", 100.0, reorient_pause_ms=bad)
+
+
+def test_is_grapheme_safe_span_guards_indic_virama_conjuncts_and_hangul_jamo():
+    # Devanagari Virama conjunct: "क्षत्रिय" = [क्ष(0..3), त्रि(3..7), य(7..8)].
+    indic = "क्षत्रिय"
+    assert not is_grapheme_safe_span(indic, 0, 1)
+    assert not is_grapheme_safe_span(indic, 1, 2)
+    assert not is_grapheme_safe_span(indic, 2, 3)
+    assert not is_grapheme_safe_span(indic, 0, 3)
+    assert not is_grapheme_safe_span(indic, 2, 2)
+    assert is_grapheme_safe_span(indic, 3, 3)
+    assert not is_grapheme_safe_span(indic, 3, 4)
+    assert not is_grapheme_safe_span(indic, 5, 6)
+    assert is_grapheme_safe_span(indic, 7, 8)
+    assert extended_candidate_edits(indic, 2, neighbor_keys=ms.NEIGHBOR_KEYS) == []
+
+    # Hangul Jamo syllable: L + V + T forms one 3-codepoint UAX #29 cluster.
+    jamo = "\u1100\u1161\u11a8"
+    assert not is_grapheme_safe_span(jamo, 0, 1)
+    assert not is_grapheme_safe_span(jamo, 1, 2)
+    assert not is_grapheme_safe_span(jamo, 2, 3)
+    assert not is_grapheme_safe_span(jamo, 0, 3)
+    assert not is_grapheme_safe_span(jamo, 1, 1)
+    assert not is_grapheme_safe_span(jamo, 2, 2)
+    assert extended_candidate_edits(jamo, 1, neighbor_keys=ms.NEIGHBOR_KEYS) == []
+
+    # Local-window offset alignment past index 16.
+    padded = ("a" * 24) + indic + " " + jamo + ("b" * 24)
+    assert not is_grapheme_safe_span(padded, 24 + 2, 24 + 3)
+    assert is_grapheme_safe_span(padded, 24 + 7, 24 + 8)
+    jamo_start = 24 + len(indic) + 1
+    assert not is_grapheme_safe_span(padded, jamo_start + 1, jamo_start + 2)

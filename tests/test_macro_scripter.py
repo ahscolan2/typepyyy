@@ -13,7 +13,10 @@ import statistics
 
 import pytest
 
+from typepyyy import emit_common
+from typepyyy import error_models as em
 from typepyyy import macro_scripter as ms
+from typepyyy import pipeline
 from typepyyy.macro_scripter import (
     MacroScripter,
     ScriptEvent,
@@ -407,11 +410,15 @@ def test_typos_appear_as_a_four_event_correction_sequence(long_prose):
         assert delete.count == 1 and delete.role == ms.ROLE_CORRECTION
         assert retyped.op == ms.OP_TYPE and retyped.role == ms.ROLE_CORRECTION
 
-        # A typo is a neighbouring key, and never the character it replaces.
+        # A typo is a neighbouring key (with Shift applied, e.g. P/L + ';' -> ':'),
+        # and never the character it replaces.
         assert typed.char != retyped.char
         neighbours = ms.NEIGHBOR_KEYS[retyped.char.lower()]
-        assert typed.char.lower() in neighbours
-        assert typed.char.isupper() == retyped.char.isupper()
+        expected_neighbours = {
+            MacroScripter._apply_shift_to_neighbor(retyped.char, n)
+            for n in neighbours
+        }
+        assert typed.char in expected_neighbours
 
 
 def test_typos_only_happen_on_keys_the_neighbour_table_knows():
@@ -768,3 +775,300 @@ def test_reported_corpus_index_is_stable():
     from conftest import build_corpus
 
     assert build_corpus() == CORPUS
+
+
+# --- tags, abbreviations, double-pause suppression, profiles, validation -----
+
+
+def test_uppercase_p_and_l_four_event_sequence_uses_shifted_colon():
+    text = "PLPLPLPLPLPLPLPLPLPLPLPL"
+    script = MacroScripter(
+        seed=1, typo_rate=1.0, r_burst_probability=0.0, structural_revision_rate=0.0
+    ).generate_script(text)
+    assert replay(script) == text
+
+    typo_chars = set()
+    for idx, event in enumerate(script):
+        if event.op == ms.OP_TYPE and event.role == ms.ROLE_TYPO:
+            typed, pause, delete, retyped = script[idx:idx + 4]
+            assert pause.op == ms.OP_PAUSE and pause.tag == "typo_detect"
+            assert delete.op == ms.OP_DELETE and delete.count == 1
+            assert delete.tag == "typo_backspace"
+            expected = {
+                MacroScripter._apply_shift_to_neighbor(retyped.char, n)
+                for n in ms.NEIGHBOR_KEYS[retyped.char.lower()]
+            }
+            assert typed.char in expected
+            typo_chars.add(typed.char)
+    assert ":" in typo_chars
+    assert ";" not in typo_chars
+
+
+def test_script_event_uses_slots_and_omits_internal_tag_from_to_dict():
+    assert hasattr(ScriptEvent, "__slots__")
+    ev_pause = ScriptEvent(ms.OP_PAUSE, duration_ms=123.456, tag="burst_end")
+    ev_delete = ScriptEvent(ms.OP_DELETE, count=2, role=ms.ROLE_CORRECTION, tag="typo_backspace")
+    assert not hasattr(ev_pause, "__dict__")
+    assert ev_pause.tag == "burst_end"
+    assert ev_delete.tag == "typo_backspace"
+    assert ev_pause.to_dict() == {
+        "op": ms.OP_PAUSE, "role": ms.ROLE_TEXT, "duration_ms": 123.456,
+    }
+    assert ev_delete.to_dict() == {
+        "op": ms.OP_DELETE, "role": ms.ROLE_CORRECTION, "count": 2,
+    }
+    assert "tag" not in ev_pause.to_dict()
+    assert "tag" not in ev_delete.to_dict()
+
+
+def test_all_pauses_and_deletes_carry_documented_tags(long_prose):
+    expected_pause_tags = {
+        "boundary_clause", "boundary_sentence", "boundary_paragraph",
+        "burst_end", "word_load", "typo_detect", "typo_reorient",
+        "revision_think", "revision_retype",
+    }
+    expected_delete_tags = {"typo_backspace", "revision_backspace"}
+    text = f"{long_prose}\n\n{long_prose}"
+    for model in ms.TYPO_MODELS:
+        script = MacroScripter(
+            seed=7, typo_model=model, typo_rate=0.1, session_chars=400
+        ).generate_script(text)
+        assert replay(script) == text
+        for event in script:
+            assert "tag" not in event.to_dict()
+            if event.op == ms.OP_PAUSE:
+                assert event.tag in expected_pause_tags
+            elif event.op == ms.OP_DELETE:
+                assert event.tag in expected_delete_tags
+
+
+@pytest.mark.parametrize(
+    "token,expected",
+    [
+        ("Dr.", "word"),
+        ("Mr.", "word"),
+        ("Mrs.", "word"),
+        ("Ms.", "word"),
+        ("Prof.", "word"),
+        ("e.g.", "word"),
+        ("(e.g.", "word"),
+        ("i.e.", "word"),
+        ("etc.", "word"),
+        ("vs.", "word"),
+        ("U.S.", "word"),
+        ("U.S.A.", "word"),
+        ("Ph.D.", "word"),
+        ("a.m.", "word"),
+        ('"etc."', "word"),
+        ("e.g.,", "clause"),
+        ("Dr.!", "sentence"),
+        ("U.S.?", "sentence"),
+        ("end.\u00bb", "sentence"),
+        ("end!\u201d", "sentence"),
+        ("word...", "sentence"),
+    ],
+)
+def test_context_after_ignores_abbreviations_and_handles_guillemets(token, expected):
+    assert MacroScripter._context_after(token) == expected
+
+
+def test_abbreviations_do_not_trigger_sentence_revisions():
+    text = "Dr. Smith visited the U.S. office (e.g. Boston) yesterday."
+    script = MacroScripter(
+        seed=1, typo_rate=0.0, r_burst_probability=0.0, structural_revision_rate=1.0
+    ).generate_script(text)
+    assert replay(script) == text
+    deletes = [e for e in script if e.op == ms.OP_DELETE]
+    # Only the actual full sentence at "yesterday." triggers a structural revision.
+    assert len(deletes) == 1
+    assert deletes[0].count == len(text)
+
+
+def test_double_pause_is_suppressed_at_burst_end(long_prose):
+    # After an R-burst revision, no redundant burst_end pause follows retype.
+    r_script = MacroScripter(
+        seed=11, typo_rate=0.0, r_burst_probability=1.0, structural_revision_rate=0.0
+    ).generate_script(long_prose)
+    assert replay(r_script) == long_prose
+    for idx in range(1, len(r_script)):
+        if r_script[idx].op == ms.OP_PAUSE and r_script[idx].tag == "burst_end":
+            assert r_script[idx - 1].role != ms.ROLE_REVISION_RETYPE
+
+    # After a sentence boundary pause before a space, no burst_end pause fires
+    # immediately after that space.
+    s_script = MacroScripter(
+        seed=6, typo_rate=0.0, r_burst_probability=0.0, structural_revision_rate=0.0
+    ).generate_script(("One two three four. Five six seven eight. " * 10).strip())
+    for idx in range(2, len(s_script)):
+        if s_script[idx].op == ms.OP_PAUSE and s_script[idx].tag == "burst_end":
+            assert not (
+                s_script[idx - 1].op == ms.OP_TYPE
+                and s_script[idx - 1].char.isspace()
+                and s_script[idx - 2].op == ms.OP_PAUSE
+                and s_script[idx - 2].tag in ("boundary_sentence", "boundary_paragraph")
+            )
+
+
+def test_profile_validation_and_timing_engine_profiles_fallback(monkeypatch):
+    import types
+
+    for profile in ("novice", "slow", "average", "fast", "expert"):
+        scripter = MacroScripter(seed=1, profile=profile)
+        assert scripter.profile == profile
+
+    for bad in ("turbo", "", 0, None, True):
+        with pytest.raises(ValueError, match="unknown profile"):
+            MacroScripter(profile=bad)
+
+    # Works cleanly when timing_engine.PROFILES is absent.
+    monkeypatch.setattr(ms.timing_engine, "PROFILES", None, raising=False)
+    novice = MacroScripter(seed=1, profile="novice", typo_model="rich")
+    assert novice._p_burst_range == (4, 7)
+
+    # Picks up timing_engine.PROFILES dynamically when present.
+    custom = types.SimpleNamespace(p_burst_range=(5, 9), spillover_prob=0.33)
+    monkeypatch.setattr(
+        ms.timing_engine, "PROFILES", {"custom_tier": custom}, raising=False
+    )
+    picked = MacroScripter(seed=1, profile="custom_tier", typo_model="rich")
+    assert picked._p_burst_range == (5, 9)
+    assert picked._spillover_prob == pytest.approx(0.33)
+    with pytest.raises(ValueError, match="unknown profile"):
+        MacroScripter(profile="novice")
+
+
+@pytest.mark.parametrize(
+    "bad_event,match",
+    [
+        (ScriptEvent(ms.OP_TYPE, char=None), "no char"),
+        (ScriptEvent(ms.OP_TYPE, char=""), "exactly one"),
+        (ScriptEvent(ms.OP_TYPE, char="ab"), "exactly one"),
+        (ScriptEvent(ms.OP_TYPE, char=123), "exactly one"),
+        (ScriptEvent(ms.OP_DELETE, count=True), "integer"),
+        (ScriptEvent(ms.OP_DELETE, count=1.5), "integer"),
+        (ScriptEvent(ms.OP_DELETE, count="1"), "integer"),
+        (ScriptEvent(ms.OP_DELETE, count=-1), ">= 0"),
+        (ScriptEvent(ms.OP_PAUSE, duration_ms=True), "finite and >= 0"),
+        (ScriptEvent(ms.OP_PAUSE, duration_ms="5"), "finite and >= 0"),
+        (ScriptEvent(ms.OP_PAUSE, duration_ms=-0.1), "finite and >= 0"),
+        (ScriptEvent(ms.OP_PAUSE, duration_ms=float("nan")), "finite and >= 0"),
+        (ScriptEvent(ms.OP_SESSION_GAP, duration_ms=float("inf")), "finite and >= 0"),
+        (ScriptEvent("UNKNOWN"), "unknown script op"),
+    ],
+)
+def test_validate_script_event_error_paths(bad_event, match):
+    with pytest.raises(ValueError, match=match):
+        ms.validate_script_event(bad_event)
+
+
+def test_generate_script_rejects_non_string_input():
+    scripter = MacroScripter(seed=1)
+    for bad in (None, 123, b"bytes", ["a"]):
+        with pytest.raises(TypeError, match="text must be str"):
+            scripter.generate_script(bad)
+
+
+def test_choose_spillover_never_includes_newlines():
+    # Direct unit test (kills M23): spillover must never cross a newline even
+    # when word_end spans across one.
+    scripter = MacroScripter(seed=7, typo_model="rich", profile="expert")
+    edit = em.ErrorEdit("neighbor", 0, "a", "s")
+    seen = set()
+    for _ in range(100):
+        spill = scripter._choose_spillover(
+            "ab\ncd", edit, word_end=5, allow_trailing_space=False
+        )
+        assert "\n" not in spill
+        assert spill in ("", "b")
+        seen.add(spill)
+    assert "b" in seen
+
+
+def test_choose_spillover_and_rich_mode_preserve_grapheme_clusters():
+    # Direct unit test (kills M24): spillover must stop before combining marks.
+    scripter = MacroScripter(seed=11, typo_model="rich", profile="expert")
+    edit = em.ErrorEdit("neighbor", 0, "c", "v")
+    seen = set()
+    for _ in range(100):
+        spill = scripter._choose_spillover(
+            "cafe\u0301", edit, word_end=5, allow_trailing_space=False
+        )
+        assert "e" not in spill and "\u0301" not in spill
+        assert spill in ("", "a", "af")
+        seen.add(spill)
+    assert "af" in seen
+
+    # End-to-end rich-mode records over combining accents and Devanagari Virama
+    # conjuncts (Bug F2) must pass emit_common.validate_live_text across 20 seeds.
+    combining_text = "cafe\u0301 " * 20
+    indic_text = "क्षत्रिय हिन्दी परीक्षण वाक्य। " * 3
+    combining_typos = 0
+    for seed in range(20):
+        rec_comb = pipeline.generate(
+            combining_text,
+            profile="expert",
+            typo_model="rich",
+            seed=seed,
+            typo_rate=0.25,
+            r_burst_probability=0.0,
+            structural_revision_rate=0.0,
+        )
+        emit_common.validate_live_text(rec_comb)
+        combining_typos += sum(rec_comb["error_kinds"].values())
+
+        rec_indic = pipeline.generate(
+            indic_text,
+            profile="average",
+            typo_model="rich",
+            seed=seed,
+            typo_rate=0.25,
+            r_burst_probability=0.0,
+            structural_revision_rate=0.0,
+        )
+        emit_common.validate_live_text(rec_indic)
+    assert combining_typos > 0
+
+
+def test_rich_mode_scales_p_burst_length_across_skill_tiers():
+    # Kills M29: rich mode uses profile-specific P-burst ranges, so novices hit
+    # burst_end pauses far more frequently than experts over 400 words.
+    text = ("alpha beta gamma delta " * 100).strip()
+    novice_script = MacroScripter(
+        seed=13,
+        profile="novice",
+        typo_model="rich",
+        typo_rate=0.0,
+        r_burst_probability=0.0,
+        structural_revision_rate=0.0,
+    ).generate_script(text)
+    expert_script = MacroScripter(
+        seed=13,
+        profile="expert",
+        typo_model="rich",
+        typo_rate=0.0,
+        r_burst_probability=0.0,
+        structural_revision_rate=0.0,
+    ).generate_script(text)
+
+    novice_pauses = sum(
+        1 for e in novice_script if e.op == ms.OP_PAUSE and e.tag == "burst_end"
+    )
+    expert_pauses = sum(
+        1 for e in expert_script if e.op == ms.OP_PAUSE and e.tag == "burst_end"
+    )
+    assert expert_pauses > 0
+    assert novice_pauses > expert_pauses * 1.8
+
+    # Neighbor mode preserves P_BURST_RANGE regardless of profile.
+    neighbor_novice = MacroScripter(
+        seed=13,
+        profile="novice",
+        typo_model="neighbor",
+        typo_rate=0.0,
+        r_burst_probability=0.0,
+        structural_revision_rate=0.0,
+    ).generate_script(text)
+    neighbor_pauses = sum(
+        1 for e in neighbor_novice if e.op == ms.OP_PAUSE and e.tag == "burst_end"
+    )
+    assert novice_pauses > neighbor_pauses * 1.4

@@ -139,9 +139,26 @@ def build_executable(
     debug_console: bool = False,
     onedir: bool = False,
 ) -> int:
-    """Invoke PyInstaller to build Typepyyy.exe from the trusted spec file."""
+    """Invoke PyInstaller to build Typepyyy.exe from a trusted spec file.
+
+    PyInstaller executes the spec file as Python code, so ``spec_path`` must
+    refer to an existing regular file from a trusted source.
+    """
     if not spec_path.exists():
         print(f"ERROR: Spec file not found at {spec_path}", file=sys.stderr)
+        return 1
+    if not spec_path.is_file():
+        print(
+            f"ERROR: Spec path must be an existing regular file: {spec_path}",
+            file=sys.stderr,
+        )
+        return 1
+    spec_path = spec_path.resolve()
+    if not spec_path.is_file():
+        print(
+            f"ERROR: Spec path must be an existing regular file: {spec_path}",
+            file=sys.stderr,
+        )
         return 1
 
     repo_root = Path(__file__).parent.resolve()
@@ -173,7 +190,9 @@ def build_executable(
     print(" ".join(cmd))
     print("-" * 50)
 
-    result = subprocess.run(cmd, check=False, env=env)  # noqa: S603
+    result = subprocess.run(  # noqa: S603
+        cmd, check=False, env=env, cwd=repo_root
+    )
     print("-" * 50)
 
     if result.returncode != 0:
@@ -197,7 +216,9 @@ def build_executable(
     digest = compute_sha256(exe_path)
     checksum_path = dist_dir / f"{exe_name}.sha256"
     rel_target = f"{artifact_name}/{exe_name}" if onedir else exe_name
-    checksum_path.write_text(f"{digest} *{rel_target}\n", encoding="utf-8")
+    checksum_path.write_text(
+        f"{digest} *{rel_target}\n", encoding="utf-8", newline="\n"
+    )
 
     licenses_src = repo_root / "THIRD_PARTY_LICENSES.txt"
     if licenses_src.exists():
@@ -219,7 +240,9 @@ def build_executable(
         },
     }
     (dist_dir / "build-info.json").write_text(
-        json.dumps(build_info, indent=2) + "\n", encoding="utf-8"
+        json.dumps(build_info, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
     )
 
     size_mb = exe_path.stat().st_size / (1024 * 1024)
@@ -257,7 +280,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--spec",
         default="Typepyyy.spec",
-        help="Path to the trusted PyInstaller spec file (default: Typepyyy.spec).",
+        help=(
+            "Path to a trusted PyInstaller spec file (default: Typepyyy.spec). "
+            "Must be an existing regular file; PyInstaller executes spec files as Python."
+        ),
     )
     parser.add_argument(
         "--dist-dir",

@@ -20,14 +20,16 @@ import os
 import sys
 import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from typepyyy.emit_common import (
     SHIFTED_TO_BASE,
     ReplayCancelled,
     finite_number,
-    iter_timeline,
+    iter_execution_timeline,
+    physical_key,
     run_timeline,
+    safe_stderr_print,
     validate_live_text,
 )
 
@@ -46,6 +48,22 @@ SHIFT_PAIRS: dict[str, str] = {base: shifted for shifted, base in SHIFTED_TO_BAS
 
 _UNSHIFTED_SYMBOLS = frozenset(SHIFT_PAIRS)
 _SHIFTED_TO_BASE: dict[str, str] = {shifted: base for base, shifted in SHIFT_PAIRS.items()}
+
+# Win32 virtual-key codes for pre-start safety checks.
+_VK_CAPITAL = 0x14
+_WIN32_MODIFIER_VKS = (
+    0x10,  # VK_SHIFT
+    0x11,  # VK_CONTROL
+    0x12,  # VK_MENU (Alt)
+    0x5B,  # VK_LWIN
+    0x5C,  # VK_RWIN
+)
+_MODIFIER_WAIT_MAX_S = 2.0
+_FOCUS_POLL_INTERVAL_S = 0.025
+
+# Win32 LoadLibraryEx flag restricting DLL search to %SystemRoot%\System32 to
+# prevent DLL planting from the current working directory.
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 
 # Isolated Win32 user32 handle so we never mutate ctypes.windll.user32 global
 # state shared with pynput or other libraries.
@@ -96,7 +114,11 @@ def _get_win32_user32():
         import ctypes
         from ctypes import wintypes
 
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32 = ctypes.WinDLL(
+            "user32",
+            use_last_error=True,
+            winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
         user32.GetForegroundWindow.argtypes = []
         user32.GetForegroundWindow.restype = wintypes.HWND
         user32.GetWindowThreadProcessId.argtypes = [
@@ -104,20 +126,70 @@ def _get_win32_user32():
             ctypes.POINTER(wintypes.DWORD),
         ]
         user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.GetKeyState.argtypes = [ctypes.c_int]
+        user32.GetKeyState.restype = wintypes.SHORT
+        user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        user32.GetAsyncKeyState.restype = wintypes.SHORT
         _WIN32_USER32 = user32
     return _WIN32_USER32
 
 
-def _foreground_window():
-    """Return an identifier for the active foreground window/app when supported.
+def _win32_caps_lock_on() -> bool:
+    """True on Windows when Caps Lock is currently toggled on."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(_get_win32_user32().GetKeyState(_VK_CAPITAL) & 1)
+    except Exception:
+        return False
 
-    On Windows, returns the foreground HWND (or None when no window is focused).
-    On macOS, returns the frontmost application's PID if AppKit is installed.
-    Returns None when the platform does not expose foreground window identity.
+
+def _win32_any_modifier_down() -> bool:
+    """True on Windows when Shift, Ctrl, Alt, or Win is physically held."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = _get_win32_user32()
+        return any(
+            bool(user32.GetAsyncKeyState(vk) & 0x8000) for vk in _WIN32_MODIFIER_VKS
+        )
+    except Exception:
+        return False
+
+
+def _darwin_foreground_pid() -> Optional[int]:
+    """Return the frontmost application's PID on macOS safely and freshly.
+
+    Wraps Objective-C calls in an autorelease pool (preventing per-poll leaks)
+    and prefers Quartz CGWindowListCopyWindowInfo over NSWorkspace so CLI
+    processes without a running NSRunLoop never observe stale frontmost state.
     """
-    if sys.platform == "win32":
-        return _get_win32_user32().GetForegroundWindow()
-    if sys.platform == "darwin":
+    pool_cm: Any = contextlib.nullcontext()
+    with contextlib.suppress(Exception):
+        import objc  # type: ignore[import-not-found]
+
+        pool_fn = getattr(objc, "autorelease_pool", None)
+        if callable(pool_fn):
+            pool_cm = pool_fn()
+
+    with pool_cm:
+        with contextlib.suppress(Exception):
+            import Quartz  # type: ignore[import-not-found]
+
+            options = (
+                Quartz.kCGWindowListOptionOnScreenOnly
+                | Quartz.kCGWindowListExcludeDesktopElements
+            )
+            windows = Quartz.CGWindowListCopyWindowInfo(
+                options, Quartz.kCGNullWindowID
+            )
+            if windows:
+                for info in windows:
+                    if info.get("kCGWindowLayer") == 0 and info.get("kCGWindowAlpha", 1) > 0:
+                        pid = info.get("kCGWindowOwnerPID")
+                        if pid is not None:
+                            return int(pid)
+
         try:
             from AppKit import NSWorkspace  # type: ignore[import-not-found]
 
@@ -125,12 +197,25 @@ def _foreground_window():
             return int(app.processIdentifier()) if app is not None else None
         except Exception:
             return None
+
+
+def _foreground_window():
+    """Return an identifier for the active foreground window/app when supported.
+
+    On Windows, returns the foreground HWND (or None when no window is focused).
+    On macOS, returns the frontmost application's PID via Quartz/AppKit.
+    Returns None when the platform does not expose foreground window identity.
+    """
+    if sys.platform == "win32":
+        return _get_win32_user32().GetForegroundWindow()
+    if sys.platform == "darwin":
+        return _darwin_foreground_pid()
     return None
 
 
 def _window_belongs_to_current_process(window_handle) -> bool:
     """True if `window_handle` belongs to this Typepyyy process."""
-    if window_handle is None:
+    if not window_handle:
         return False
     if sys.platform == "win32":
         import ctypes
@@ -146,25 +231,15 @@ def _window_belongs_to_current_process(window_handle) -> bool:
     return False
 
 
-def _safe_stderr_print(message: str) -> None:
-    """Write a status line to stderr without failing on non-UTF-8 consoles."""
-    stream = sys.stderr
-    if stream is None:
-        return
-    try:
-        print(message, file=stream, flush=True)
-    except UnicodeEncodeError:
-        encoding = getattr(stream, "encoding", None) or "ascii"
-        safe = message.encode(encoding, errors="replace").decode(encoding, errors="replace")
-        print(safe, file=stream, flush=True)
+_safe_stderr_print = safe_stderr_print
 
 
-def _safe_release_all(controller, held: dict, shift_held: bool, shift_key, listener) -> None:
+def _safe_release_all(controller, held: dict, held_shifts: dict, listener) -> None:
     """Release all held keys and stop the listener, even under repeated Ctrl+C."""
     for key in list(held.values()):
         with contextlib.suppress(BaseException):
             controller.release(key)
-    if shift_held:
+    for shift_key in list(held_shifts.values()):
         with contextlib.suppress(BaseException):
             controller.release(shift_key)
     if listener is not None:
@@ -187,12 +262,25 @@ def emit_to_desktop(
 ) -> dict:
     """Replay the record's keystroke clock as real key events on the desktop."""
     initial_delay_s = finite_number(initial_delay_s, "initial_delay_s")
-    events = list(iter_timeline(record, speed=speed, max_gap_s=max_gap_s))
+    events = list(iter_execution_timeline(record, speed=speed, max_gap_s=max_gap_s))
     validate_live_text(record)
+    keystrokes = record.get("keystrokes", [])
     if should_abort is not None and should_abort():
-        return {"dispatched": 0, "aborted": True, "duration_s": 0.0}
+        return {
+            "emitter": "desktop",
+            "keystrokes": len(keystrokes),
+            "dispatched": 0,
+            "aborted": True,
+            "duration_s": 0.0,
+        }
     if not events:
-        return {"dispatched": 0, "aborted": False, "duration_s": 0.0}
+        return {
+            "emitter": "desktop",
+            "keystrokes": len(keystrokes),
+            "dispatched": 0,
+            "aborted": False,
+            "duration_s": 0.0,
+        }
     try:
         from pynput import keyboard
     except ImportError as exc:
@@ -204,11 +292,16 @@ def emit_to_desktop(
     target_window = None
     focus_lost = False
     abort_reason: Optional[str] = None
+    last_focus_check = 0.0
 
-    def cancelled() -> bool:
-        nonlocal focus_lost
-        if target_window is not None and _foreground_window() != target_window:
-            focus_lost = True
+    def cancelled(*, force_focus: bool = False) -> bool:
+        nonlocal focus_lost, last_focus_check
+        if target_window is not None and not focus_lost:
+            now = time.perf_counter()
+            if force_focus or (now - last_focus_check) >= _FOCUS_POLL_INTERVAL_S:
+                last_focus_check = now
+                if _foreground_window() != target_window:
+                    focus_lost = True
         return (
             focus_lost
             or abort_requested.is_set()
@@ -216,7 +309,7 @@ def emit_to_desktop(
         )
 
     def status(message: str) -> None:
-        _safe_stderr_print(message)
+        safe_stderr_print(message)
         if on_status:
             on_status(message)
 
@@ -231,34 +324,44 @@ def emit_to_desktop(
             return getattr(keyboard.Key, spec.name)
         return keyboard.KeyCode.from_char(spec.char)
 
+    def resolve_shift(side: str = "left"):
+        attr = "shift_r" if side == "right" else "shift_l"
+        return getattr(keyboard.Key, attr, keyboard.Key.shift)
+
     controller = keyboard.Controller()
-    held: dict[int, object] = {}
-    shift_held = False
+    held: dict[tuple[str, str], object] = {}
+    held_shifts: dict[str, object] = {}
 
     def dispatch(event: str, keystroke: dict) -> None:
-        nonlocal shift_held
-        if cancelled():
+        if cancelled(force_focus=True):
             raise ReplayCancelled()
+        if keystroke.get("kind") == "modifier" and keystroke.get("modifier") == "shift":
+            side = keystroke.get("side", "left")
+            if side not in ("left", "right"):
+                side = "left"
+            shift_key = resolve_shift(side)
+            if event == "down":
+                controller.press(shift_key)
+                held_shifts[side] = shift_key
+            else:
+                held_key = held_shifts.get(side, shift_key)
+                controller.release(held_key)
+                held_shifts.pop(side, None)
+            return
+
         spec = describe_keystroke(keystroke)
         key = resolve(spec)
+        slot = (
+            ("backspace", "")
+            if keystroke.get("kind") == "backspace"
+            else ("key", physical_key(keystroke["char"]))
+        )
         if event == "down":
-            shift_pressed_here = False
-            try:
-                if spec.shift:
-                    controller.press(keyboard.Key.shift)
-                    shift_pressed_here = True
-                    shift_held = True
-                if cancelled():
-                    raise ReplayCancelled()
-                held[id(keystroke)] = key
-                controller.press(key)
-            finally:
-                if shift_pressed_here:
-                    controller.release(keyboard.Key.shift)
-                    shift_held = False
+            controller.press(key)
+            held[slot] = key
         else:
             controller.release(key)
-            held.pop(id(keystroke), None)
+            held.pop(slot, None)
 
     listener = keyboard.Listener(on_press=_on_press)
     listener_started = False
@@ -275,12 +378,19 @@ def emit_to_desktop(
                 "Warning: Esc keyboard listener did not start (check OS input/accessibility permissions)."
             )
 
+        if sys.platform.startswith("linux") and os.environ.get("WAYLAND_DISPLAY"):
+            status(
+                "Warning: Wayland session detected (WAYLAND_DISPLAY is set). "
+                "Global Esc cancellation and synthetic desktop typing via pynput may be "
+                "blocked by the compositor; use an X11/XWayland session or Docs replay if needed."
+            )
+
         if initial_delay_s > 0:
             status("Focus the target editor. Press Esc or Stop replay to cancel.")
-        deadline = time.monotonic() + initial_delay_s
+        deadline = time.perf_counter() + initial_delay_s
         last_second = None
         while not cancelled():
-            remaining = deadline - time.monotonic()
+            remaining = deadline - time.perf_counter()
             if remaining <= 0.0:
                 break
             second = max(1, int(remaining + 0.999))
@@ -293,41 +403,62 @@ def emit_to_desktop(
             result = {"dispatched": 0, "aborted": True, "duration_s": 0.0}
         else:
             target_window = _foreground_window()
-            if sys.platform == "win32" and target_window is None:
+            last_focus_check = time.perf_counter()
+            if sys.platform == "win32" and not target_window:
                 abort_reason = "no_target_window"
                 status(
                     "Replay cancelled: no active target window was focused."
                 )
                 result = {"dispatched": 0, "aborted": True, "duration_s": 0.0}
-            elif target_window is not None and _window_belongs_to_current_process(target_window):
+            elif target_window and _window_belongs_to_current_process(target_window):
                 abort_reason = "self_window"
                 status(
                     "Replay cancelled: focus is still on Typepyyy instead of the target editor."
                 )
                 result = {"dispatched": 0, "aborted": True, "duration_s": 0.0}
             else:
-                if target_window is None and sys.platform != "win32":
+                if not target_window and sys.platform != "win32":
                     status(
                         "Note: automatic focus-change detection is unavailable on this platform; "
                         "keep the target editor focused and press Esc or Stop replay to cancel."
                     )
-                status(
-                    f"Typing {len(record['keystrokes'])} keystrokes. "
-                    "Press Esc or Stop replay to cancel."
-                )
-                result = run_timeline(
-                    events, dispatch, should_abort=cancelled
-                )
+                if sys.platform == "win32":
+                    if _win32_caps_lock_on():
+                        status(
+                            "Warning: Caps Lock is ON; typed letters will have inverted case."
+                        )
+                    if _win32_any_modifier_down():
+                        status(
+                            "Waiting briefly for held modifier keys (Shift/Ctrl/Alt/Win) to be released..."
+                        )
+                        mod_deadline = time.perf_counter() + _MODIFIER_WAIT_MAX_S
+                        while not cancelled() and _win32_any_modifier_down():
+                            remaining_mod = mod_deadline - time.perf_counter()
+                            if remaining_mod <= 0.0:
+                                break
+                            time.sleep(min(0.05, remaining_mod))
+                if cancelled(force_focus=True):
+                    result = {"dispatched": 0, "aborted": True, "duration_s": 0.0}
+                else:
+                    status(
+                        f"Typing {len(keystrokes)} keystrokes. "
+                        "Press Esc or Stop replay to cancel."
+                    )
+                    result = run_timeline(
+                        events, dispatch, should_abort=cancelled
+                    )
     except KeyboardInterrupt:
         result = {"dispatched": 0, "aborted": True, "duration_s": 0.0}
     finally:
         _safe_release_all(
             controller,
             held,
-            shift_held,
-            keyboard.Key.shift,
+            held_shifts,
             listener if listener_started else None,
         )
+
+    result["emitter"] = "desktop"
+    result["keystrokes"] = len(keystrokes)
 
     if focus_lost:
         abort_reason = "focus_changed"

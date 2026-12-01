@@ -11,6 +11,7 @@ targets of 0.20 / 0.35 / 0.50 with a per-seed sd of about 0.05, and a mean
 dwell near 116ms.
 """
 
+from itertools import pairwise
 import math
 import random
 import statistics
@@ -201,11 +202,11 @@ def test_no_dwell_falls_below_the_floor():
 
 
 def test_emitted_dwell_respects_the_floor_on_every_profile(prose):
-    for profile in te.PROFILE_MULTIPLIERS:
+    for profile in te.PROFILE_NAMES:
+        spec = te.get_profile(profile)
         engine = TimingEngine(profile=profile, seed=1)
-        multiplier = te.PROFILE_MULTIPLIERS[profile]
         for timing in type_out(engine, prose):
-            assert timing.dwell_ms >= te.DWELL_FLOOR * multiplier
+            assert timing.dwell_ms >= spec.dwell_floor_ms
 
 
 # --- autocorrelation ---------------------------------------------------------
@@ -727,3 +728,547 @@ def test_b_is_a_left_index_key():
     assert te.FINGER_MAP["b"] == te.FINGER_MAP["g"] == te.FINGER_MAP["t"]
     assert engine._base_delay("g", "b") == te.BASE_DELAY_SAME_FINGER
     assert engine._base_delay("b", "n") == te.BASE_DELAY_ALTERNATE_HAND
+
+
+# --- 5 skill profiles & TypingProfile contract ------------------------------
+
+
+def test_profile_catalog_and_multipliers_contract():
+    assert te.PROFILE_NAMES == ("novice", "slow", "average", "fast", "expert")
+    assert te.PROFILE_ORDER == te.PROFILE_NAMES
+    assert tuple(te.PROFILES.keys()) == te.PROFILE_NAMES
+    assert te.PROFILE_MULTIPLIERS == {
+        name: te.PROFILES[name].iki_multiplier for name in te.PROFILE_NAMES
+    }
+    assert te.PROFILE_MULTIPLIERS["slow"] == 1.5
+    assert te.PROFILE_MULTIPLIERS["average"] == 1.0
+    assert te.PROFILE_MULTIPLIERS["fast"] == 0.7
+
+    for name in te.PROFILE_NAMES:
+        spec = te.get_profile(name)
+        assert isinstance(spec, te.TypingProfile)
+        assert spec.name == name
+        assert spec.label.isascii()
+        assert spec.description.isascii()
+        assert spec.dwell_floor_ms == te.DWELL_FLOOR
+
+    # Monotonic progression across skill tiers.
+    specs = [te.get_profile(n) for n in te.PROFILE_NAMES]
+    assert [s.target_wpm for s in specs] == sorted(s.target_wpm for s in specs)
+    assert [s.iki_multiplier for s in specs] == sorted(
+        (s.iki_multiplier for s in specs), reverse=True
+    )
+    assert [s.rollover_prob for s in specs] == sorted(s.rollover_prob for s in specs)
+    assert [s.dwell_mean_ms for s in specs] == sorted(
+        (s.dwell_mean_ms for s in specs), reverse=True
+    )
+
+
+@pytest.mark.parametrize("bad", ["", "pro", "NOVICE", None, 42])
+def test_get_profile_rejects_unknown_names(bad):
+    with pytest.raises(ValueError, match="unknown profile"):
+        te.get_profile(bad)
+
+
+@pytest.mark.slow
+def test_all_five_profiles_are_ordered_and_hit_target_wpm(prose):
+    text = prose * 4
+    rates = {
+        profile: statistics.mean(profile_wpm(profile, text, seed) for seed in SEEDS)
+        for profile in te.PROFILE_NAMES
+    }
+    assert (
+        rates["novice"]
+        < rates["slow"]
+        < rates["average"]
+        < rates["fast"]
+        < rates["expert"]
+    )
+    assert rates["novice"] == pytest.approx(26.0, abs=3.5)
+    assert rates["slow"] == pytest.approx(35.0, abs=4.0)
+    assert rates["average"] == pytest.approx(52.0, abs=2.5)
+    assert rates["fast"] == pytest.approx(74.0, abs=5.0)
+    assert rates["expert"] == pytest.approx(100.0, abs=10.0)
+
+
+def test_dwell_is_decoupled_from_iki_multiplier_across_profiles(prose):
+    # Dhakal et al. (CHI 2018): dwell shifts only modestly across skill tiers
+    # (128 ms novice -> 96 ms expert), never proportionally to iki_multiplier.
+    means = {}
+    for profile in te.PROFILE_NAMES:
+        engine = TimingEngine(profile=profile, seed=7)
+        timings = type_out(engine, prose * 4)
+        means[profile] = statistics.mean(t.dwell_ms for t in timings)
+    assert 118.0 <= means["novice"] <= 142.0
+    assert 108.0 <= means["average"] <= 126.0
+    assert 86.0 <= means["expert"] <= 108.0
+    assert means["novice"] > means["average"] > means["expert"]
+
+
+def test_rollover_rate_scales_monotonically_with_skill(prose):
+    text = prose * 4
+    rates = {}
+    for profile in te.PROFILE_NAMES:
+        engine = TimingEngine(profile=profile, seed=11)
+        timings = type_out(engine, text)
+        overlaps = sum(
+            1
+            for prev, curr in pairwise(timings)
+            if curr.rollover or curr.iki_ms < prev.dwell_ms
+        )
+        rates[profile] = overlaps / len(timings)
+    assert (
+        rates["novice"]
+        <= rates["slow"]
+        < rates["average"]
+        < rates["fast"]
+        < rates["expert"]
+    )
+
+
+# --- WPM invariance & two-timescale AR(1) -----------------------------------
+
+
+@pytest.mark.slow
+def test_wpm_is_invariant_across_target_autocorrelation(prose):
+    # Exact -0.5 * var_a lognormal mean-drift compensation keeps WPM stable
+    # regardless of target_autocorrelation.
+    text = prose * 6
+    wpms = []
+    for target in (0.0, 0.20, 0.35, 0.50):
+        rates = []
+        for seed in SEEDS:
+            engine = TimingEngine(seed=seed, target_autocorrelation=target)
+            timings = type_out(engine, text)
+            rates.append(keystroke_wpm(timings, len(text)))
+        wpms.append(statistics.mean(rates))
+    assert max(wpms) - min(wpms) < 2.5
+
+
+def test_calibrate_mid_stream_does_not_mutate_latent_speed(prose):
+    engine = TimingEngine(seed=5, target_autocorrelation=0.4)
+    engine.calibrate(prose * 2)
+    for ch in prose[:40]:
+        engine.next_keystroke(ch)
+    before_a = engine._a
+    engine.calibrate(prose * 3)
+    assert engine._a == before_a
+
+
+def test_streaming_calibrate_matches_direct_log_base_moments(prose):
+    # Verify the O(1)-memory streaming accumulator matches the exact
+    # two-pass variance and lag-1 autocorrelation of log(_effective_base).
+    engine = TimingEngine(seed=3, target_autocorrelation=0.35)
+    text = prose * 2
+    logs = []
+    prev = None
+    prev_prev = None
+    prev_shifted = False
+    counts: dict[str, int] = {}
+    for ch in text:
+        if prev is not None:
+            logs.append(
+                math.log(
+                    engine._effective_base(
+                        prev,
+                        ch,
+                        counts,
+                        prev_prev_char=prev_prev,
+                        prev_shifted=prev_shifted,
+                    )
+                )
+            )
+            dg = engine._base_key(prev) + engine._base_key(ch)
+            counts[dg] = counts.get(dg, 0) + 1
+        prev_prev = prev
+        prev = ch
+        prev_shifted = engine._needs_shift(ch)
+
+    mean_l = math.fsum(logs) / len(logs)
+    ss = math.fsum((x - mean_l) ** 2 for x in logs)
+    var_base = ss / len(logs)
+    rho_base = (
+        math.fsum(
+            (logs[i] - mean_l) * (logs[i + 1] - mean_l)
+            for i in range(len(logs) - 1)
+        )
+        / ss
+    )
+    expected_var_a = max(
+        0.0,
+        (0.35 * (engine._var_e + var_base) - rho_base * var_base)
+        / (engine.phi - 0.35),
+    )
+
+    engine.calibrate(text)
+    assert engine.var_a == pytest.approx(expected_var_a, rel=1e-9, abs=1e-12)
+
+
+# --- shifted-Gamma dwell, skewness, autocorrelation & key classes -----------
+
+
+@pytest.mark.slow
+def test_shifted_gamma_dwell_is_positively_skewed():
+    engine = TimingEngine(seed=42)
+    samples = np.array([engine._sample_dwell() for _ in range(100_000)])
+    centered = (samples - samples.mean()) / samples.std()
+    skewness = float(np.mean(centered ** 3))
+    # Analytic skewness of shifted Gamma(k=14.44) is 2 / sqrt(14.44) ~= 0.526.
+    assert skewness == pytest.approx(0.526, abs=0.05)
+
+
+def test_emitted_dwell_has_positive_autocorrelation_and_pace_coupling(prose):
+    text = prose * 6
+    acfs = []
+    corrs = []
+    max_dwell = 0.0
+    for seed in range(10):
+        engine = TimingEngine(seed=seed)
+        timings = type_out(engine, text)
+        dwells = np.array([t.dwell_ms for t in timings[1:]])
+        ikis = np.array([t.iki_ms for t in timings[1:]])
+        acfs.append(float(np.corrcoef(dwells[:-1], dwells[1:])[0, 1]))
+        corrs.append(float(np.corrcoef(dwells, ikis)[0, 1]))
+        max_dwell = max(max_dwell, float(dwells.max()))
+    assert statistics.mean(acfs) > 0.05
+    assert statistics.mean(corrs) > 0.05
+    assert max_dwell < te.DWELL_MEAN + 8 * te.DWELL_STD
+
+
+def test_key_class_dwell_ordering():
+    engine = TimingEngine(seed=7)
+    home_dwells = [engine.next_keystroke("f").dwell_ms for _ in range(400)]
+    engine2 = TimingEngine(seed=7)
+    enter_dwells = [engine2.next_keystroke("\n").dwell_ms for _ in range(400)]
+    assert statistics.mean(home_dwells) < statistics.mean(enter_dwells)
+
+
+# --- QWERTY biomechanics, spacebar asymmetry, bigrams/trigrams --------------
+
+
+def test_same_key_repeat_is_faster_than_same_finger_different_key():
+    engine = TimingEngine(seed=0)
+    # Same finger (left middle): 'e'->'e' repeat vs 'd'->'e' 1-row vs 'c'->'e' 2-row vs 'c'->'3' 3-row.
+    repeat = engine._effective_base("e", "e")
+    one_row = engine._effective_base("d", "e")
+    two_row = engine._effective_base("c", "e")
+    three_row = engine._effective_base("c", "3")
+    assert repeat < one_row < two_row < three_row
+
+
+def test_inward_same_hand_roll_is_faster_than_outward_roll():
+    engine = TimingEngine(seed=0)
+    # Left hand: s(ring)->f(index) inward vs f(index)->s(ring) outward (home row).
+    # Right hand: l(ring)->j(index) inward vs j(index)->l(ring) outward (home row).
+    assert engine._effective_base("s", "f") < engine._effective_base("f", "s")
+    assert engine._effective_base("l", "j") < engine._effective_base("j", "l")
+
+
+def test_spacebar_word_onset_asymmetry():
+    engine = TimingEngine(seed=0)
+    to_space = engine._effective_base("d", " ")
+    from_space = engine._effective_base(" ", "d")
+    assert to_space < from_space
+
+
+def test_digit_run_adaptation_reduces_number_row_reach_penalty():
+    engine = TimingEngine(seed=0)
+    # Entering number row ('f' -> '7', alt hands) vs staying in a digit run ('4' -> '7', alt hands).
+    entering = engine._effective_base("f", "7")
+    continuing = engine._effective_base("4", "7")
+    assert continuing < entering
+
+
+def test_pinky_and_ring_penalties_and_skill_hand_alternation():
+    avg = TimingEngine(profile="average", seed=0)
+    # Home row opposite hand from 'f': 'j'(index) < 'l'(ring) < ';'(pinky).
+    assert (
+        avg._effective_base("f", "j")
+        < avg._effective_base("f", "l")
+        < avg._effective_base("f", ";")
+    )
+
+    novice = TimingEngine(profile="novice", seed=0)
+    expert = TimingEngine(profile="expert", seed=0)
+    # Relative to same-hand diff-finger ('d'->'f'), expert gains more from
+    # hand alternation ('f'->'j') than novice does.
+    novice_ratio = novice._effective_base("f", "j") / novice._effective_base("d", "f")
+    expert_ratio = expert._effective_base("f", "j") / expert._effective_base("d", "f")
+    assert expert_ratio < novice_ratio
+
+
+def test_trigram_boost_and_graded_familiarity():
+    engine = TimingEngine(profile="average", seed=0, familiarity_boost=0.20)
+    without_trigram = engine._effective_base("h", "e", prev_prev_char="z")
+    with_trigram = engine._effective_base("h", "e", prev_prev_char="t")
+    assert with_trigram < without_trigram
+
+    # Graded repetition familiarity via count dict approaches full boost smoothly.
+    c0 = engine._effective_base("x", "j", {})
+    c1 = engine._effective_base("x", "j", {"xj": 1})
+    c3 = engine._effective_base("x", "j", {"xj": 3})
+    full_set = engine._effective_base("x", "j", {"xj"})
+    assert c0 > c1 > c3 > full_set
+    assert full_set == pytest.approx(c0 * 0.80)
+
+
+# --- Shift continuity and lead/lag ------------------------------------------
+
+
+def test_shift_continuity_and_lead_lag_timings():
+    engine = TimingEngine(profile="average", seed=4)
+    lead_lo, lead_hi = te.get_profile("average").shift_lead_range_ms
+    lag_lo, lag_hi = te.get_profile("average").shift_lag_range_ms
+
+    # Base delay ordering: acquisition > continuous hold > plain, and release > plain.
+    plain = engine._effective_base("a", "k")
+    acquire = engine._effective_base("a", "K")
+    cont_hold = engine._effective_base("A", "K")
+    release = engine._effective_base("A", "k")
+    assert acquire > cont_hold > plain
+    assert release > plain
+
+    # Streaming Shift lead/lag on "aTHEb".
+    t_a = engine.next_keystroke("a")
+    t_t = engine.next_keystroke("T")
+    t_h = engine.next_keystroke("H")
+    t_e = engine.next_keystroke("E")
+    t_b = engine.next_keystroke("b")
+
+    assert t_a.shift_lead_ms == 0.0 and t_a.shift_lag_ms == 0.0
+    assert lead_lo <= t_t.shift_lead_ms <= lead_hi
+    assert lag_lo <= t_t.shift_lag_ms <= lag_hi
+    # Continuing held Shift run emits zero fresh lead, positive release lag.
+    assert t_h.shift_lead_ms == 0.0
+    assert lag_lo <= t_h.shift_lag_ms <= lag_hi
+    assert t_e.shift_lead_ms == 0.0
+    assert lag_lo <= t_e.shift_lag_ms <= lag_hi
+    # Unshifted after Shift emits zero lead/lag.
+    assert t_b.shift_lead_ms == 0.0 and t_b.shift_lag_ms == 0.0
+
+
+# --- Backspace burst mechanics & literal '\b' separation --------------------
+
+
+def test_backspace_burst_acceleration_autorepeat_braking_and_resume():
+    initial_ikis = []
+    burst_ikis = []
+    autorepeat_ikis = []
+    brake_ikis = []
+    initial_dwells = []
+    burst_dwells = []
+    resume_ikis = []
+    normal_ikis = []
+
+    for seed in range(25):
+        eng = TimingEngine(profile="average", seed=seed, warmup_strength=0.0, fatigue_rate=0.0)
+        for ch in "hello world ":
+            eng.next_keystroke(ch)
+        # 10-char revision wipe: idx 0 reach, 1..4 burst, 5..7 auto-repeat, 8..9 braking.
+        run_len = 10
+        for idx in range(run_len):
+            t = eng.next_keystroke(
+                BACKSPACE,
+                is_backspace=True,
+                role="revision_delete",
+                tag="revision_backspace",
+                run_index=idx,
+                run_length=run_len,
+            )
+            if idx == 0:
+                initial_ikis.append(t.iki_ms)
+                initial_dwells.append(t.dwell_ms)
+            elif 1 <= idx <= 4:
+                burst_ikis.append(t.iki_ms)
+                burst_dwells.append(t.dwell_ms)
+            elif 5 <= idx <= 7:
+                autorepeat_ikis.append(t.iki_ms)
+            else:
+                brake_ikis.append(t.iki_ms)
+
+        # First resumed char gets post-correction return-to-home slowing.
+        t_resume = eng.next_keystroke("t")
+        resume_ikis.append(t_resume.iki_ms)
+
+        # Compare against a matched engine that never backspaced.
+        ctrl = TimingEngine(profile="average", seed=seed, warmup_strength=0.0, fatigue_rate=0.0)
+        for ch in "hello world ":
+            ctrl.next_keystroke(ch)
+        normal_ikis.append(ctrl.next_keystroke("t").iki_ms)
+
+    assert statistics.mean(burst_ikis) < statistics.mean(initial_ikis)
+    assert statistics.mean(burst_dwells) < statistics.mean(initial_dwells)
+    assert all(40.0 <= v <= 50.0 for v in autorepeat_ikis)
+    assert statistics.mean(brake_ikis) > statistics.mean(autorepeat_ikis) * 2.0
+    assert statistics.mean(resume_ikis) > statistics.mean(normal_ikis) * 1.15
+
+
+def test_literal_backspace_character_is_separated_from_delete_burst():
+    # Passing is_backspace=False for literal '\b' must NOT engage delete-burst
+    # acceleration, OS auto-repeat, or post-correction resume slowing.
+    lit_ikis = []
+    del_ikis = []
+    for seed in range(20):
+        e_lit = TimingEngine(profile="average", seed=seed, warmup_strength=0.0, fatigue_rate=0.0)
+        e_del = TimingEngine(profile="average", seed=seed, warmup_strength=0.0, fatigue_rate=0.0)
+        e_lit.next_keystroke("a")
+        e_del.next_keystroke("a")
+        for idx in range(8):
+            lit_ikis.append(
+                e_lit.next_keystroke(
+                    BACKSPACE, is_backspace=False, run_index=idx, run_length=8
+                ).iki_ms
+            )
+            del_ikis.append(
+                e_del.next_keystroke(
+                    BACKSPACE, is_backspace=True, run_index=idx, run_length=8
+                ).iki_ms
+            )
+    assert statistics.mean(lit_ikis) > statistics.mean(del_ikis) * 1.5
+    assert min(lit_ikis) > 50.0
+
+
+# --- Same-finger physical flight floor & public finger_of -------------------
+
+
+def test_same_finger_non_repeat_enforces_physical_flight_floor():
+    # Use expert profile (fastest IKIs) on dense same-finger non-repeat pairs.
+    stream = "dededefrfrujukiklolodededefrfrjuju" * 10
+    for profile in te.PROFILE_NAMES:
+        spec = te.get_profile(profile)
+        engine = TimingEngine(profile=profile, seed=3)
+        prev_char = None
+        prev_dwell = None
+        for ch in stream:
+            timing = engine.next_keystroke(ch)
+            if prev_char is not None and prev_dwell is not None:
+                pf, cf = te.finger_of(prev_char), te.finger_of(ch)
+                if pf == cf and pf not in (0, 11) and prev_char != ch:
+                    assert timing.iki_ms >= prev_dwell + spec.min_same_finger_flight_ms - 1e-9
+                    assert not timing.rollover
+            prev_char = ch
+            prev_dwell = timing.dwell_ms
+
+
+def test_public_finger_of_matches_engine_methods():
+    engine = TimingEngine(seed=0)
+    samples = ["a", "A", "!", " ", "\t", "\n", "\r", BACKSPACE, "b", "n", "日"]
+    for ch in samples:
+        assert te.finger_of(ch) == engine.finger_of(ch) == engine._finger(ch)
+
+
+# --- Additional validation edge cases ---------------------------------------
+
+
+@pytest.mark.parametrize("bad_seed", [-1, -100, True, False, 1.5, "42"])
+def test_validate_seed_rejects_invalid_values(bad_seed):
+    with pytest.raises(ValueError, match="seed"):
+        te.validate_seed(bad_seed)
+    with pytest.raises(ValueError, match="seed"):
+        TimingEngine(seed=bad_seed)
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"phi": 0.0}, "phi"),
+        ({"phi": 1.0}, "phi"),
+        ({"phi": True}, "phi"),
+        ({"phi": float("nan")}, "phi"),
+        ({"target_autocorrelation": float("nan")}, "target_autocorrelation"),
+        ({"target_autocorrelation": float("inf")}, "target_autocorrelation"),
+        ({"target_autocorrelation": True}, "target_autocorrelation"),
+        ({"fatigue_rate": te.MAX_FATIGUE_RATE + 0.1}, "fatigue_rate"),
+        ({"warmup_strength": float("inf")}, "warmup_strength"),
+        ({"familiarity_boost": float("nan")}, "familiarity_boost"),
+    ],
+)
+def test_timing_engine_validation_edge_cases(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        TimingEngine(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"run_index": -1}, "run_index"),
+        ({"run_index": True}, "run_index"),
+        ({"run_length": 0}, "run_length"),
+        ({"run_length": -2}, "run_length"),
+        ({"run_length": False}, "run_length"),
+    ],
+)
+def test_next_keystroke_rejects_invalid_run_bounds(kwargs, match):
+    engine = TimingEngine(seed=0)
+    with pytest.raises(ValueError, match=match):
+        engine.next_keystroke("a", **kwargs)
+
+
+def test_non_adjacent_same_finger_presses_clear_earlier_release():
+    # Extreme autocorrelation + fatigue can drive intervening opposite-hand IKIs
+    # down to MIN_IKI_MS (15 ms); per-finger release tracking ensures the later
+    # same-finger keydown still clears the earlier key's scheduled release.
+    text = "The Quick Brown Fox Jumps Over The Lazy Dog. Hey! Why? Yes, No. Aha!"
+    for target in (0.85, 0.8999):
+        engine = TimingEngine(
+            profile="novice",
+            seed=1751,
+            fatigue_rate=10.0,
+            target_autocorrelation=target,
+        )
+        engine.calibrate(text)
+        spec = engine.profile_spec
+        clock = 0.0
+        last_release_by_finger: dict[int, tuple[float, str]] = {}
+        prev_finger = 0
+        prev_key = ""
+        for idx, ch in enumerate(text):
+            timing = engine.next_keystroke(ch)
+            if idx > 0:
+                clock += timing.iki_ms
+            if timing.prev_overlap_ms > 0.0 and prev_finger > 0:
+                prev_rel, prev_k = last_release_by_finger[prev_finger]
+                last_release_by_finger[prev_finger] = (
+                    max(prev_rel, clock + timing.prev_overlap_ms),
+                    prev_k,
+                )
+            finger = te.finger_of(ch)
+            base_k = te._base_key_of(ch)
+            if finger > 0 and finger in last_release_by_finger:
+                prev_rel, prev_k = last_release_by_finger[finger]
+                min_flight = (
+                    spec.min_same_finger_flight_ms
+                    if prev_k != base_k
+                    else 0.5 * spec.min_same_finger_flight_ms
+                )
+                assert clock >= prev_rel + min_flight - 1e-9
+            if finger > 0:
+                last_release_by_finger[finger] = (clock + timing.dwell_ms, base_k)
+            prev_finger = finger
+            prev_key = base_k
+        assert prev_key
+
+
+def test_reset_context_and_reset_speed_clear_finger_release_tracking():
+    engine = TimingEngine(profile="average", seed=5)
+    for ch in "hello world":
+        engine.next_keystroke(ch)
+    assert engine._finger_release_ms
+    assert engine._key_release_ms
+
+    engine.reset_context()
+    assert engine._finger_release_ms == {}
+    assert engine._key_release_ms == {}
+
+    for ch in "hello world":
+        engine.next_keystroke(ch)
+    assert engine._finger_release_ms
+    assert engine._active_ms > 0.0
+
+    engine.reset_speed()
+    assert engine._active_ms == 0.0
+    assert engine._finger_release_ms == {}
+    assert engine._key_release_ms == {}
+    # Next same-finger keystroke must not inflate from stale pre-reset release times.
+    after_reset = engine.next_keystroke("d")
+    assert after_reset.iki_ms < 5_000.0
