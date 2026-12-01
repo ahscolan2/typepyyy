@@ -11,6 +11,7 @@ Here there is one event list, one clock, and one invariant:
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+import inspect
 from itertools import pairwise
 import math
 import secrets
@@ -25,13 +26,70 @@ from typepyyy.timing_engine import BACKSPACE, TimingEngine, validate_seed
 KIND_KEY = "key"
 KIND_BACKSPACE = "backspace"
 
+# Standard writing-process threshold (ms) for long pauses and P/R-bursts.
+BURST_PAUSE_THRESHOLD_MS = 2000.0
+
+_NEXT_KEYSTROKE_CONTEXT_KWARGS = frozenset(
+    {"is_backspace", "role", "tag", "run_index", "run_length"}
+)
+
 
 def _round_ms(value: float) -> float:
     """Round a millisecond figure to 3 decimals and normalize -0.0 to 0.0."""
-    return round(value, 3) + 0.0
+    return round(float(value), 3) + 0.0
 
 
-@dataclass
+def _supports_keystroke_context(next_keystroke) -> bool:
+    """True if `next_keystroke` accepts the pipeline context keyword arguments."""
+    try:
+        params = inspect.signature(next_keystroke).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        return True
+    kw_names = {
+        p.name
+        for p in params
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    return _NEXT_KEYSTROKE_CONTEXT_KWARGS <= kw_names
+
+
+def _quantile(sorted_values: Sequence[float], q: float) -> float:
+    """Linear-interpolated quantile in [0, 1] over a pre-sorted sequence."""
+    n = len(sorted_values)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(sorted_values[0])
+    pos = q * (n - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return float(sorted_values[lo])
+    frac = pos - lo
+    return float(
+        sorted_values[lo] + frac * (sorted_values[hi] - sorted_values[lo])
+    )
+
+
+def _std(values: Sequence[float]) -> float:
+    """Population standard deviation using math.fsum. Returns 0.0 if < 2 values."""
+    n = len(values)
+    if n < 2:
+        return 0.0
+    if min(values) == max(values):
+        return 0.0
+    mean = math.fsum(values) / n
+    variance = math.fsum((v - mean) ** 2 for v in values) / n
+    return float(math.sqrt(max(0.0, variance)))
+
+
+@dataclass(slots=True)
 class KeyEvent:
     """One physical keystroke on the absolute timeline. Times in ms."""
 
@@ -63,7 +121,7 @@ class KeyEvent:
         }
 
 
-@dataclass
+@dataclass(slots=True)
 class Interval:
     """A pause or session gap on the absolute timeline."""
 
@@ -81,7 +139,7 @@ class Interval:
         }
 
 
-@dataclass
+@dataclass(slots=True)
 class Timeline:
     events: list[KeyEvent] = field(default_factory=list)
     intervals: list[Interval] = field(default_factory=list)
@@ -98,7 +156,9 @@ class Timeline:
 
     @property
     def session_gap_ms(self) -> float:
-        return sum(i.duration_ms for i in self.intervals if i.kind == "session_gap")
+        return math.fsum(
+            i.duration_ms for i in self.intervals if i.kind == "session_gap"
+        )
 
     @property
     def active_time_ms(self) -> float:
@@ -145,7 +205,12 @@ def build_timeline(
     script: list[ScriptEvent], engine: TimingEngine
 ) -> Timeline:
     """Place keys and silences on one clock, including leading/trailing waits."""
-    engine.calibrate(script_key_sequence(script))
+    all_keys = script_key_sequence(script)
+    typed_chars = [e.char for e in script if e.op == ms.OP_TYPE]
+    # Calibrate on the typed character stream when long enough so multi-char
+    # backspace bursts (which execute in a separate burst/auto-repeat regime)
+    # do not distort the prose digraph variance/autocorrelation estimate.
+    engine.calibrate(typed_chars if len(typed_chars) >= 30 else all_keys)
     timeline = Timeline()
     last_keydown: Optional[float] = None
     last_release_ms = 0.0
@@ -153,7 +218,12 @@ def build_timeline(
     resuming_after_gap = False
     held_by_key: dict[tuple[str, str], KeyEvent] = {}
     held_by_finger: dict[int, KeyEvent] = {}
-    finger_of = getattr(engine, "_finger", None)
+    finger_of = getattr(engine, "finger_of", None) or getattr(
+        engine, "_finger", None
+    )
+    if not callable(finger_of):
+        finger_of = None
+    pass_context = _supports_keystroke_context(engine.next_keystroke)
 
     for event in script:
         if event.op in (ms.OP_PAUSE, ms.OP_SESSION_GAP):
@@ -177,12 +247,33 @@ def build_timeline(
             continue
 
         if event.op == ms.OP_TYPE:
-            actions = [(event.char, KIND_KEY)]
+            actions = [(event.char, KIND_KEY, 0, 1)]
         else:  # DELETE; script_key_sequence has validated every operation.
-            actions = [(BACKSPACE, KIND_BACKSPACE)] * event.count
+            actions = [
+                (BACKSPACE, KIND_BACKSPACE, run_index, event.count)
+                for run_index in range(event.count)
+            ]
 
-        for char, kind in actions:
-            timing = engine.next_keystroke(char)
+        for char, kind, run_index, run_length in actions:
+            if pass_context:
+                if kind == KIND_BACKSPACE:
+                    timing = engine.next_keystroke(
+                        char,
+                        is_backspace=True,
+                        role=event.role,
+                        tag=event.tag,
+                        run_index=run_index,
+                        run_length=run_length,
+                    )
+                else:
+                    timing = engine.next_keystroke(
+                        char,
+                        is_backspace=False,
+                        role=event.role,
+                        tag=event.tag,
+                    )
+            else:
+                timing = engine.next_keystroke(char)
             if not (
                 math.isfinite(timing.iki_ms)
                 and math.isfinite(timing.dwell_ms)
@@ -244,7 +335,10 @@ def build_timeline(
             previous_same_key = held_by_key.get(identity)
             if previous_same_key is not None:
                 clipped.append(previous_same_key)
-            finger = finger_of(char) if callable(finger_of) else 0
+            if kind == KIND_KEY and char == BACKSPACE:
+                finger = 0
+            else:
+                finger = finger_of(char) if finger_of is not None else 0
             if finger != 0:
                 previous_same_finger = held_by_finger.get(finger)
                 if previous_same_finger is not None and previous_same_finger not in clipped:
@@ -329,25 +423,44 @@ def summarize(text: str, timeline: Timeline, script: list[ScriptEvent]) -> dict:
     key_events = [e for e in timeline.events if e.kind == KIND_KEY]
     backspaces = [e for e in timeline.events if e.kind == KIND_BACKSPACE]
 
-    # Split motor intervals into per-session runs at motor_iki_ms == 0.0
-    # boundaries so autocorrelation never pairs across independent sessions.
-    motor_segments: list[list[float]] = []
+    # Split prose motor intervals into per-session runs (excluding session-gap
+    # resumes and backspace bursts, whose rapid tapping / OS key-repeat regime
+    # follows hardware cadence rather than the stationary prose AR(1) state).
+    acf_segments: list[list[float]] = []
     current_segment: list[float] = []
-    for e in timeline.events[1:]:
-        if math.isfinite(e.motor_iki_ms) and e.motor_iki_ms > 0.0:
+    for prev, e in pairwise(timeline.events):
+        if (
+            e.kind == KIND_KEY
+            and prev.kind == KIND_KEY
+            and math.isfinite(e.motor_iki_ms)
+            and e.motor_iki_ms > 0.0
+        ):
             current_segment.append(e.motor_iki_ms)
         elif current_segment:
-            motor_segments.append(current_segment)
+            acf_segments.append(current_segment)
             current_segment = []
     if current_segment:
-        motor_segments.append(current_segment)
+        acf_segments.append(current_segment)
 
-    motor = [v for seg in motor_segments for v in seg]
+    motor = [
+        e.motor_iki_ms
+        for e in timeline.events[1:]
+        if math.isfinite(e.motor_iki_ms) and e.motor_iki_ms > 0.0
+    ]
     ikis = [
         e.iki_ms
         for e in timeline.events[1:]
         if math.isfinite(e.iki_ms) and e.iki_ms > 0.0
     ]
+    # Measure dwell on character keystrokes (falling back to all events when a
+    # synthetic timeline has only backspaces) so OS key-repeat Backspace ticks
+    # do not distort human finger key-press duration statistics.
+    dwell_source = key_events if key_events else timeline.events
+    dwells = [e.dwell_ms for e in dwell_source if math.isfinite(e.dwell_ms)]
+
+    sorted_ikis = sorted(ikis)
+    sorted_motor = sorted(motor)
+    sorted_dwells = sorted(dwells)
 
     total_ms = _round_ms(timeline.total_time_ms)
     session_gap_ms = _round_ms(timeline.session_gap_ms)
@@ -364,33 +477,149 @@ def summarize(text: str, timeline: Timeline, script: list[ScriptEvent]) -> dict:
         e.count for e in script
         if e.op == ms.OP_DELETE and e.role == ms.ROLE_REVISION_DELETE
     )
+    correction_backspaces = sum(
+        1 for e in backspaces if e.role == ms.ROLE_CORRECTION
+    )
+
+    # Contiguous backspace bursts in the finished keystroke stream.
+    backspace_burst_lens: list[int] = []
+    current_bs_run = 0
+    for e in timeline.events:
+        if e.kind == KIND_BACKSPACE:
+            current_bs_run += 1
+        elif current_bs_run:
+            backspace_burst_lens.append(current_bs_run)
+            current_bs_run = 0
+    if current_bs_run:
+        backspace_burst_lens.append(current_bs_run)
+
+    # Pause interval telemetry (strictly excludes session_gap intervals).
+    pause_intervals = [i for i in timeline.intervals if i.kind == "pause"]
+    pause_durations = [
+        i.duration_ms for i in pause_intervals if math.isfinite(i.duration_ms)
+    ]
+    sorted_pauses = sorted(pause_durations)
+    total_pause_raw = math.fsum(pause_durations) if pause_durations else 0.0
+    total_pause_ms = _round_ms(total_pause_raw)
+    thinking_pauses = sum(
+        1 for i in pause_intervals if i.role == ms.ROLE_TEXT
+    )
+    typo_pauses = sum(
+        1
+        for i in pause_intervals
+        if i.role in (ms.ROLE_TYPO, ms.ROLE_CORRECTION)
+    )
+    revision_pauses = sum(
+        1
+        for i in pause_intervals
+        if i.role in (ms.ROLE_REVISION_DELETE, ms.ROLE_REVISION_RETYPE)
+    )
+    long_pauses_2s = sum(
+        1 for d in pause_durations if d >= BURST_PAUSE_THRESHOLD_MS
+    )
+    pause_time_ratio = (
+        round(min(1.0, total_pause_raw / active_ms), 4) + 0.0
+        if active_ms > 0.0
+        else 0.0
+    )
+
+    # Fluency P/R-bursts: contiguous character production terminated by a
+    # deletion (R-burst) or a pause >= 2000 ms / session gap (P-burst).
+    burst_lengths: list[int] = []
+    current_burst_chars = 0
+    for e in timeline.events:
+        if e.kind == KIND_BACKSPACE:
+            if current_burst_chars:
+                burst_lengths.append(current_burst_chars)
+                current_burst_chars = 0
+        else:
+            if current_burst_chars and (
+                e.iki_ms >= BURST_PAUSE_THRESHOLD_MS
+                or (e.motor_iki_ms == 0.0 and e.iki_ms > 0.0)
+            ):
+                burst_lengths.append(current_burst_chars)
+                current_burst_chars = 0
+            current_burst_chars += 1
+    if current_burst_chars:
+        burst_lengths.append(current_burst_chars)
+
+    rollover_keystrokes = sum(
+        1 for e in timeline.events if _round_ms(e.flight_ms) < 0.0
+    )
+    n_events = len(timeline.events)
+    rollover_rate = (
+        round(rollover_keystrokes / (n_events - 1), 4) + 0.0
+        if n_events >= 2
+        else 0.0
+    )
 
     return {
         "total_time_ms": total_ms,
         "active_time_ms": active_ms,
         "session_gap_ms": session_gap_ms,
-        "wpm_active": round(wpm(active_ms), 3),
-        "wpm_wall_clock": round(wpm(total_ms), 3),
-        "keystrokes": len(timeline.events),
+        "wpm_active": round(wpm(active_ms), 3) + 0.0,
+        "wpm_wall_clock": round(wpm(total_ms), 3) + 0.0,
+        "keystrokes": n_events,
         "character_keystrokes": len(key_events),
         "backspaces": len(backspaces),
-        "pauses": sum(1 for i in timeline.intervals if i.kind == "pause"),
-        "session_gaps": sum(1 for i in timeline.intervals if i.kind == "session_gap"),
+        "pauses": len(pause_intervals),
+        "session_gaps": sum(
+            1 for i in timeline.intervals if i.kind == "session_gap"
+        ),
         "typo_keystrokes": typo_events,
         "revision_deleted_chars": revision_deletes,
         "deletion_ratio": round(
             len(backspaces) / len(key_events) if key_events else 0.0, 4
+        ) + 0.0,
+        "mean_iki_ms": _round_ms(math.fsum(ikis) / len(ikis)) if ikis else 0.0,
+        "mean_motor_iki_ms": (
+            _round_ms(math.fsum(motor) / len(motor)) if motor else 0.0
         ),
-        "mean_iki_ms": _round_ms(sum(ikis) / len(ikis)) if ikis else 0.0,
-        "mean_motor_iki_ms": _round_ms(sum(motor) / len(motor)) if motor else 0.0,
-        "mean_dwell_ms": _round_ms(
-            sum(e.dwell_ms for e in timeline.events) / len(timeline.events)
-        ) if timeline.events else 0.0,
+        "mean_dwell_ms": (
+            _round_ms(math.fsum(dwells) / len(dwells)) if dwells else 0.0
+        ),
         "lag1_autocorrelation": round(
-            lag1_autocorrelation_segments(motor_segments), 4
+            lag1_autocorrelation_segments(acf_segments), 4
+        ) + 0.0,
+        "rollover_keystrokes": rollover_keystrokes,
+        "rollover_rate": rollover_rate,
+        "median_iki_ms": _round_ms(_quantile(sorted_ikis, 0.5)),
+        "p90_iki_ms": _round_ms(_quantile(sorted_ikis, 0.9)),
+        "p95_iki_ms": _round_ms(_quantile(sorted_ikis, 0.95)),
+        "std_iki_ms": _round_ms(_std(ikis)),
+        "median_motor_iki_ms": _round_ms(_quantile(sorted_motor, 0.5)),
+        "p90_motor_iki_ms": _round_ms(_quantile(sorted_motor, 0.9)),
+        "p95_motor_iki_ms": _round_ms(_quantile(sorted_motor, 0.95)),
+        "median_dwell_ms": _round_ms(_quantile(sorted_dwells, 0.5)),
+        "std_dwell_ms": _round_ms(_std(dwells)),
+        "backspace_bursts": len(backspace_burst_lens),
+        "mean_backspace_burst_len": (
+            round(
+                sum(backspace_burst_lens) / len(backspace_burst_lens), 3
+            ) + 0.0
+            if backspace_burst_lens
+            else 0.0
         ),
-        "rollover_keystrokes": sum(
-            1 for e in timeline.events if _round_ms(e.flight_ms) < 0.0
+        "max_backspace_burst_len": max(backspace_burst_lens, default=0),
+        "correction_backspaces": correction_backspaces,
+        "total_pause_ms": total_pause_ms,
+        "mean_pause_ms": (
+            _round_ms(total_pause_raw / len(pause_durations))
+            if pause_durations
+            else 0.0
+        ),
+        "median_pause_ms": _round_ms(_quantile(sorted_pauses, 0.5)),
+        "p90_pause_ms": _round_ms(_quantile(sorted_pauses, 0.9)),
+        "thinking_pauses": thinking_pauses,
+        "typo_pauses": typo_pauses,
+        "revision_pauses": revision_pauses,
+        "long_pauses_2s": long_pauses_2s,
+        "pause_time_ratio": pause_time_ratio,
+        "burst_count": len(burst_lengths),
+        "mean_burst_chars": (
+            round(sum(burst_lengths) / len(burst_lengths), 3) + 0.0
+            if burst_lengths
+            else 0.0
         ),
     }
 
@@ -424,6 +653,7 @@ def generate(
         structural_revision_rate=structural_revision_rate,
         session_chars=session_chars,
         typo_model=typo_model,
+        profile=profile,
     )
     engine_kwargs = {
         "profile": profile,
@@ -454,6 +684,9 @@ def generate(
             f"({len(produced)} chars produced vs {len(text)} expected)"
         )
 
+    raw_error_kinds = getattr(scripter, "error_kinds", {})
+    error_kinds = {str(k): int(v) for k, v in raw_error_kinds.items()}
+
     return {
         "metadata": {
             "profile": profile,
@@ -471,6 +704,7 @@ def generate(
             "input_words": len(text.split()),
         },
         "statistics": summarize(text, timeline, script),
+        "error_kinds": error_kinds,
         "macro_script": [e.to_dict() for e in script],
         "keystrokes": [e.to_dict() for e in timeline.events],
         "intervals": [i.to_dict() for i in timeline.intervals],

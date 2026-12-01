@@ -217,3 +217,121 @@ def test_replay_rejects_invalid_column_width_before_rendering(width):
 def test_replay_rejects_invalid_pause_threshold_before_rendering(threshold):
     with pytest.raises(ValueError, match="pause_threshold_ms"):
         replay.render({}, pause_threshold_ms=threshold)
+
+
+@pytest.mark.parametrize("attr_name", ["finger_of", "_finger"])
+def test_non_adjacent_same_finger_press_clips_earlier_dwell_via_finger_lookup(attr_name):
+    """'e' and 'd' share the left middle finger; an intervening opposite-hand
+    'j' must not prevent 'd' from clipping 'e' so one finger never holds two
+    keys at once."""
+    from typepyyy import timing_engine as te
+
+    class FingeredEngine(FixedEngine):
+        pass
+
+    setattr(FingeredEngine, attr_name, staticmethod(te.finger_of))
+
+    timeline = build_timeline(
+        [
+            ScriptEvent(ms.OP_TYPE, char="e"),
+            ScriptEvent(ms.OP_TYPE, char="j"),
+            ScriptEvent(ms.OP_TYPE, char="d"),
+            ScriptEvent(ms.OP_PAUSE, duration_ms=100),
+        ],
+        FingeredEngine(KeyTiming(20, 200), KeyTiming(20, 40), KeyTiming(20, 40)),
+    )
+    assert [ev.keydown_ms for ev in timeline.events] == [0.0, 20.0, 40.0]
+    assert timeline.events[0].keyup_ms == 40.0
+    assert timeline.events[0].dwell_ms == 40.0
+    assert timeline.events[1].flight_ms == -20.0
+    assert timeline.events[2].flight_ms == -20.0
+    assert timeline.intervals[0].start_ms == 80.0
+    assert timeline.total_time_ms == 180.0
+
+
+def test_literal_backspace_text_does_not_clip_right_pinky_unlike_delete_op():
+    """Literal U+0008 typed as text is not the physical Backspace key, so it
+    must not clip a held right-pinky key ('p'), whereas OP_DELETE must."""
+    from typepyyy import timing_engine as te
+
+    class FingeredEngine(FixedEngine):
+        finger_of = staticmethod(te.finger_of)
+
+    lit_tl = build_timeline(
+        [
+            ScriptEvent(ms.OP_TYPE, char="p"),
+            ScriptEvent(ms.OP_TYPE, char=te.BACKSPACE),
+        ],
+        FingeredEngine(KeyTiming(20, 200), KeyTiming(20, 40)),
+    )
+    del_tl = build_timeline(
+        [
+            ScriptEvent(ms.OP_TYPE, char="p"),
+            ScriptEvent(ms.OP_DELETE, count=1, role=ms.ROLE_CORRECTION),
+        ],
+        FingeredEngine(KeyTiming(20, 200), KeyTiming(20, 40)),
+    )
+    assert lit_tl.events[0].keyup_ms == 200.0
+    assert del_tl.events[0].keyup_ms == 20.0
+    assert del_tl.events[0].dwell_ms == 20.0
+
+
+@pytest.mark.parametrize(
+    "bad_timing",
+    [
+        KeyTiming(float("nan"), 40.0),
+        KeyTiming(float("inf"), 40.0),
+        KeyTiming(20.0, float("nan")),
+        KeyTiming(20.0, float("inf")),
+        KeyTiming(20.0, 40.0, float("nan")),
+        KeyTiming(20.0, 40.0, float("-inf")),
+    ],
+)
+def test_build_timeline_rejects_non_finite_engine_output(bad_timing):
+    with pytest.raises(ValueError, match="non-finite"):
+        build_timeline(
+            [ScriptEvent(ms.OP_TYPE, char="a")],
+            FixedEngine(bad_timing),
+        )
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        [ScriptEvent(ms.OP_DELETE, count=1)],
+        [ScriptEvent(ms.OP_TYPE, char="a"), ScriptEvent(ms.OP_DELETE, count=2)],
+        [
+            ScriptEvent(ms.OP_TYPE, char="a"),
+            ScriptEvent(ms.OP_DELETE, count=1),
+            ScriptEvent(ms.OP_DELETE, count=1),
+        ],
+    ],
+)
+def test_delete_underflow_is_rejected_by_replay_and_build_timeline(script):
+    with pytest.raises(ValueError, match="exceeds buffer length"):
+        ms.replay(script)
+    with pytest.raises(ValueError, match="exceeds buffer length"):
+        build_timeline(script, FixedEngine())
+
+
+def test_zero_count_delete_is_a_noop_and_single_key_summarize_stays_finite():
+    import math
+    from typepyyy import pipeline
+
+    script = [
+        ScriptEvent(ms.OP_TYPE, char="a"),
+        ScriptEvent(ms.OP_DELETE, count=0, role=ms.ROLE_CORRECTION),
+    ]
+    timeline = build_timeline(script, FixedEngine(KeyTiming(20, 80)))
+    assert len(timeline.events) == 1
+    stats = pipeline.summarize("a", timeline, script)
+    assert stats["keystrokes"] == 1
+    assert stats["backspaces"] == 0
+    assert stats["backspace_bursts"] == 0
+    assert stats["rollover_rate"] == 0.0
+    assert stats["burst_count"] == 1
+    assert stats["mean_burst_chars"] == 1.0
+    for key, val in stats.items():
+        assert type(val) in (int, float), f"{key} is {type(val).__name__}"
+        assert math.isfinite(val)
+

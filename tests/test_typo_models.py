@@ -8,6 +8,7 @@ determinism contract, same typo budget.
 """
 
 import json
+import statistics
 
 import pytest
 
@@ -183,14 +184,17 @@ def test_rich_spends_the_same_budget_as_neighbor():
 
 
 def test_a_rich_error_is_typed_noticed_deleted_and_retyped():
-    """Every typo run in the script has the shape the roles promise:
-    typo TYPEs, one typo PAUSE, one correction DELETE covering exactly the
-    typed characters, correction TYPEs restoring the intended ones."""
+    """Every rich typo run follows the delayed-correction anatomy:
+    typo TYPEs, 0-4 spillover text TYPEs, one typo_detect PAUSE, one
+    typo_backspace DELETE matching typed + spillover, optional typo_reorient
+    PAUSE, and correction TYPEs (or 0 retypes on instant single-delete stutter)."""
     scripter = MacroScripter(seed=2, typo_model="rich", typo_rate=0.3)
     script = scripter.generate_script(PROSE * 2)
 
     index = 0
     runs = 0
+    spilled_runs = 0
+    instant_stutters = 0
     while index < len(script):
         if script[index].role != ms.ROLE_TYPO or script[index].op != ms.OP_TYPE:
             index += 1
@@ -203,15 +207,37 @@ def test_a_rich_error_is_typed_noticed_deleted_and_retyped():
         ):
             typed += 1
             index += 1
+        spillover = 0
+        while (
+            index < len(script)
+            and script[index].role == ms.ROLE_TEXT
+            and script[index].op == ms.OP_TYPE
+        ):
+            assert script[index].char not in ("\n", "\r", "\u2028", "\u2029")
+            spillover += 1
+            index += 1
+        assert 0 <= spillover <= 4
+        if spillover > 0:
+            spilled_runs += 1
         assert script[index].op == ms.OP_PAUSE, "no reaction pause after a typo"
         assert script[index].role == ms.ROLE_TYPO
+        assert script[index].tag == "typo_detect"
         index += 1
         assert script[index].op == ms.OP_DELETE
         assert script[index].role == ms.ROLE_CORRECTION
-        assert script[index].count == typed, (
-            "the correction must delete exactly what the error typed"
+        assert script[index].tag == "typo_backspace"
+        assert script[index].count == typed + spillover, (
+            "the correction must delete exactly what the error and spillover typed"
         )
+        deleted_count = script[index].count
         index += 1
+        if (
+            index < len(script)
+            and script[index].op == ms.OP_PAUSE
+            and script[index].role == ms.ROLE_CORRECTION
+        ):
+            assert script[index].tag == "typo_reorient"
+            index += 1
         retyped = 0
         while (
             index < len(script)
@@ -220,9 +246,236 @@ def test_a_rich_error_is_typed_noticed_deleted_and_retyped():
         ):
             retyped += 1
             index += 1
-        assert retyped >= 1
+        if retyped == 0:
+            # Only instant single-delete stutter omits retyping.
+            assert deleted_count == 1 and spillover == 0
+            instant_stutters += 1
         runs += 1
     assert runs > 0, "the fixture is meant to contain errors"
+    assert spilled_runs > 0, "expected delayed-detection spillover in rich mode"
+    assert instant_stutters >= 0
+
+
+# --- extended rich-mode realism tests ----------------------------------------
+
+ALL_ELEVEN_RICH_KINDS = (
+    ms.KIND_NEIGHBOR,
+    em.KIND_OMISSION,
+    em.KIND_INSERTION,
+    em.KIND_EXCHANGE,
+    em.KIND_STUTTER,
+    em.KIND_SHIFT_MISS,
+    em.KIND_SHIFT_STICKY,
+    em.KIND_HAND_MIRROR,
+    em.KIND_ANTICIPATION,
+    em.KIND_PERSEVERATION,
+    em.KIND_LEXICAL_SLIP,
+)
+
+ALL_FIVE_PROFILES = ("novice", "slow", "average", "fast", "expert")
+
+RICH_SWEEP_PROSE = (
+    "Their professor asked whether the students know where to write the "
+    "principal conclusions, and most of them did so with quiet care. "
+    "Here it is clear that its effect will break the loose pattern. "
+    "Dr. Smith noted (e.g. in U.S. studies) that supercalifragilistic "
+    "terminology requires careful comprehension. "
+)
+
+
+def test_all_eleven_rich_error_kinds_occur_across_seeded_sweep():
+    seen: dict[str, int] = {}
+    for profile in ("novice", "average", "expert"):
+        for seed in range(12):
+            scripter = MacroScripter(
+                seed=seed, typo_model="rich", typo_rate=0.08, profile=profile
+            )
+            script = scripter.generate_script(RICH_SWEEP_PROSE * 3)
+            assert ms.replay(script) == RICH_SWEEP_PROSE * 3
+            for kind, count in scripter.error_kinds.items():
+                seen[kind] = seen.get(kind, 0) + count
+    for kind in ALL_ELEVEN_RICH_KINDS:
+        assert seen.get(kind, 0) > 0, f"{kind} never fired under rich mode"
+
+
+def test_rich_respects_grapheme_safety_on_combining_zwj_vs_and_flags():
+    text = (
+        "e\u0301cole a\u0300 co\u0302te\u0301 "
+        "family \U0001f469\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466 "
+        "love \u2764\ufe0f flag \U0001f1fa\U0001f1f8 plain words here. "
+    ) * 3
+    for seed in range(10):
+        scripter = MacroScripter(seed=seed, typo_model="rich", typo_rate=0.4)
+        script = scripter.generate_script(text)
+        assert ms.replay(script) == text
+        for event in script:
+            if event.op == ms.OP_TYPE and event.role == ms.ROLE_TYPO:
+                assert event.char not in ("\u0301", "\u0300", "\u0302", "\u200d", "\ufe0f")
+                assert not (0x1F1E6 <= ord(event.char) <= 0x1F1FF)
+
+
+def test_rich_works_across_all_five_profiles_and_rejects_invalid_profile():
+    for profile in ALL_FIVE_PROFILES:
+        first = MacroScripter(
+            seed=19, typo_model="rich", typo_rate=0.08, profile=profile
+        ).generate_script(RICH_SWEEP_PROSE * 2)
+        second = MacroScripter(
+            seed=19, typo_model="rich", typo_rate=0.08, profile=profile
+        ).generate_script(RICH_SWEEP_PROSE * 2)
+        assert first == second
+        assert ms.replay(first) == RICH_SWEEP_PROSE * 2
+
+    for bad_profile in ("turbo", "", "AVERAGE", 42, None):
+        with pytest.raises(ValueError, match="unknown profile"):
+            MacroScripter(profile=bad_profile)
+
+
+def test_rich_skill_profiles_shift_error_mix_spillover_bursts_and_reactions():
+    stats: dict[str, dict] = {}
+    text = RICH_SWEEP_PROSE * 4
+    for profile in ("novice", "expert"):
+        counts: dict[str, int] = {}
+        spills = 0
+        total_errors = 0
+        burst_ends = 0
+        reactions: list[float] = []
+        for seed in range(15):
+            scripter = MacroScripter(
+                seed=seed,
+                typo_model="rich",
+                typo_rate=0.08,
+                r_burst_probability=0.0,
+                structural_revision_rate=0.0,
+                profile=profile,
+            )
+            script = scripter.generate_script(text)
+            assert ms.replay(script) == text
+            for kind, count in scripter.error_kinds.items():
+                counts[kind] = counts.get(kind, 0) + count
+                total_errors += count
+            for i, event in enumerate(script):
+                if event.tag == "typo_detect":
+                    reactions.append(event.duration_ms)
+                    if i > 0 and script[i - 1].role == ms.ROLE_TEXT:
+                        spills += 1
+                elif event.tag == "burst_end":
+                    burst_ends += 1
+        stats[profile] = {
+            "neighbor_omission_share": (
+                counts.get(ms.KIND_NEIGHBOR, 0) + counts.get(em.KIND_OMISSION, 0)
+            ) / total_errors,
+            "exchange_mirror_share": (
+                counts.get(em.KIND_EXCHANGE, 0) + counts.get(em.KIND_HAND_MIRROR, 0)
+            ) / total_errors,
+            "spill_rate": spills / total_errors,
+            "burst_ends": burst_ends,
+            "median_reaction_ms": statistics.median(reactions),
+        }
+
+    assert stats["novice"]["neighbor_omission_share"] > stats["expert"]["neighbor_omission_share"]
+    assert stats["expert"]["exchange_mirror_share"] > stats["novice"]["exchange_mirror_share"]
+    assert stats["expert"]["spill_rate"] > stats["novice"]["spill_rate"]
+    assert stats["novice"]["burst_ends"] > stats["expert"]["burst_ends"]
+    assert stats["novice"]["median_reaction_ms"] > stats["expert"]["median_reaction_ms"]
+
+
+def test_rich_false_start_and_word_boundary_r_bursts():
+    text = (
+        "one two three four five six seven eight nine ten eleven twelve "
+        "thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty "
+    ) * 3
+    false_starts = 0
+    r_burst_retypes = 0
+    for seed in range(10):
+        scripter = MacroScripter(
+            seed=seed,
+            typo_model="rich",
+            typo_rate=0.0,
+            r_burst_probability=1.0,
+            structural_revision_rate=0.0,
+        )
+        script = scripter.generate_script(text)
+        assert ms.replay(script) == text
+
+        buffer: list[str] = []
+        for idx, event in enumerate(script):
+            if event.op == ms.OP_TYPE:
+                buffer.append(event.char)
+            elif event.op == ms.OP_DELETE:
+                assert event.tag == "revision_backspace"
+                # Check if the revision retypes target text or was a false start.
+                retype_pause = script[idx + 1]
+                assert retype_pause.op == ms.OP_PAUSE
+                assert retype_pause.tag == "revision_retype"
+                after = script[idx + 2] if idx + 2 < len(script) else None
+                if after is not None and after.role == ms.ROLE_REVISION_RETYPE:
+                    r_burst_retypes += 1
+                    cut = len(buffer) - event.count
+                    # Word-boundary snapping: deleted span starts at buffer
+                    # start or immediately after whitespace.
+                    assert cut == 0 or buffer[cut - 1].isspace()
+                else:
+                    false_starts += 1
+                del buffer[-event.count:]
+
+    assert false_starts > 0, "expected false-start revisions in rich mode"
+    assert r_burst_retypes > 0, "expected word-boundary R-burst retypes in rich mode"
+
+
+def test_rich_word_load_pauses_fire_on_long_tokens_after_space():
+    long_words = (
+        "a supercalifragilistic b internationalization c comprehension "
+        "d acknowledgement e representation f neighborhood g terminology "
+    ) * 4
+    scripter = MacroScripter(
+        seed=5,
+        typo_model="rich",
+        typo_rate=0.0,
+        r_burst_probability=0.0,
+        structural_revision_rate=0.0,
+    )
+    script = scripter.generate_script(long_words)
+    assert ms.replay(script) == long_words
+
+    word_loads = [i for i, e in enumerate(script) if e.tag == "word_load"]
+    assert word_loads, "expected word_load pauses before long tokens"
+    for idx in word_loads:
+        assert script[idx].op == ms.OP_PAUSE
+        assert script[idx].role == ms.ROLE_TEXT
+        # Emitted after the space, right before the long word.
+        assert script[idx - 1].op == ms.OP_TYPE and script[idx - 1].char == " "
+        assert script[idx + 1].op == ms.OP_TYPE and script[idx + 1].char.isalpha()
+
+    # Never emitted before a space (preserving test_word_boundaries_emit_no_pause).
+    spaces = [i for i, e in enumerate(script) if e.op == ms.OP_TYPE and e.char == " "]
+    for space_idx in spaces:
+        assert script[space_idx - 1].op != ms.OP_PAUSE
+
+    # Short-word text never triggers word_load pauses.
+    short_script = MacroScripter(
+        seed=5, typo_model="rich", typo_rate=0.0, r_burst_probability=0.0,
+        structural_revision_rate=0.0,
+    ).generate_script("one two three four five six seven eight nine ten")
+    assert not [e for e in short_script if e.tag == "word_load"]
+
+
+def test_rich_session_fatigue_inflates_rate_and_resets_across_gaps():
+    scripter = MacroScripter(seed=1, typo_model="rich", typo_rate=0.05)
+    assert scripter._effective_typo_rate(0) == pytest.approx(0.05)
+    assert scripter._effective_typo_rate(4000) > scripter._effective_typo_rate(0)
+    assert scripter._effective_typo_rate(100_000) <= 0.05 * 1.30 + 1e-12
+
+    zero = MacroScripter(seed=1, typo_model="rich", typo_rate=0.0)
+    assert zero._effective_typo_rate(5000) == 0.0
+
+    # Multi-session rich script replays exactly with gaps resetting session state.
+    text = RICH_SWEEP_PROSE * 3
+    gappy = MacroScripter(
+        seed=4, typo_model="rich", typo_rate=0.08, session_chars=120
+    )
+    script = gappy.generate_script(text)
+    assert ms.replay(script) == text
+    assert any(e.op == ms.OP_SESSION_GAP for e in script)
 
 
 # --- the default stream is pinned, not just self-consistent ------------------
@@ -251,17 +504,17 @@ GOLDEN_TEXT = (
 )
 
 GOLDEN_SCRIPTS = (
-    ("plain", 1, {}, "dfe20a5de2b380513ad99d24c3a88e00537f1568847b50be60d905990947e93a"),
+    # Rebaselined: redundant burst-end pause is suppressed immediately after
+    # an R-burst revision or sentence/paragraph boundary pause.
+    ("plain", 1, {}, "5609a6435381463369a4800e57b7f0527b0c1fa6bdedd5eb582f63117f91b4e5"),
     ("plain", 42, {}, "62749f368fd6b0768144cad88d66211f4edb5a8652956dad49cd2cb8f29a3bb5"),
     ("typo_heavy", 7, {"typo_rate": 0.25},
      "2d06583a0235989435b9cd2bd67c220534be4d6d26606d6cf81b824edb124aaa"),
     ("revisions", 11,
      {"r_burst_probability": 1.0, "structural_revision_rate": 1.0},
-     "2c36ba0edff877a8a4eb82df5dad6e4a2debe2ecd3a2656d35de9a544906ccb9"),
-    # Rebaselined in v2.2.0: session gaps now start only before word tokens
-    # (never splitting CRLF or firing before trailing whitespace).
+     "ebb511621688307376bbd4e81a97f6148d22710dbfde629df6788e20cddb7aa8"),
     ("sessions", 3, {"session_chars": 60},
-     "92215fafbc4b3333081e3047b3310237bf51bb957a6df466f8cbde87c888dedb"),
+     "477cc9d75325fda9dd2bd13228045ca4530e57a02717d348abbc3b7e332f166e"),
 )
 
 

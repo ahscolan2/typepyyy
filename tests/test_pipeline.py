@@ -17,6 +17,7 @@ import math
 
 import pytest
 
+from typepyyy import benchmark
 from typepyyy import macro_scripter as ms
 from typepyyy import pipeline
 from typepyyy import timing_engine as te
@@ -24,6 +25,7 @@ from typepyyy.macro_scripter import MacroScripter, ScriptEvent
 from typepyyy.pipeline import (
     KIND_BACKSPACE,
     KIND_KEY,
+    KeyEvent,
     Timeline,
     build_timeline,
     generate,
@@ -847,3 +849,525 @@ def test_pauses_on_both_sides_of_a_gap_stay_disjoint():
     # Disjoint and ordered: each interval ends before the next begins.
     assert first.start_ms + first.duration_ms == pytest.approx(gap.start_ms)
     assert gap.start_ms + gap.duration_ms <= second.start_ms + 0.001
+
+
+# --- Contract 3: context wiring, additive telemetry & 5-skill realism --------
+
+EXPECTED_STATISTICS_KEYS = frozenset({
+    # Original 18 keys
+    "total_time_ms",
+    "active_time_ms",
+    "session_gap_ms",
+    "wpm_active",
+    "wpm_wall_clock",
+    "keystrokes",
+    "character_keystrokes",
+    "backspaces",
+    "pauses",
+    "session_gaps",
+    "typo_keystrokes",
+    "revision_deleted_chars",
+    "deletion_ratio",
+    "mean_iki_ms",
+    "mean_motor_iki_ms",
+    "mean_dwell_ms",
+    "lag1_autocorrelation",
+    "rollover_keystrokes",
+    # Additive 25 telemetry keys
+    "rollover_rate",
+    "median_iki_ms",
+    "p90_iki_ms",
+    "p95_iki_ms",
+    "std_iki_ms",
+    "median_motor_iki_ms",
+    "p90_motor_iki_ms",
+    "p95_motor_iki_ms",
+    "median_dwell_ms",
+    "std_dwell_ms",
+    "backspace_bursts",
+    "mean_backspace_burst_len",
+    "max_backspace_burst_len",
+    "correction_backspaces",
+    "total_pause_ms",
+    "mean_pause_ms",
+    "median_pause_ms",
+    "p90_pause_ms",
+    "thinking_pauses",
+    "typo_pauses",
+    "revision_pauses",
+    "long_pauses_2s",
+    "pause_time_ratio",
+    "burst_count",
+    "mean_burst_chars",
+})
+
+
+def test_timeline_dataclasses_use_slots():
+    for cls in (pipeline.KeyEvent, pipeline.Interval, pipeline.Timeline):
+        assert hasattr(cls, "__slots__")
+    tl = Timeline()
+    with pytest.raises(AttributeError):
+        tl.unexpected_attr = 123
+
+
+def test_all_additive_statistics_keys_are_consistent_and_builtin(gappy_record):
+    stats = gappy_record["statistics"]
+    assert set(stats.keys()) == EXPECTED_STATISTICS_KEYS
+
+    for key, value in stats.items():
+        assert type(value) in (int, float), f"{key} is {type(value).__name__}"
+        assert math.isfinite(value), f"{key} is non-finite: {value!r}"
+
+    keys = gappy_record["keystrokes"]
+    intervals = gappy_record["intervals"]
+
+    # Rollover rate over inter-keystroke transitions.
+    assert stats["rollover_rate"] == pytest.approx(
+        stats["rollover_keystrokes"] / (stats["keystrokes"] - 1), abs=1e-4
+    )
+
+    # Quantile ordering and motor <= total IKI invariants.
+    assert 0.0 < stats["median_iki_ms"] <= stats["p90_iki_ms"] <= stats["p95_iki_ms"]
+    assert (
+        0.0
+        < stats["median_motor_iki_ms"]
+        <= stats["p90_motor_iki_ms"]
+        <= stats["p95_motor_iki_ms"]
+    )
+    assert stats["mean_iki_ms"] >= stats["mean_motor_iki_ms"]
+    assert stats["std_iki_ms"] > 0.0
+    assert stats["median_dwell_ms"] > 0.0
+    assert stats["std_dwell_ms"] > 0.0
+
+    # Backspace bursts agree with contiguous backspace runs in keystrokes.
+    bs_runs = []
+    run = 0
+    for ev in keys:
+        if ev["kind"] == KIND_BACKSPACE:
+            run += 1
+        elif run:
+            bs_runs.append(run)
+            run = 0
+    if run:
+        bs_runs.append(run)
+    assert stats["backspace_bursts"] == len(bs_runs)
+    assert stats["max_backspace_burst_len"] == max(bs_runs, default=0)
+    assert stats["mean_backspace_burst_len"] == pytest.approx(
+        sum(bs_runs) / len(bs_runs) if bs_runs else 0.0, abs=1e-3
+    )
+    assert stats["correction_backspaces"] == sum(
+        1
+        for ev in keys
+        if ev["kind"] == KIND_BACKSPACE and ev["role"] == ms.ROLE_CORRECTION
+    )
+    assert (
+        stats["correction_backspaces"] + stats["revision_deleted_chars"]
+        == stats["backspaces"]
+    )
+
+    # Pause breakdown strictly excludes session_gaps.
+    pauses = [i for i in intervals if i["kind"] == "pause"]
+    assert stats["pauses"] == len(pauses)
+    assert stats["total_pause_ms"] == pytest.approx(
+        math.fsum(i["duration_ms"] for i in pauses), abs=0.05
+    )
+    assert stats["mean_pause_ms"] == pytest.approx(
+        stats["total_pause_ms"] / len(pauses), abs=0.05
+    )
+    assert 0.0 < stats["median_pause_ms"] <= stats["p90_pause_ms"]
+    assert (
+        stats["thinking_pauses"]
+        + stats["typo_pauses"]
+        + stats["revision_pauses"]
+        == stats["pauses"]
+    )
+    assert stats["long_pauses_2s"] == sum(
+        1 for i in pauses if i["duration_ms"] >= pipeline.BURST_PAUSE_THRESHOLD_MS
+    )
+    assert 0.0 < stats["pause_time_ratio"] <= 1.0
+
+    # Fluency bursts account for every character keystroke.
+    assert 1 <= stats["burst_count"] <= stats["character_keystrokes"]
+    assert stats["mean_burst_chars"] == pytest.approx(
+        stats["character_keystrokes"] / stats["burst_count"], abs=1e-3
+    )
+
+
+def test_empty_timeline_sets_all_43_statistics_to_clean_zeros():
+    for stats in (summarize("", Timeline(), []), generate("", seed=1)["statistics"]):
+        assert set(stats.keys()) == EXPECTED_STATISTICS_KEYS
+        for key, value in stats.items():
+            assert type(value) in (int, float), f"{key} is {type(value).__name__}"
+            assert math.isfinite(value)
+            assert value == 0
+
+
+def test_build_timeline_passes_context_kwargs_and_separates_literal_backspace():
+    calls = []
+
+    class SpyEngine:
+        def calibrate(self, _keys):
+            pass
+
+        def finger_of(self, char):
+            return te.finger_of(char)
+
+        def next_keystroke(
+            self,
+            char,
+            *,
+            is_backspace=None,
+            role=None,
+            tag=None,
+            run_index=0,
+            run_length=1,
+        ):
+            calls.append((char, is_backspace, role, tag, run_index, run_length))
+            return te.KeyTiming(iki_ms=100.0, dwell_ms=80.0)
+
+        def reset_context(self):
+            pass
+
+        def reset_speed(self):
+            pass
+
+    script = [
+        ScriptEvent(ms.OP_TYPE, char="a", role=ms.ROLE_TEXT, tag="word_char"),
+        ScriptEvent(ms.OP_TYPE, char="b", role=ms.ROLE_TEXT, tag="word_char"),
+        ScriptEvent(ms.OP_TYPE, char=BACKSPACE, role=ms.ROLE_TEXT, tag="literal_bs"),
+        ScriptEvent(
+            ms.OP_DELETE,
+            count=3,
+            role=ms.ROLE_REVISION_DELETE,
+            tag="revision_backspace",
+        ),
+        ScriptEvent(ms.OP_TYPE, char="z", role=ms.ROLE_REVISION_RETYPE),
+    ]
+    timeline = build_timeline(script, SpyEngine())
+    assert len(timeline.events) == 7
+    assert calls == [
+        ("a", False, ms.ROLE_TEXT, "word_char", 0, 1),
+        ("b", False, ms.ROLE_TEXT, "word_char", 0, 1),
+        (BACKSPACE, False, ms.ROLE_TEXT, "literal_bs", 0, 1),
+        (BACKSPACE, True, ms.ROLE_REVISION_DELETE, "revision_backspace", 0, 3),
+        (BACKSPACE, True, ms.ROLE_REVISION_DELETE, "revision_backspace", 1, 3),
+        (BACKSPACE, True, ms.ROLE_REVISION_DELETE, "revision_backspace", 2, 3),
+        ("z", False, ms.ROLE_REVISION_RETYPE, None, 0, 1),
+    ]
+
+
+def test_build_timeline_triggers_backspace_burst_autorepeat_and_not_for_literal_bs():
+    # A 12-char OP_DELETE enters accelerated tapping, OS auto-repeat (41-49 ms),
+    # and visual braking on the final 2 taps; 12 literal '\b' chars do not.
+    prefix = [ScriptEvent(ms.OP_TYPE, char=ch) for ch in "hello world!"]
+    del_script = [
+        *prefix,
+        ScriptEvent(
+            ms.OP_DELETE,
+            count=12,
+            role=ms.ROLE_REVISION_DELETE,
+            tag="revision_backspace",
+        ),
+    ]
+    lit_script = [
+        *prefix,
+        *[ScriptEvent(ms.OP_TYPE, char=BACKSPACE) for _ in range(12)],
+    ]
+
+    del_tl = build_timeline(del_script, TimingEngine(profile="average", seed=5))
+    lit_tl = build_timeline(lit_script, TimingEngine(profile="average", seed=5))
+
+    del_events = del_tl.events[12:]
+    lit_events = lit_tl.events[12:]
+
+    assert [e.kind for e in del_events] == [KIND_BACKSPACE] * 12
+    assert [e.kind for e in lit_events] == [KIND_KEY] * 12
+    assert reconstruct(del_tl.events) == ""
+    assert reconstruct(lit_tl.events) == "hello world!" + BACKSPACE * 12
+
+    # Auto-repeat core (indices 5..9 of a 12-char run) sits in 41-49 ms.
+    autorepeat_ikis = [e.motor_iki_ms for e in del_events[5:10]]
+    brake_ikis = [e.motor_iki_ms for e in del_events[10:12]]
+    lit_ikis = [e.motor_iki_ms for e in lit_events]
+
+    assert all(40.0 <= v <= 50.0 for v in autorepeat_ikis)
+    assert sum(brake_ikis) / len(brake_ikis) > sum(autorepeat_ikis) / len(autorepeat_ikis) * 1.8
+    assert min(lit_ikis) > 50.0
+
+
+@pytest.mark.parametrize("profile", te.PROFILE_NAMES)
+def test_rich_mode_end_to_end_across_all_five_profiles(long_prose, profile):
+    first = generate(long_prose, profile=profile, seed=19, typo_model="rich")
+    second = generate(long_prose, profile=profile, seed=19, typo_model="rich")
+    assert first == second
+    assert first["target_text"] == long_prose
+    assert first["metadata"]["profile"] == profile
+    assert first["metadata"]["typo_model"] == "rich"
+    assert len(first["metadata"]) == 13
+
+    # Exact reconstruction from serialized keystrokes.
+    buf = []
+    for ev in first["keystrokes"]:
+        if ev["kind"] == KIND_BACKSPACE:
+            buf.pop()
+        else:
+            buf.append(ev["char"])
+    assert "".join(buf) == long_prose
+
+    # Top-level error_kinds is populated with native str -> int counts.
+    error_kinds = first["error_kinds"]
+    assert isinstance(error_kinds, dict)
+    assert sum(error_kinds.values()) > 0
+    assert len(error_kinds) >= 2
+    for kind, count in error_kinds.items():
+        assert type(kind) is str
+        assert type(count) is int and count > 0
+
+    # Strict JSON round-trip and zero NumPy scalar leaks.
+    assert _leaked_types(first) == []
+    dumped = json.dumps(first, allow_nan=False)
+    assert json.loads(dumped) == first
+
+
+@pytest.mark.parametrize("name", sorted(EDGE_CASES))
+def test_rich_mode_reconstructs_all_edge_cases(name):
+    text = EDGE_CASES[name]
+    record = generate(text, profile="fast", seed=11, typo_model="rich")
+    assert record["target_text"] == text
+    assert _leaked_types(record) == []
+    assert json.dumps(record, allow_nan=False)
+
+
+def test_error_kinds_is_empty_when_typos_disabled(long_prose):
+    record = generate(long_prose, seed=1, typo_rate=0.0, typo_model="rich")
+    assert record["error_kinds"] == {}
+
+
+def test_five_profiles_have_monotone_wpm_rollover_and_human_realism_bands(long_prose):
+    for typo_model in ("neighbor", "rich"):
+        active_wpms = {}
+        rollovers = {}
+        dwell_means = {}
+        for profile in te.PROFILE_NAMES:
+            recs = [
+                generate(long_prose, profile=profile, seed=s, typo_model=typo_model)
+                for s in range(4)
+            ]
+            active_wpms[profile] = sum(
+                r["statistics"]["wpm_active"] for r in recs
+            ) / len(recs)
+            rollovers[profile] = sum(
+                r["statistics"]["rollover_rate"] for r in recs
+            ) / len(recs)
+            dwell_means[profile] = sum(
+                r["statistics"]["mean_dwell_ms"] for r in recs
+            ) / len(recs)
+
+        assert (
+            active_wpms["novice"]
+            < active_wpms["slow"]
+            < active_wpms["average"]
+            < active_wpms["fast"]
+            < active_wpms["expert"]
+        )
+        assert (
+            rollovers["novice"]
+            < rollovers["slow"]
+            < rollovers["average"]
+            < rollovers["fast"]
+            < rollovers["expert"]
+        )
+        # Dwell is nearly invariant compared to speed (Dhakal CHI 2018).
+        assert dwell_means["novice"] > dwell_means["average"] > dwell_means["expert"]
+        assert dwell_means["novice"] / dwell_means["expert"] < 1.45
+        assert active_wpms["expert"] / active_wpms["novice"] > 2.5
+
+    # Human IKI CV, skewness, and zero same-finger rollover on rich average prose.
+    rec = generate(long_prose * 2, profile="average", seed=7, typo_model="rich")
+    stats = rec["statistics"]
+    iki_cv = stats["std_iki_ms"] / stats["mean_iki_ms"]
+    assert 0.55 <= iki_cv <= 2.50
+
+    ikis = [
+        e["iki_ms"] for e in rec["keystrokes"][1:] if e["iki_ms"] > 0.0
+    ]
+    mean_i = math.fsum(ikis) / len(ikis)
+    sd_i = math.sqrt(math.fsum((x - mean_i) ** 2 for x in ikis) / len(ikis))
+    skew_i = math.fsum(((x - mean_i) / sd_i) ** 3 for x in ikis) / len(ikis)
+    assert skew_i > 1.2
+
+    for prev, curr in pairwise(rec["keystrokes"]):
+        pf = (
+            te.BACKSPACE_FINGER
+            if prev["kind"] == KIND_BACKSPACE
+            else te.finger_of(prev["char"])
+        )
+        cf = (
+            te.BACKSPACE_FINGER
+            if curr["kind"] == KIND_BACKSPACE
+            else te.finger_of(curr["char"])
+        )
+        if pf != 0 and pf == cf and pf != 11:
+            assert curr["flight_ms"] >= 0.0
+
+
+@pytest.mark.parametrize("profile", ("novice", "expert"))
+def test_new_profiles_round_trip_through_metadata(long_prose, profile):
+    original = generate(long_prose, profile=profile, seed=23, typo_model="rich")
+    meta = dict(original["metadata"])
+    meta.pop("input_chars")
+    meta.pop("input_words")
+    rebuilt = generate(long_prose, **meta)
+    assert rebuilt == original
+
+
+def test_summarize_rollover_rate_uses_transition_count_n_minus_one():
+    # Kills M33: 2 keystrokes have 1 transition, so 1 rollover yields rate 1.0
+    # (not 0.5 from dividing by n_events).
+    events = [
+        KeyEvent(
+            index=0, kind=KIND_KEY, char="a",
+            keydown_ms=0.0, keyup_ms=115.0, dwell_ms=115.0,
+            iki_ms=0.0, motor_iki_ms=0.0, flight_ms=0.0, role=ms.ROLE_TEXT,
+        ),
+        KeyEvent(
+            index=1, kind=KIND_KEY, char="k",
+            keydown_ms=100.0, keyup_ms=200.0, dwell_ms=100.0,
+            iki_ms=100.0, motor_iki_ms=100.0, flight_ms=-15.0, role=ms.ROLE_TEXT,
+        ),
+    ]
+    stats = summarize("ak", Timeline(events=events), [])
+    assert stats["rollover_keystrokes"] == 1
+    assert stats["rollover_rate"] == 1.0
+
+    single_stats = summarize("a", Timeline(events=events[:1]), [])
+    assert single_stats["rollover_rate"] == 0.0
+
+
+def test_summarize_burst_segmentation_terminates_on_backspace_and_long_pause():
+    # Kills M34: 'a', 'x', BACKSPACE, 'b' forms 2 bursts (lengths 2 and 1),
+    # giving burst_count=2 and mean_burst_chars=1.5.
+    events = [
+        KeyEvent(
+            index=0, kind=KIND_KEY, char="a",
+            keydown_ms=0.0, keyup_ms=100.0, dwell_ms=100.0,
+            iki_ms=0.0, motor_iki_ms=0.0, flight_ms=0.0, role=ms.ROLE_TEXT,
+        ),
+        KeyEvent(
+            index=1, kind=KIND_KEY, char="x",
+            keydown_ms=150.0, keyup_ms=250.0, dwell_ms=100.0,
+            iki_ms=150.0, motor_iki_ms=150.0, flight_ms=50.0, role=ms.ROLE_TYPO,
+        ),
+        KeyEvent(
+            index=2, kind=KIND_BACKSPACE, char=None,
+            keydown_ms=500.0, keyup_ms=580.0, dwell_ms=80.0,
+            iki_ms=350.0, motor_iki_ms=120.0, flight_ms=250.0,
+            role=ms.ROLE_CORRECTION,
+        ),
+        KeyEvent(
+            index=3, kind=KIND_KEY, char="b",
+            keydown_ms=700.0, keyup_ms=800.0, dwell_ms=100.0,
+            iki_ms=200.0, motor_iki_ms=200.0, flight_ms=120.0,
+            role=ms.ROLE_CORRECTION,
+        ),
+    ]
+    stats = summarize("ab", Timeline(events=events), [])
+    assert stats["burst_count"] == 2
+    assert stats["mean_burst_chars"] == 1.5
+
+    # Consecutive backspaces must not add empty zero-length bursts.
+    double_bs = [
+        events[0],
+        events[2],
+        KeyEvent(
+            index=2, kind=KIND_BACKSPACE, char=None,
+            keydown_ms=600.0, keyup_ms=660.0, dwell_ms=60.0,
+            iki_ms=100.0, motor_iki_ms=100.0, flight_ms=20.0,
+            role=ms.ROLE_CORRECTION,
+        ),
+        KeyEvent(
+            index=3, kind=KIND_KEY, char="b",
+            keydown_ms=800.0, keyup_ms=900.0, dwell_ms=100.0,
+            iki_ms=200.0, motor_iki_ms=200.0, flight_ms=140.0,
+            role=ms.ROLE_TEXT,
+        ),
+    ]
+    double_stats = summarize("b", Timeline(events=double_bs), [])
+    assert double_stats["burst_count"] == 2
+    assert double_stats["mean_burst_chars"] == 1.0
+
+    # A pause at the 2000 ms threshold splits a P-burst; just below does not.
+    at_threshold = [
+        events[0],
+        KeyEvent(
+            index=1, kind=KIND_KEY, char="b",
+            keydown_ms=2000.0, keyup_ms=2100.0, dwell_ms=100.0,
+            iki_ms=pipeline.BURST_PAUSE_THRESHOLD_MS,
+            motor_iki_ms=150.0, flight_ms=1900.0, role=ms.ROLE_TEXT,
+        ),
+    ]
+    assert summarize("ab", Timeline(events=at_threshold), [])["burst_count"] == 2
+    below_threshold = [
+        events[0],
+        KeyEvent(
+            index=1, kind=KIND_KEY, char="b",
+            keydown_ms=1999.0, keyup_ms=2099.0, dwell_ms=100.0,
+            iki_ms=1999.0, motor_iki_ms=150.0, flight_ms=1899.0,
+            role=ms.ROLE_TEXT,
+        ),
+    ]
+    assert summarize("ab", Timeline(events=below_threshold), [])["burst_count"] == 1
+
+
+@pytest.mark.parametrize("target_autocorrelation", (0.85, 0.8999))
+def test_non_adjacent_same_finger_dwell_never_clips_below_floor(
+    target_autocorrelation,
+):
+    # Bug F1 regression: exact fuzz reproducer + high-autocorrelation stress.
+    text = "The Quick Brown Fox Jumps Over The Lazy Dog. Hey! Why? Yes, No. Aha!"
+    rec = generate(
+        text,
+        profile="novice",
+        typo_model="neighbor",
+        seed=1751,
+        fatigue_rate=10.0,
+        target_autocorrelation=target_autocorrelation,
+    )
+    assert min(k["dwell_ms"] for k in rec["keystrokes"]) >= te.DWELL_FLOOR
+
+
+def test_space_and_unmapped_repeats_never_clip_dwell_below_floor():
+    for text in ("a a a a a a a a a a", "a  b  c  d  e  f", "日日日日日日日日"):
+        rec = generate(
+            text,
+            profile="novice",
+            typo_model="neighbor",
+            seed=1751,
+            fatigue_rate=10.0,
+            target_autocorrelation=0.8999,
+            typo_rate=0.0,
+            r_burst_probability=0.0,
+            structural_revision_rate=0.0,
+        )
+        assert min(k["dwell_ms"] for k in rec["keystrokes"]) >= te.DWELL_FLOOR
+
+
+def test_benchmark_measure_record_realism_sanitizes_non_finite_stats():
+    # Security F-06 regression: crafted non-finite statistics must never leak
+    # through measure_record_realism() into strict JSON output.
+    rec = generate("Hello world, this is a realism guard test.", seed=3)
+    poisoned_values = {
+        "wpm_active": float("nan"),
+        "mean_dwell_ms": float("inf"),
+        "std_dwell_ms": float("-inf"),
+        "lag1_autocorrelation": float("nan"),
+        "rollover_rate": float("inf"),
+        "deletion_ratio": float("-inf"),
+    }
+    rec["statistics"].update(poisoned_values)
+    diag = benchmark.measure_record_realism(rec)
+    for key in poisoned_values:
+        assert diag[key] == 0.0
+    assert all(math.isfinite(v) for v in diag.values())
+    assert json.dumps(diag, allow_nan=False)
+
