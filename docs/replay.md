@@ -1,9 +1,11 @@
 # Editor replay
 
 `--emit` generates a record, writes the selected output, then sends the record's
-editing actions to an editor. `--format replay` only renders a text explanation;
-it does not type anything. The CLI generates from `--text` on each run rather
-than accepting a saved JSON record as input.
+editing actions to an editor. `--format replay` and `--format replay-full` only
+render a plain-text explanation; they do not type anything. The CLI generates
+from `--text` on each run rather than accepting a saved JSON record as input
+(in the GUI, **Replay record** lets you replay an already-generated record
+without regenerating it).
 
 Use a blank document for the first test. Google Docs replay jumps to the end
 of the document (`Control+End` / `Meta+ArrowDown`) and appends; desktop replay
@@ -11,14 +13,39 @@ types at the current focused cursor. Replay uses Backspace for corrections and
 revisions. Existing selections, automatic lists, smart quotes, autocorrect, and
 input methods can change the result.
 
-Both emitters pre-validate the keystroke sequence before opening a browser or
-touching the keyboard. If typos or revisions delete within a multi-codepoint
+Both live emitters pre-validate the keystroke sequence before opening a browser
+or touching the keyboard. If typos or revisions delete within a multi-codepoint
 Unicode grapheme cluster (combining accents, emoji skin-tone modifiers, ZWJ/ZWNJ
 sequences, Indic conjuncts, Hangul jamo, or regional indicator flags), replay
 rejects the run because editors delete entire grapheme clusters on Backspace.
 Unsupported control, separator, and BiDi format characters (other than LF and
 Tab) are likewise rejected. Disable typos and revisions or supply precomposed
 text if hit.
+
+## Text replay (`--format replay` and `replay-full`)
+
+[replay.py](../src/typepyyy/replay.py) renders a human-readable account of any
+generated record without launching an editor:
+
+- **Diagnostics header:** Computed by `replay.compute_diagnostics(record)`
+  (compatible with both current and legacy records), summarizing `kinematics`
+  (dwell mean/median, motor IKI mean/median, lag-1 `r`), `rollover` (count,
+  percentage, mean overlap ms), `pauses` (total count, `thinking`/`typo`/
+  `revision` breakdown, `>=2s` count, total pause duration, and percentage of
+  active time), and `bursts` (fluency burst count, mean/max chars, and
+  backspace burst count).
+- **Pause role labels:** Non-text pauses are annotated inline with their role
+  — `pause ... (typo)` for `typo`/`correction` pauses and
+  `pause ... (revision)` for `revision`/`revision_delete`/`revision_retype`
+  pauses — while ordinary thinking pauses keep plain `pause ...`.
+- **Inline per-keystroke timings (`show_timings`):** In Python, calling
+  `replay.render(record, full=True, show_timings=True)` appends
+  `[dwell Xms, iki Yms]` and `[rollover -Zms]` tags to single-keystroke rows
+  in full mode.
+- **Terminal sanitization:** By default (`sanitize_final=True`), ANSI escape
+  sequences, control characters, and BiDi overrides in the metadata header and
+  trailing `Final text` block are neutralized into visible Unicode control
+  pictures.
 
 ## Google Docs
 
@@ -39,7 +66,8 @@ The browser launches with the Chromium sandbox explicitly enabled
 (`chromium_sandbox=True`) and verifies the page remains on the requested
 `https://docs.google.com/document/...` URL before and during keystroke replay.
 Multi-account URLs (`/document/u/<n>/d/<id>/edit`) preserve their account index;
-read-only published-to-web URLs (`/document/d/e/...`) are rejected.
+read-only published-to-web URLs (`/document/d/e/...`) and non-edit paths
+(`/preview`, `/export`, `/pub`) are rejected.
 
 The window opens visibly by default so you can sign in when prompted. The
 default wait for the editor is five minutes; increase it with
@@ -64,6 +92,23 @@ Playwright's bundled Chromium (`--browser-channel chromium`).
 | `--editor-timeout-s SECONDS` | Positive time allowed for login/editor readiness |
 | `--headless` | Hide the browser; use after establishing login visibly |
 
+**CDP key dispatch and save confirmation:**
+
+- Keystrokes are dispatched over the Chrome DevTools Protocol (`rawKeyDown` /
+  `char` / `keyUp`), including realistic `ShiftLeft` (`location=1`) and
+  `ShiftRight` (`location=2`) events from `iter_execution_timeline()`. If Shift
+  is released early during a shifted-to-unshifted rollover, the shifted key's
+  trailing `keyUp` is emitted in DOM-consistent unshifted form.
+- After typing finishes, Typepyyy waits 1.2 seconds for Google Docs' client
+  debounce and then polls for up to **30 seconds** until either a visible saved
+  indicator appears (locale-independent `.docs-save-indicator-badge` without
+  the saving class, or `Saved to Drive` / `All changes saved` aria/tooltip
+  selectors while no `Saving` indicator is visible) or a fresh `2xx`
+  `/document/.../save` HTTP response is observed. The summary dictionary
+  reports `"saved": true|false`; if saving is not confirmed within 30 seconds,
+  `emit_to_google_docs()` raises a `RuntimeError` advising you to inspect the
+  document before replaying again to avoid duplicate text.
+
 Google may reject automated browser sign-in in some environments ("This browser
 or app may not be secure"). If this occurs, try installed Chrome or Edge with the
 matching `--browser-channel` flag, or switch to desktop replay into your normal
@@ -72,9 +117,9 @@ Typepyyy browser instance before reusing the same profile. Headless mode cannot
 be used for initial interactive login.
 
 Keep the editing surface active during replay. **Ctrl+C** in the terminal,
-clicking **Stop replay** in the GUI, or closing the replay browser stops the run.
-When stopped early or when emission fails, the generated record is preserved and
-can still be saved. Afterward, reopen the document to check the saved content.
+clicking **Stop replay** in the GUI, or closing the replay browser stops the run
+and releases any held keys/Shift modifiers. When stopped early or when emission
+fails, the generated record is preserved and can still be saved.
 
 ## Desktop editors
 
@@ -83,32 +128,99 @@ python -m pip install -e ".[desktop]"
 typepyyy --text "Hello world." --seed 42 -o record.json --force --emit desktop
 ```
 
-Open a blank document in Word, Notepad, or another editor. During the five-second
-countdown, click its text area and release any modifier keys (and ensure Caps
-Lock is off). **Esc** stops replay during the countdown or typing. The GUI also
-provides **Stop replay**. On Windows, switching to another foreground window —
-or leaving focus on Typepyyy itself / no active window — automatically stops
-replay. On macOS, frontmost-application monitoring runs when AppKit is
-available; on platforms without OS focus monitoring, Typepyyy prints a warning.
+Open a blank document in Word, Notepad, or another editor. During the
+five-second countdown, click its text area and release any modifier keys (and
+ensure Caps Lock is off). **Esc** stops replay during the countdown or typing,
+and the GUI also provides **Stop replay**. Held character and Shift keys are
+always released on exit or cancellation.
 
-The backend uses the operating system's keyboard input. It needs a desktop
-session and input permissions (Accessibility / Input Monitoring on macOS);
-support depends on your OS, keyboard layout, and editor. The key mapping assumes
-US QWERTY. Test a short sample containing your actual punctuation and language
-before a long replay.
+Platform-specific safety guards and notes:
 
-## Timing
+- **Windows:**
+  - **Caps Lock warning:** Before typing starts, Typepyyy checks Caps Lock
+    state (`GetKeyState(VK_CAPITAL)`) and prints a warning if Caps Lock is ON
+    (since typed letters will have inverted case).
+  - **Pre-start modifier-lift wait:** Before typing starts, Typepyyy checks
+    whether `Shift`, `Ctrl`, `Alt`, or `Win` is physically held
+    (`GetAsyncKeyState`) and waits up to **2.0 seconds** for held modifiers to
+    be released so stray shortcuts are not triggered.
+  - **Focus monitoring:** Leaving focus on Typepyyy itself, having no active
+    foreground window, or switching to another window during typing cancels
+    replay automatically (`reason`: `self_window`, `no_target_window`, or
+    `focus_changed`).
+- **macOS:** Focus monitoring checks the frontmost application's PID via
+  Quartz `CGWindowListCopyWindowInfo` (preferred so CLI processes without a
+  running `NSRunLoop` do not read stale state), falling back to AppKit
+  `NSWorkspace` inside an Objective-C autorelease pool when available. Requires
+  macOS Accessibility / Input Monitoring permissions; Typepyyy warns if the
+  `Esc` listener fails to start.
+- **Linux (Wayland note):** When `WAYLAND_DISPLAY` is set, Typepyyy prints a
+  warning that Wayland compositors commonly block global `Esc` cancellation and
+  synthetic desktop typing via `pynput`. Use an X11/XWayland session or
+  `--emit docs` if desktop typing or `Esc` cancellation is blocked. Automatic
+  focus-change monitoring is not available on Linux.
+
+The backend uses US-QWERTY key mapping (`pynput` `Key.shift_l` / `Key.shift_r`
+for left/right Shift). Test a short sample containing your actual punctuation
+and language before a long replay.
+
+## Timing and execution kinematics
+
+### Playback speed and silence cap
 
 The default speed is `1.0`. `--emit-speed 2` halves the scheduled timings,
 including key holds. Values between zero and one slow playback down.
 
-`--emit-max-gap-s 5` caps silence between keys at five seconds **before** applying
-the speed multiplier. At speed 2, that cap becomes 2.5 seconds in playback.
-Capping gaps does not independently shorten key holds. The JSON record keeps
-its original timings regardless of playback settings.
+`--emit-max-gap-s 5` caps silence between keys at five seconds **before**
+applying the speed multiplier. At speed 2, that cap becomes 2.5 seconds in
+playback. Capping gaps does not independently shorten key holds. The JSON
+record keeps its original timings regardless of playback settings. Use
+`--stats` (or check the GUI **Text** / **Live replay** tabs) to see the
+computed replay duration for any `--emit-speed` and `--emit-max-gap-s`.
 
 For a quick test, add `--emit-speed 3 --emit-max-gap-s 1`. Very high speeds may
 overwhelm the editor or backend.
+
+### Realistic Shift kinematics (`iter_execution_timeline`)
+
+Both live emitters execute records through
+`emit_common.iter_execution_timeline(..., realistic_shift=True)` rather than
+wrapping each shifted keystroke in instantaneous 0 ms Shift press/release pairs:
+
+- **Profile-aware lead and lag:** Shift goes down deterministically ahead of
+  the first shifted character (within the profile's `shift_lead_range_ms`) and
+  releases after the final shifted keyup (within `shift_lag_range_ms`), clamped
+  strictly after any preceding unshifted keydown, earlier release of the same
+  physical key (e.g., `"aA"`), and previous Shift release.
+- **Continuous Shift holds on acronyms:** Consecutive shifted characters (such
+  as `"NASA"` or `"?!"`) with flight `<= 600 ms` share a single continuous
+  Shift hold.
+- **Early rollover Shift release:** When a shifted character rolls over into a
+  following unshifted character (`next_down <= shifted_keyup`), Shift releases
+  between the two keydowns so Shift never bleeds onto the lowercase key.
+- **`ShiftLeft` / `ShiftRight` selection:** Right-hand shifted keys use
+  `ShiftLeft`. Left-hand shifted keys choose `ShiftRight` with skill-dependent
+  probability (`5%` `novice`, `12%` `slow`, `22%` `average`, `72%` `fast`,
+  `88%` `expert`), modeling Left-Shift dominance in slower typists and
+  opposite-hand Shift alternation in proficient touch typists.
+- The returned `dispatched` counter counts keystroke down/up events (excluding
+  Shift modifier events) so totals remain `2 * len(keystrokes)` on a full run.
+
+### High-resolution clock and stall-slip guard (`run_timeline`)
+
+`emit_common.run_timeline()` dispatches events against `time.perf_counter()`:
+
+- **Hybrid sleep/spin precision:** Sleeps coarsely in interruptible slices
+  (capped at 50 ms for responsive abort polling) and enters a 2 ms yield/spin
+  final window (`_SPIN_THRESHOLD_S = 0.002`) so sub-millisecond timing is not
+  blurred by coarse OS sleep jitter.
+- **Windows 1 ms timer resolution:** On Windows, active replay requests 1 ms
+  system timer granularity via `winmm.timeBeginPeriod(1)` and always releases
+  it with `timeEndPeriod(1)` on exit.
+- **Soft stall-slip guard (`max_slip_s = 0.04` s):** If an OS scheduling pause
+  or IPC hiccup delays an event more than 40 ms past its scheduled target, the
+  replay origin advances by the slip amount so subsequent keystrokes preserve
+  natural spacing instead of firing in a 0 ms catch-up burst.
 
 ## Troubleshooting
 
@@ -117,9 +229,12 @@ overwhelm the editor or backend.
 | Output file already exists | Choose another path or add `--force` |
 | Missing Playwright browser | Run `python -m playwright install chromium` in the same environment |
 | Google sign-in rejected | Use installed Chrome/Edge via `--browser-channel`, or desktop replay |
+| Google Docs save not confirmed within 30 s | Check the open document and network connection before replaying again to avoid duplicate text |
 | Unicode cluster or control character rejected | Live replay rejects deletions inside multi-codepoint clusters and unsupported control/format characters. Remove clusters or set typo/revision rates to 0. |
 | Editor never appears | Complete login, check document permissions, verify URL matches the document, and increase `--editor-timeout-s` |
 | Browser profile is in use | Close the other browser using it or choose another profile directory |
+| Caps Lock warning / inverted letter case | Turn Caps Lock off before desktop replay starts |
+| Wayland desktop typing or `Esc` blocked (Linux) | Wayland compositors restrict `pynput`; switch to an X11/XWayland session or use `--emit docs` |
 | Typed text differs | Start blank; check focus, Caps Lock, selection, autocorrect, automatic formatting, and keyboard layout |
 | Editor replay fails after generation | The generated record was written to disk or kept in GUI memory first; inspect that saved record and the reported error |
 

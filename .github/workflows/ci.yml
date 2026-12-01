@@ -77,7 +77,7 @@ jobs:
       - name: Run tests against installed package
         shell: bash
         run: |
-          if [ "${{ runner.os }}" = "Linux" ]; then
+          if [ "$RUNNER_OS" = "Linux" ]; then
             python -m pytest -q -m "not gui"
           else
             python -m pytest -q

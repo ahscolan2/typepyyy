@@ -650,3 +650,382 @@ def test_gui_save_handles_directory_and_avoids_cli_force_wording(
     app._save()
     assert "--force" not in dialogs[-1][1][1]
     assert "Overwrite existing files" in dialogs[-1][1][1]
+
+
+# --- gui_state isolation, 5 profiles, Summary tab, QoL & reliability ---------
+
+
+def test_gui_state_is_tk_and_emitter_free():
+    import subprocess
+    import sys
+
+    from typepyyy import gui_state
+    from typepyyy import timing_engine as te
+
+    assert gui.PROFILES == te.PROFILE_NAMES
+    assert gui_state.default_mono_font("win32") == ("Consolas", 10)
+    assert gui_state.default_mono_font("darwin") == ("Menlo", 10)
+    assert gui_state.default_mono_font("linux") == ("DejaVu Sans Mono", 10)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, typepyyy.gui_state; "
+                "assert 'tkinter' not in sys.modules; "
+                "assert 'typepyyy.docs_emitter' not in sys.modules; "
+                "assert 'typepyyy.desktop_emitter' not in sys.modules"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.gui
+def test_five_profiles_and_live_profile_hint(app):
+    from typepyyy import timing_engine as te
+
+    assert tuple(app._profile_combo.cget("values")) == te.PROFILE_NAMES
+    assert app.profile_hint.get() == te.get_profile("average").description
+
+    for name in te.PROFILE_NAMES:
+        app.profile.set(name)
+        assert app.profile_hint.get() == te.get_profile(name).description
+
+    app.setup.set("Novice careful draft")
+    app._apply_setup()
+    assert app.profile.get() == "novice"
+    assert app.rows["typo_model"].variable.get() == "rich"
+    assert app.profile_hint.get() == te.get_profile("novice").description
+
+
+@pytest.mark.gui
+def test_typo_model_is_readonly_combobox_even_after_busy_cycle(app):
+    row = app.rows["typo_model"]
+    assert isinstance(row.entry, gui.ttk.Combobox)
+    assert tuple(row.entry.cget("values")) == ("neighbor", "rich")
+    assert str(row.entry.cget("state")) == "readonly"
+
+    app._set_busy_controls(True)
+    assert str(row.entry.cget("state")) == "disabled"
+    app._set_busy_controls(False)
+    assert str(row.entry.cget("state")) == "readonly"
+    assert str(app.rows["seed"].entry.cget("state")) == "normal"
+
+
+@pytest.mark.gui
+def test_summary_tab_copy_seed_and_copy_output(app, dialogs):
+    tab_titles = [app._result_tabs.tab(i, "text") for i in range(app._result_tabs.index("end"))]
+    assert "Preview" in tab_titles
+    assert "Summary" in tab_titles
+    assert "Log" in tab_titles
+    assert str(app.copy_seed_button.cget("state")) == "disabled"
+    assert str(app.copy_output_button.cget("state")) == "disabled"
+
+    app.rows["seed"].variable.set("42")
+    app._generate()
+    pump(app)
+    assert dialogs == []
+
+    summary_content = app.summary_text.get("1.0", "end")
+    assert "Profile:" in summary_content
+    assert "Seed: 42" in summary_content
+    assert "Timing (ms):" in summary_content
+    assert "Replay est.:" in summary_content
+    assert str(app.copy_seed_button.cget("state")) == "normal"
+    assert str(app.copy_output_button.cget("state")) == "normal"
+
+    app._copy_seed()
+    assert app.clipboard_get() == "42"
+    app._copy_output()
+    assert '"target_text"' in app.clipboard_get()
+
+
+@pytest.mark.gui
+def test_live_pre_gen_and_exact_post_gen_duration_estimates(app):
+    from typepyyy import diagnostics
+
+    app.set_emit_support({"docs": (True, ""), "desktop": (True, "")})
+    app.emit_enabled.set(True)
+    app.emit_target.set("desktop")
+    app._update_emit_state()
+
+    # Pre-generation estimate appears in both footer and Live replay hint.
+    assert "characters" in app.char_count.get()
+    assert "est. ~" in app.char_count.get()
+    assert "Estimated replay duration: ~" in app._emit_hint_var.get()
+    assert "5s countdown" in app._emit_hint_var.get()
+
+    app.profile.set("novice")
+    novice_footer = app.char_count.get()
+    app.profile.set("expert")
+    expert_footer = app.char_count.get()
+    assert novice_footer != expert_footer
+
+    # Post-generation switches to exact replay duration matching diagnostics.
+    app.emit_enabled.set(False)
+    app._update_emit_state()
+    app.rows["seed"].variable.set("12")
+    app._generate()
+    pump(app)
+
+    exact_1x = diagnostics.format_duration_human(
+        diagnostics.estimate_replay_duration_s(app._record, speed=1.0)
+    )
+    assert f"replay {exact_1x}" in app.char_count.get()
+
+    app.emit_enabled.set(True)
+    app.emit_target.set("desktop")
+    app.emit_speed.set("2.0")
+    app._update_emit_state()
+    exact_desktop_2x = diagnostics.format_duration_human(
+        diagnostics.estimate_replay_duration_s(
+            app._record, speed=2.0, initial_delay_s=5.0
+        )
+    )
+    assert f"Exact replay duration: {exact_desktop_2x}" in app._emit_hint_var.get()
+
+
+@pytest.mark.gui
+def test_reset_defaults_restores_all_model_parameters(app):
+    from typepyyy import timing_engine as te
+
+    app.profile.set("expert")
+    app.rows["seed"].variable.set("999")
+    app.rows["typo_rate"].variable.set("0.25")
+    app.rows["typo_model"].variable.set("rich")
+    app.rows["fatigue_rate"].variable.set("0.09")
+
+    app._reset_defaults()
+
+    defaults = gui.default_parameter_strings()
+    assert app.profile.get() == defaults["profile"]
+    assert app.profile_hint.get() == te.get_profile(defaults["profile"]).description
+    for key, row in app.rows.items():
+        assert row.variable.get() == defaults[key]
+
+
+@pytest.mark.gui
+def test_replay_record_replays_existing_record_without_regenerating(
+    app, dialogs, monkeypatch
+):
+    assert str(app.replay_button.cget("state")) == "disabled"
+    app.rows["seed"].variable.set("15")
+    app._generate()
+    original_record = pump(app)
+    assert original_record is not None
+
+    # Enable desktop replay -> Replay record button activates.
+    app.set_emit_support({"docs": (True, ""), "desktop": (True, "")})
+    app.emit_enabled.set(True)
+    app.emit_target.set("desktop")
+    app._update_emit_state()
+    assert str(app.replay_button.cget("state")) == "normal"
+
+    import threading
+
+    seen = {}
+    entered = threading.Event()
+    gate = threading.Event()
+
+    def fail_generate(**_kwargs):
+        raise AssertionError("generate_full_output must not be called by Replay record")
+
+    def fake_emit(record, emit_ns, should_abort=None, on_status=None):
+        seen["record"] = record
+        seen["speed"] = emit_ns.emit_speed
+        entered.set()
+        gate.wait(timeout=5.0)
+        return {"emitter": "desktop", "dispatched": 10, "aborted": False, "duration_s": 0.2}
+
+    monkeypatch.setattr(gui, "generate_full_output", fail_generate)
+    monkeypatch.setattr(gui, "emit_record", fake_emit)
+
+    app.emit_speed.set("2.0")
+    app._replay_record()
+    assert app._worker_thread is not None
+    assert entered.wait(timeout=5.0)
+    assert app._worker_thread._target is gui._run_worker
+    gate.set()
+    pump(app)
+
+    assert dialogs == []
+    assert seen["record"] is original_record
+    assert seen["speed"] == 2.0
+    assert "Replay complete. Record available to save." in app.status.get()
+
+
+@pytest.mark.gui
+def test_stale_run_id_messages_are_ignored_and_live_worker_blocks_reentry(app, dialogs):
+    import threading
+
+    app._run_id = 5
+    # Enqueue stale messages from an earlier run_id.
+    app._results.put((4, "status", "stale status", None))
+    app._results.put((4, "error", RuntimeError("stale error"), None))
+    app._drain()
+    assert dialogs == []
+    assert app.status.get() != "stale status"
+
+    # Refuse _generate() while a worker thread is still alive even if _busy is False.
+    release = threading.Event()
+    blocker = threading.Thread(target=release.wait, args=(5.0,), daemon=True)
+    blocker.start()
+    try:
+        app._busy = False
+        app._worker_thread = blocker
+        app._generate()
+        assert app._worker_thread is blocker
+        assert app._busy is False
+    finally:
+        release.set()
+        blocker.join(timeout=5.0)
+        app._worker_thread = None
+
+
+@pytest.mark.gui
+def test_large_file_load_requires_confirmation(app, monkeypatch, tmp_path):
+    big = tmp_path / "huge.txt"
+    big.write_text("a" * (gui.LARGE_FILE_CONFIRM_CHARS + 10), encoding="utf-8")
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **_k: str(big))
+
+    # Declining confirmation leaves editor text unchanged.
+    prompts = []
+    monkeypatch.setattr(
+        gui.messagebox,
+        "askyesno",
+        lambda *a, **k: prompts.append(a) or False,
+    )
+    app._load_file()
+    assert len(prompts) == 1
+    assert "Large file" in prompts[0][0]
+    assert app._current_text() == gui.DEFAULT_TEXT
+
+    # Accepting confirmation loads the file.
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    app._load_file()
+    assert len(app._current_text()) == gui.LARGE_FILE_CONFIRM_CHARS + 10
+
+
+@pytest.mark.gui
+def test_validation_error_jumps_to_offending_tab(app, dialogs):
+    # Start on Text tab; bad model parameter jumps to Model tab.
+    app._settings.select(app._input_page)
+    app.rows["typo_rate"].variable.set("9")
+    app._generate()
+    assert app._settings.select() == str(app._model_page)
+    assert dialogs[-1][0] == "showerror"
+    assert dialogs[-1][1][0] == "Check the parameters"
+
+    # Fix model parameter, switch to Text tab, bad Docs config jumps to Live replay tab.
+    app.rows["typo_rate"].variable.set("0.03")
+    app._settings.select(app._input_page)
+    app.set_emit_support({"docs": (True, ""), "desktop": (True, "")})
+    app.emit_enabled.set(True)
+    app.emit_target.set("docs")
+    app.doc_id.set("")
+    app._generate()
+    assert app._settings.select() == str(app._replay_page)
+    assert dialogs[-1][0] == "showerror"
+    assert "Doc ID" in dialogs[-1][1][1]
+
+
+@pytest.mark.gui
+def test_destroying_child_widget_does_not_trigger_app_destroy(app):
+    temp_label = gui.ttk.Label(app, text="ephemeral")
+    temp_label.destroy()
+    app.winfo_toplevel().update()
+    assert app._closing is False
+    assert len(app.rows) == len(gui.GENERATOR_FIELDS)
+
+
+def test_estimate_duration_for_gui_invalidates_stale_exact_duration_on_model_edits():
+    from typepyyy import gui_state
+
+    text = "Short sample paragraph for duration estimate invalidation."
+    raw_params = gui_state.default_parameter_strings()
+    raw_emit = gui_state.default_emit_options()
+    rec = main.generate_full_output(text, **gui_state.collect_parameters(raw_params))
+
+    exact_s, is_exact = gui_state.estimate_duration_for_gui(
+        text, raw_params, raw_emit, record=rec
+    )
+    assert is_exact is True
+    assert exact_s > 0.0
+
+    # Equivalent formatting / case still matches the cached record.
+    equiv = dict(raw_params, typo_rate="0.030", typo_model="Neighbor")
+    equiv_s, equiv_exact = gui_state.estimate_duration_for_gui(
+        text, equiv, raw_emit, record=rec
+    )
+    assert equiv_exact is True
+    assert equiv_s == pytest.approx(exact_s)
+
+    # Editing any of the four model parameters must invalidate the stale exact
+    # duration and fall back to a live heuristic estimate.
+    for key, edited_value in (
+        ("typo_rate", "0.15"),
+        ("typo_model", "rich"),
+        ("r_burst_probability", "0.55"),
+        ("structural_revision_rate", "0.35"),
+    ):
+        changed = dict(raw_params, **{key: edited_value})
+        est_s, changed_exact = gui_state.estimate_duration_for_gui(
+            text, changed, raw_emit, record=rec
+        )
+        assert changed_exact is False, f"{key}={edited_value!r} should invalidate exact duration"
+        assert est_s > 0.0
+
+
+@pytest.mark.gui
+def test_control_return_on_text_input_triggers_generate_and_breaks_without_newline(
+    app, monkeypatch
+):
+    import sys
+
+    app.text_input.delete("1.0", "end")
+    app.text_input.insert("1.0", "Keep single line")
+    calls: list[str] = []
+    monkeypatch.setattr(app, "_generate", lambda: calls.append("generate"))
+
+    # Widget bindtag must precede the Text class so returning "break" blocks
+    # Tk's built-in <Return> handler from inserting a stray newline.
+    tags = app.text_input.bindtags()
+    assert tags.index(str(app.text_input)) < tags.index("Text")
+
+    sequences = ["<Control-Return>"]
+    if sys.platform == "darwin":
+        sequences.append("<Command-Return>")
+
+    for idx, seq in enumerate(sequences, start=1):
+        script = app.text_input.bind(seq)
+        assert script, f"{seq} must be bound directly on text_input"
+        assert '"break"' in script
+        tokens = script.split("[", 1)[1].split("]", 1)[0].split()
+        cmd_name = tokens[0]
+        args = [str(app.text_input) if tok == "%W" else "0" for tok in tokens[1:]]
+        result = app.text_input.tk.call(cmd_name, *args)
+        assert result == "break"
+        assert len(calls) == idx
+        assert app._current_text() == "Keep single line"
+        assert "\n" not in app._current_text()
+
+
+@pytest.mark.gui
+def test_gui_live_traces_invalidate_exact_footer_when_typo_controls_change(app):
+    app.rows["seed"].variable.set("19")
+    app._generate()
+    pump(app)
+    assert "replay " in app.char_count.get()
+
+    app.rows["typo_rate"].variable.set("0.20")
+    assert "est. ~" in app.char_count.get()
+
+    app.rows["typo_rate"].variable.set(gui.default_parameter_strings()["typo_rate"])
+    assert "replay " in app.char_count.get()
+
+    app.rows["typo_model"].variable.set("rich")
+    assert "est. ~" in app.char_count.get()

@@ -3,13 +3,58 @@
 # Copyright (c) 2026 Project Typepyyy
 # Licensed under the MIT License. See LICENSE and THIRD_PARTY_LICENSES.txt.
 
+import ast
 import os
+import re
 import sys
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
+
+def _parse_package_version(init_path):
+    """Extract `__version__` string literal from `src/typepyyy/__init__.py`."""
+    with open(init_path, encoding="utf-8") as handle:
+        tree = ast.parse(handle.read(), filename=init_path)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "__version__"
+                    and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)
+                ):
+                    return node.value.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "__version__"
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            return node.value.value
+    raise RuntimeError(f"Could not locate __version__ in {init_path}")
+
+
+def _version_to_win32(version_str):
+    """Convert PEP 440 version string to Win32 4-tuple and dotted 4-part string."""
+    match = re.match(
+        r"^(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?", version_str.strip()
+    )
+    if not match:
+        raise ValueError(
+            f"Cannot derive Win32 version 4-tuple from {version_str!r}"
+        )
+    parts = tuple(int(part) if part is not None else 0 for part in match.groups())
+    return parts, ".".join(str(part) for part in parts)
+
+
 repo_root = os.path.abspath(SPECPATH)
 src_root = os.path.join(repo_root, "src")
+package_version = _parse_package_version(
+    os.path.join(src_root, "typepyyy", "__init__.py")
+)
+version_tuple, version_dotted = _version_to_win32(package_version)
 
 # Data files bundled inside the executable / distribution directory.
 datas = [
@@ -98,8 +143,8 @@ if sys.platform == "win32":
 
     version_info = VSVersionInfo(
         ffi=FixedFileInfo(
-            filevers=(2, 2, 0, 0),
-            prodvers=(2, 2, 0, 0),
+            filevers=version_tuple,
+            prodvers=version_tuple,
             mask=0x3F,
             flags=0x0,
             OS=0x40004,
@@ -118,7 +163,7 @@ if sys.platform == "win32":
                                 "FileDescription",
                                 "Typepyyy synthetic writing-process generator and editor replay app",
                             ),
-                            StringStruct("FileVersion", "2.2.0.0"),
+                            StringStruct("FileVersion", version_dotted),
                             StringStruct("InternalName", "Typepyyy"),
                             StringStruct(
                                 "LegalCopyright",
@@ -126,7 +171,7 @@ if sys.platform == "win32":
                             ),
                             StringStruct("OriginalFilename", "Typepyyy.exe"),
                             StringStruct("ProductName", "Typepyyy"),
-                            StringStruct("ProductVersion", "2.2.0.0"),
+                            StringStruct("ProductVersion", version_dotted),
                         ],
                     )
                 ]

@@ -1,6 +1,7 @@
 """Behavior checks for the GUI writing setups."""
 
 from itertools import pairwise
+import os
 
 import pytest
 
@@ -75,3 +76,171 @@ def test_storage_paths_follow_user_data_directory(monkeypatch, tmp_path):
     override = tmp_path / "override"
     monkeypatch.setenv("TYPEPYYY_DATA_DIR", str(override))
     assert presets.get_app_data_dir() == override / "Typepyyy"
+    assert not override.exists()
+
+
+def test_typepyyy_data_dir_rejects_nul_bytes(monkeypatch):
+    monkeypatch.setattr(
+        presets.os, "environ", {"TYPEPYYY_DATA_DIR": "/tmp/bad\x00dir"}
+    )
+    with pytest.raises(ValueError, match="NUL"):
+        presets.get_app_data_dir()
+
+
+def test_all_nine_presets_present_and_legacy_five_unchanged():
+    all_presets = presets.list_presets()
+    slugs = [p.slug for p in all_presets]
+    assert slugs == [
+        "preview",
+        "confirmed",
+        "slower",
+        "breaks",
+        "quick-verify",
+        "novice-draft",
+        "natural-essay",
+        "fast-composer",
+        "expert-sprint",
+    ]
+    assert len(set(slugs)) == 9
+
+    # Legacy 5 presets retain their exact settings.
+    assert presets.get_preset("preview").emit_enabled is False
+    assert presets.get_preset("preview").parameters == {}
+    assert presets.get_preset("confirmed").parameters == {"seed": 23, "typo_rate": 0.06}
+    assert presets.get_preset("slower").emit_speed == 1.25
+    assert presets.get_preset("breaks").emit_max_gap_s == 25.0
+    assert presets.get_preset("quick-verify").sample_text == presets.CHECK_TEXT
+
+
+def test_new_skill_paired_presets_have_expected_parameters():
+    expected = {
+        "novice-draft": {
+            "name": "Novice careful draft",
+            "profile": "novice",
+            "typo_rate": 0.05,
+            "typo_model": "rich",
+            "r_burst_probability": 0.30,
+            "structural_revision_rate": 0.10,
+            "fatigue_rate": 0.05,
+        },
+        "natural-essay": {
+            "name": "Natural essay (average, rich)",
+            "profile": "average",
+            "typo_rate": 0.035,
+            "typo_model": "rich",
+            "r_burst_probability": 0.22,
+            "structural_revision_rate": 0.08,
+        },
+        "fast-composer": {
+            "name": "Fast touch typist",
+            "profile": "fast",
+            "typo_rate": 0.03,
+            "typo_model": "rich",
+            "r_burst_probability": 0.18,
+            "structural_revision_rate": 0.06,
+            "familiarity_boost": 0.10,
+        },
+        "expert-sprint": {
+            "name": "Expert speed typist",
+            "profile": "expert",
+            "typo_rate": 0.025,
+            "typo_model": "rich",
+            "r_burst_probability": 0.12,
+            "structural_revision_rate": 0.04,
+            "warmup_strength": 0.06,
+            "familiarity_boost": 0.12,
+        },
+    }
+    for slug, spec in expected.items():
+        preset = presets.get_preset(slug)
+        assert preset.name == spec["name"]
+        assert preset.emit_enabled is False
+        assert preset.to_gui_emit_options()["target"] == "desktop"
+        parsed = gui.collect_parameters(preset.to_gui_parameters())
+        for key, value in spec.items():
+            if key == "name":
+                continue
+            assert parsed[key] == pytest.approx(value) if isinstance(value, float) else parsed[key] == value
+
+
+def test_preset_rejects_unknown_parameter_key_and_unknown_profile():
+    with pytest.raises(ValueError, match="typo_raet"):
+        presets.Preset(
+            "bad-key",
+            "Bad key",
+            "Should fail validation.",
+            parameters={"typo_raet": 0.05},
+        )
+    with pytest.raises(ValueError, match="unknown profile"):
+        presets.Preset(
+            "bad-profile",
+            "Bad profile",
+            "Should fail validation.",
+            parameters={"profile": "turbo"},
+        )
+
+
+def test_default_emit_options_single_source_of_truth():
+    from typepyyy import gui_state
+
+    base = presets.default_emit_options()
+    assert gui_state.default_emit_options() == base
+    assert gui.default_emit_options() == base
+    assert presets.get_preset("preview").to_gui_emit_options() == base
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink and permission semantics")
+def test_ensure_private_dir_refuses_symlinks_without_mutating_target_mode(
+    tmp_path, monkeypatch
+):
+    # Case 1: Typepyyy app data directory itself is a symlink to a 0o755 victim.
+    base1 = tmp_path / "base1"
+    base1.mkdir()
+    victim1 = tmp_path / "victim1"
+    victim1.mkdir()
+    os.chmod(victim1, 0o755)  # noqa: S103 - intentional non-0o700 target mode
+    (base1 / "Typepyyy").symlink_to(victim1)
+
+    monkeypatch.setenv("TYPEPYYY_DATA_DIR", str(base1))
+    for fn in (
+        presets.get_app_data_dir,
+        presets.get_default_browser_profile_dir,
+        presets.get_default_output_dir,
+    ):
+        with pytest.raises(OSError, match="symlink"):
+            fn(create=True)
+    assert (os.lstat(victim1).st_mode & 0o777) == 0o755
+
+    # Case 2: Typepyyy is a real directory, but browser_profile and output are symlinks.
+    base2 = tmp_path / "base2"
+    base2.mkdir()
+    monkeypatch.setenv("TYPEPYYY_DATA_DIR", str(base2))
+    app_dir = presets.get_app_data_dir(create=True)
+    assert (os.lstat(app_dir).st_mode & 0o777) == 0o700
+
+    victim_profile = tmp_path / "victim_profile"
+    victim_profile.mkdir()
+    os.chmod(victim_profile, 0o755)  # noqa: S103 - intentional non-0o700 target mode
+    (app_dir / "browser_profile").symlink_to(victim_profile)
+
+    victim_output = tmp_path / "victim_output"
+    victim_output.mkdir()
+    os.chmod(victim_output, 0o755)  # noqa: S103 - intentional non-0o700 target mode
+    (app_dir / "output").symlink_to(victim_output)
+
+    with pytest.raises(OSError, match="symlink"):
+        presets.get_default_browser_profile_dir(create=True)
+    with pytest.raises(OSError, match="symlink"):
+        presets.get_default_output_dir(create=True)
+    assert (os.lstat(victim_profile).st_mode & 0o777) == 0o755
+    assert (os.lstat(victim_output).st_mode & 0o777) == 0o755
+
+    # Case 3: Dangling symlink is rejected without creating its target.
+    base3 = tmp_path / "base3"
+    base3.mkdir()
+    dangling_target = tmp_path / "never-created"
+    (base3 / "Typepyyy").symlink_to(dangling_target)
+    monkeypatch.setenv("TYPEPYYY_DATA_DIR", str(base3))
+    with pytest.raises(OSError, match="symlink"):
+        presets.get_app_data_dir(create=True)
+    assert not dangling_target.exists()

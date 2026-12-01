@@ -1,0 +1,568 @@
+"""Tests for diagnostics - Tk-free duration estimators and realism summaries."""
+
+import ast
+from itertools import pairwise
+import json
+from pathlib import Path
+import random
+import subprocess
+import sys
+
+import pytest
+
+from typepyyy import diagnostics
+from typepyyy import main
+from typepyyy import pipeline
+from typepyyy import presets
+from typepyyy import timing_engine as te
+from typepyyy.emit_common import iter_timeline
+
+
+def _timeline_end_s(record, *, speed=1.0, max_gap_s=None):
+    events = list(iter_timeline(record, speed=speed, max_gap_s=max_gap_s))
+    return events[-1][0] if events else 0.0
+
+
+# --- isolation & hygiene -----------------------------------------------------
+
+
+def test_diagnostics_module_is_strictly_tk_and_emitter_free():
+    source_path = Path(diagnostics.__file__)
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported.isdisjoint({"tkinter", "playwright", "pynput"})
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, typepyyy.diagnostics; "
+                "assert 'tkinter' not in sys.modules; "
+                "assert 'typepyyy.docs_emitter' not in sys.modules; "
+                "assert 'typepyyy.desktop_emitter' not in sys.modules"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+# --- format_duration_human ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "seconds, expected",
+    [
+        (0.0, "0.0s"),
+        (-5.0, "0.0s"),
+        (float("nan"), "0.0s"),
+        (float("inf"), "0.0s"),
+        (float("-inf"), "0.0s"),
+        (True, "0.0s"),
+        (0.4, "0.4s"),
+        (12.4, "12.4s"),
+        (59.94, "59.9s"),
+        (59.96, "1m 00s"),
+        (65.0, "1m 05s"),
+        (135.0, "2m 15s"),
+        (3599.6, "1h 00m"),
+        (3840.0, "1h 04m"),
+        (90000.0, "1d 01h"),
+    ],
+)
+def test_format_duration_human_formats_scales_and_boundaries(seconds, expected):
+    rendered = diagnostics.format_duration_human(seconds)
+    assert rendered == expected
+    assert rendered.isascii()
+
+
+# --- estimate_replay_duration_s ----------------------------------------------
+
+
+@pytest.mark.parametrize("profile", te.PROFILE_NAMES)
+@pytest.mark.parametrize("speed", [0.5, 1.0, 2.5])
+@pytest.mark.parametrize("max_gap_s", [None, 0.0, 0.25, 2.0])
+def test_estimate_replay_duration_matches_iter_timeline_across_profiles(
+    profile, speed, max_gap_s
+):
+    record = pipeline.generate(
+        "The quick brown fox jumps over the lazy dog.\nSecond line!",
+        profile=profile,
+        seed=17,
+        typo_model="rich",
+    )
+    expected = _timeline_end_s(record, speed=speed, max_gap_s=max_gap_s)
+    actual = diagnostics.estimate_replay_duration_s(
+        record, speed=speed, max_gap_s=max_gap_s
+    )
+    assert actual == pytest.approx(expected, abs=1e-12)
+
+    with_delay = diagnostics.estimate_replay_duration_s(
+        record, speed=speed, max_gap_s=max_gap_s, initial_delay_s=5.0
+    )
+    assert with_delay == pytest.approx(expected + 5.0, abs=1e-12)
+
+
+@pytest.mark.parametrize("preset", presets.list_presets(), ids=lambda p: p.slug)
+def test_estimate_replay_duration_matches_iter_timeline_for_all_presets(preset):
+    from typepyyy import gui_state
+
+    record = main.generate_full_output(
+        preset.sample_text,
+        **gui_state.collect_parameters(preset.to_gui_parameters()),
+    )
+    expected = _timeline_end_s(
+        record, speed=preset.emit_speed, max_gap_s=preset.emit_max_gap_s
+    )
+    actual = diagnostics.estimate_replay_duration_s(
+        record, speed=preset.emit_speed, max_gap_s=preset.emit_max_gap_s
+    )
+    assert actual == pytest.approx(expected, abs=1e-12)
+
+
+def test_estimate_replay_duration_edge_cases():
+    assert diagnostics.estimate_replay_duration_s({"keystrokes": []}) == 0.0
+    assert (
+        diagnostics.estimate_replay_duration_s({"keystrokes": []}, initial_delay_s=5.0)
+        == 0.0
+    )
+    assert diagnostics.estimate_replay_duration_s({}, initial_delay_s=5.0) == 0.0
+
+    # Nonzero leading pause + single keystroke.
+    single = {
+        "keystrokes": [
+            {"kind": "key", "char": "a", "keydown_ms": 2500.0, "keyup_ms": 2620.0}
+        ]
+    }
+    assert diagnostics.estimate_replay_duration_s(single) == pytest.approx(
+        _timeline_end_s(single), abs=1e-12
+    )
+
+    # Overlapping physical repeat where later 'a' clamps earlier 'a' before a gap.
+    tricky_repeat = {
+        "keystrokes": [
+            {"kind": "key", "char": "a", "keydown_ms": 0.0, "keyup_ms": 1000.0},
+            {"kind": "key", "char": "b", "keydown_ms": 100.0, "keyup_ms": 200.0},
+            {"kind": "key", "char": "A", "keydown_ms": 300.0, "keyup_ms": 350.0},
+            {"kind": "key", "char": "c", "keydown_ms": 1000.0, "keyup_ms": 1100.0},
+        ]
+    }
+    for gap in (None, 0.0, 0.05, 0.1, 0.5):
+        for speed in (1.0, 2.0):
+            assert diagnostics.estimate_replay_duration_s(
+                tricky_repeat, speed=speed, max_gap_s=gap
+            ) == pytest.approx(
+                _timeline_end_s(tricky_repeat, speed=speed, max_gap_s=gap),
+                abs=1e-12,
+            )
+
+    # Overlapping shifted/unshifted symbol ('!' and '1') + zero-dwell + backspaces.
+    shifted_and_zero = {
+        "keystrokes": [
+            {"kind": "key", "char": "!", "keydown_ms": 10.0, "keyup_ms": 400.0},
+            {"kind": "key", "char": "1", "keydown_ms": 50.0, "keyup_ms": 50.0},
+            {"kind": "backspace", "char": None, "keydown_ms": 50.0, "keyup_ms": 300.0},
+            {"kind": "backspace", "char": None, "keydown_ms": 90.0, "keyup_ms": 120.0},
+            {"kind": "key", "char": "z", "keydown_ms": 900.0, "keyup_ms": 950.0},
+        ]
+    }
+    for gap in (None, 0.0, 0.02, 0.2):
+        assert diagnostics.estimate_replay_duration_s(
+            shifted_and_zero, max_gap_s=gap
+        ) == pytest.approx(_timeline_end_s(shifted_and_zero, max_gap_s=gap), abs=1e-12)
+
+
+def test_estimate_replay_duration_matches_iter_timeline_on_random_streams():
+    rng = random.Random(2026)
+    alphabet = ["a", "A", "b", "c", "1", "!", " ", None]
+    for _ in range(25):
+        t = rng.choice([0.0, 50.0, 1200.0])
+        ks = []
+        for _ in range(rng.randint(1, 30)):
+            step = rng.choice([0.0, 15.0, 40.0, 120.0, 600.0, 3000.0])
+            t += step
+            dwell = rng.choice([0.0, 40.0, 120.0, 500.0, 1200.0])
+            ch = rng.choice(alphabet)
+            if ch is None:
+                ks.append(
+                    {"kind": "backspace", "char": None, "keydown_ms": t, "keyup_ms": t + dwell}
+                )
+            else:
+                ks.append(
+                    {"kind": "key", "char": ch, "keydown_ms": t, "keyup_ms": t + dwell}
+                )
+        rec = {"keystrokes": ks}
+        for gap in (None, 0.0, 0.08, 0.5):
+            speed = rng.choice([0.5, 1.0, 1.75, 3.0])
+            assert diagnostics.estimate_replay_duration_s(
+                rec, speed=speed, max_gap_s=gap
+            ) == pytest.approx(
+                _timeline_end_s(rec, speed=speed, max_gap_s=gap), abs=1e-12
+            )
+
+
+def test_estimate_replay_duration_rejects_invalid_inputs():
+    rec = {"keystrokes": [{"kind": "key", "char": "a", "keydown_ms": 0.0, "keyup_ms": 50.0}]}
+    with pytest.raises(ValueError):
+        diagnostics.estimate_replay_duration_s(rec, speed=0.0)
+    with pytest.raises(ValueError):
+        diagnostics.estimate_replay_duration_s(rec, speed=float("nan"))
+    with pytest.raises(ValueError):
+        diagnostics.estimate_replay_duration_s(rec, max_gap_s=-0.1)
+    with pytest.raises(ValueError):
+        diagnostics.estimate_replay_duration_s(rec, initial_delay_s=-1.0)
+    with pytest.raises(ValueError):
+        diagnostics.estimate_replay_duration_s("not a dict")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        diagnostics.estimate_replay_duration_s({"keystrokes": "bad"})
+
+
+# --- estimate_typing_duration_s ----------------------------------------------
+
+
+def test_estimate_typing_duration_monotonic_across_all_five_skills():
+    assert diagnostics.estimate_typing_duration_s(0, "average") == 0.0
+    assert diagnostics.estimate_typing_duration_s(-10, "average") == 0.0
+
+    durations = [
+        diagnostics.estimate_typing_duration_s(500, profile)
+        for profile in te.PROFILE_NAMES
+    ]
+    assert durations == sorted(durations, reverse=True)
+    # Strictly decreasing from novice -> slow -> average -> fast -> expert.
+    for slower, faster in pairwise(durations):
+        assert slower > faster
+
+
+def test_estimate_typing_duration_responds_to_parameters_and_speed():
+    base = diagnostics.estimate_typing_duration_s(500, "average")
+    more_typos = diagnostics.estimate_typing_duration_s(500, "average", typo_rate=0.12)
+    more_rburst = diagnostics.estimate_typing_duration_s(
+        500, "average", r_burst_probability=0.5
+    )
+    more_struct = diagnostics.estimate_typing_duration_s(
+        500, "average", structural_revision_rate=0.25
+    )
+    capped_zero = diagnostics.estimate_typing_duration_s(
+        500, "average", emit_max_gap_s=0.0
+    )
+    capped_mid = diagnostics.estimate_typing_duration_s(
+        500, "average", emit_max_gap_s=0.4
+    )
+    twice_fast = diagnostics.estimate_typing_duration_s(
+        500, "average", emit_speed=2.0
+    )
+    with_countdown = diagnostics.estimate_typing_duration_s(
+        500, "average", emit_speed=2.0, initial_delay_s=5.0
+    )
+
+    assert more_typos > base
+    assert more_rburst > base
+    assert more_struct > base
+    assert capped_zero < capped_mid < base
+    assert twice_fast == pytest.approx(base / 2.0)
+    assert with_countdown == pytest.approx(base / 2.0 + 5.0)
+
+    with pytest.raises(ValueError):
+        diagnostics.estimate_typing_duration_s(500, "turbo")
+    with pytest.raises(ValueError):
+        diagnostics.estimate_typing_duration_s(500, "average", emit_speed=0.0)
+
+
+# --- summarize_realism & format_realism_report -------------------------------
+
+
+def test_summarize_realism_and_report_on_rich_record():
+    record = main.generate_full_output(
+        presets.PARAGRAPH,
+        profile="fast",
+        seed=42,
+        typo_rate=0.08,
+        typo_model="rich",
+    )
+    summary = diagnostics.summarize_realism(
+        record, emit_speed=2.0, emit_max_gap_s=3.0, emit_target="desktop"
+    )
+    # Strict RFC-8259 JSON with zero NaN/Inf or NumPy scalar leaks.
+    encoded = json.dumps(summary, allow_nan=False)
+    decoded = json.loads(encoded)
+    assert decoded["profile"] == "fast"
+    assert decoded["seed"] == 42
+    assert decoded["typo_model"] == "rich"
+    assert decoded["wpm_active"] > 0.0
+    assert decoded["mean_dwell_ms"] > 0.0
+    assert decoded["median_dwell_ms"] > 0.0
+    assert decoded["mean_iki_ms"] > 0.0
+    assert decoded["median_iki_ms"] > 0.0
+    assert decoded["mean_motor_iki_ms"] > 0.0
+    assert decoded["median_motor_iki_ms"] > 0.0
+    assert decoded["burst_count"] >= 1
+    assert decoded["initial_delay_s"] == 5.0
+    assert isinstance(decoded["error_kinds"], dict)
+    assert sum(decoded["error_kinds"].values()) > 0
+
+    expected_dur = diagnostics.estimate_replay_duration_s(
+        record, speed=2.0, max_gap_s=3.0, initial_delay_s=5.0
+    )
+    assert summary["emit_duration_s"] == pytest.approx(round(expected_dur, 3), abs=1e-3)
+
+    docs_summary = diagnostics.summarize_realism(
+        record, emit_speed=2.0, emit_max_gap_s=3.0, emit_target="docs"
+    )
+    assert docs_summary["initial_delay_s"] == 0.0
+    assert summary["emit_duration_s"] == pytest.approx(
+        docs_summary["emit_duration_s"] + 5.0, abs=0.002
+    )
+
+    report_from_record = diagnostics.format_realism_report(
+        record, emit_speed=2.0, emit_max_gap_s=3.0, emit_target="desktop"
+    )
+    report_from_summary = diagnostics.format_realism_report(summary)
+    assert report_from_record == report_from_summary
+    assert report_from_record.isascii()
+    assert "Fast (~74 WPM)" in report_from_record
+    assert "Seed: 42" in report_from_record
+    assert "Typo model: rich" in report_from_record
+    assert "Error kinds:" in report_from_record
+    assert "desktop +5s countdown" in report_from_record
+
+
+def test_summarize_realism_safe_on_empty_minimal_legacy_and_nan_records():
+    # Completely empty dict
+    empty_summary = diagnostics.summarize_realism({})
+    json.dumps(empty_summary, allow_nan=False)
+    empty_report = diagnostics.format_realism_report({})
+    assert empty_report.isascii()
+    assert "Error kinds:" not in empty_report
+
+    # Legacy v1-like record with only original scalar stats and no error_kinds
+    legacy_record = {
+        "metadata": {"profile": "average", "seed": 7, "input_chars": 2, "input_words": 1},
+        "statistics": {
+            "total_time_ms": 500.0,
+            "active_time_ms": 500.0,
+            "session_gap_ms": 0.0,
+            "wpm_active": 48.0,
+            "wpm_wall_clock": 48.0,
+            "keystrokes": 2,
+            "character_keystrokes": 2,
+            "backspaces": 0,
+            "pauses": 1,
+            "session_gaps": 0,
+            "typo_keystrokes": 0,
+            "revision_deleted_chars": 0,
+            "deletion_ratio": 0.0,
+            "mean_iki_ms": 180.0,
+            "mean_motor_iki_ms": 180.0,
+            "mean_dwell_ms": 110.0,
+            "lag1_autocorrelation": 0.25,
+            "rollover_keystrokes": 1,
+        },
+        "keystrokes": [
+            {
+                "kind": "key",
+                "char": "h",
+                "keydown_ms": 0.0,
+                "keyup_ms": 120.0,
+                "dwell_ms": 120.0,
+                "iki_ms": 0.0,
+                "motor_iki_ms": 0.0,
+                "flight_ms": 0.0,
+                "role": "text",
+            },
+            {
+                "kind": "key",
+                "char": "i",
+                "keydown_ms": 100.0,
+                "keyup_ms": 200.0,
+                "dwell_ms": 100.0,
+                "iki_ms": 100.0,
+                "motor_iki_ms": 100.0,
+                "flight_ms": -20.0,
+                "role": "text",
+            },
+        ],
+        "intervals": [
+            {"kind": "pause", "start_ms": 200.0, "duration_ms": 300.0, "role": "text"}
+        ],
+        "target_text": "hi",
+    }
+    legacy_summary = diagnostics.summarize_realism(legacy_record)
+    json.dumps(legacy_summary, allow_nan=False)
+    assert legacy_summary["median_dwell_ms"] == 110.0
+    assert legacy_summary["rollover_pct"] == 100.0
+    assert legacy_summary["thinking_pauses"] == 1
+    assert legacy_summary["burst_count"] == 1
+    assert legacy_summary["emit_duration_s"] == pytest.approx(0.2)
+
+    # Corrupted NaN/Infinity values inside statistics are sanitized cleanly.
+    nan_record = {
+        "metadata": {"profile": "average", "target_autocorrelation": float("nan")},
+        "statistics": {
+            "wpm_active": float("inf"),
+            "mean_dwell_ms": float("nan"),
+            "lag1_autocorrelation": float("-inf"),
+        },
+    }
+    sanitized = diagnostics.summarize_realism(nan_record)
+    json.dumps(sanitized, allow_nan=False)
+    assert sanitized["wpm_active"] == 0.0
+    assert sanitized["mean_dwell_ms"] == 0.0
+    assert sanitized["target_autocorrelation"] is None
+
+
+def test_format_realism_report_sanitizes_terminal_escapes_in_all_string_fields():
+    forbidden = ("\x1b", "\x07", "\r", "\x9b", "\u202e", "\u2028", "\u2029")
+
+    crafted_record = {
+        "metadata": {
+            "profile": "evil\x1b[31mred\r\nFAKE: line",
+            "typo_model": "rich\x1b]0;title\x07\u202ebidi",
+            "seed": "\x1b[2J123",
+            "input_chars": 5,
+            "input_words": 1,
+        },
+        "error_kinds": {
+            "\x9b31mslip\r\ninjected": 3,
+            "osc\x1b]52;c;ZGF0YQ==\x07\u202e": 1,
+        },
+        "keystrokes": [],
+        "intervals": [],
+    }
+    report_from_record = diagnostics.format_realism_report(crafted_record)
+    for bad in forbidden:
+        assert bad not in report_from_record
+    # Report with Error kinds must have exactly 9 lines (no injected newlines).
+    assert len(report_from_record.splitlines()) == 9
+    assert "Profile:" in report_from_record
+    assert "Error kinds:" in report_from_record
+
+    # Crafted pre-built summary dict (including adversarial string `seed`).
+    crafted_summary = diagnostics.summarize_realism({})
+    crafted_summary.update(
+        {
+            "profile": "p\x1b[31m",
+            "profile_label": "Evil\x1b[31m\r\nProfile",
+            "seed": "42\x1b]0;pwn\x07\u202e",
+            "typo_model": "rich\x9b2J\r",
+            "error_kinds": {"\x1b[32mkind\r\n": 2},
+            "emit_duration_human": "1.0s\x1b[0m",
+        }
+    )
+    report_from_summary = diagnostics.format_realism_report(crafted_summary)
+    for bad in forbidden:
+        assert bad not in report_from_summary
+    assert len(report_from_summary.splitlines()) == 9
+    assert "Seed: 42" in report_from_summary
+
+
+def test_summarize_realism_falls_back_total_time_ms_from_max_keyup_when_statistics_absent():
+    no_stats_record = {
+        "metadata": {"profile": "average", "seed": 5},
+        "keystrokes": [
+            {
+                "kind": "key",
+                "char": "a",
+                "keydown_ms": 0.0,
+                "keyup_ms": 120.0,
+                "dwell_ms": 120.0,
+                "iki_ms": 0.0,
+                "motor_iki_ms": 0.0,
+                "flight_ms": 0.0,
+                "role": "text",
+            },
+            {
+                "kind": "key",
+                "char": "b",
+                "keydown_ms": 2380.0,
+                "keyup_ms": 2500.0,
+                "dwell_ms": 120.0,
+                "iki_ms": 2380.0,
+                "motor_iki_ms": 180.0,
+                "flight_ms": 2260.0,
+                "role": "text",
+            },
+        ],
+        "intervals": [
+            {"kind": "pause", "start_ms": 120.0, "duration_ms": 2200.0, "role": "text"},
+            {"kind": "session_gap", "start_ms": 1000.0, "duration_ms": 500.0, "role": "text"},
+        ],
+        "target_text": "ab",
+    }
+    summary = diagnostics.summarize_realism(no_stats_record)
+    json.dumps(summary, allow_nan=False)
+    assert summary["total_time_ms"] == 2500.0
+    assert summary["session_gap_ms"] == 500.0
+    assert summary["active_time_ms"] == 2000.0
+    assert summary["pause_time_ratio"] == 1.0
+    report = diagnostics.format_realism_report(no_stats_record)
+    assert "Active: 2.0s (Wall: 2.5s)" in report
+
+    # Non-finite total_time_ms inside statistics also falls back cleanly.
+    nan_total = dict(no_stats_record, statistics={"total_time_ms": float("nan")})
+    assert diagnostics.summarize_realism(nan_total)["total_time_ms"] == 2500.0
+
+
+def test_estimate_replay_duration_matches_iter_timeline_on_1ulp_max_gap_edge_cases():
+    # Exact HIGH-2 generated reproducer (novice + rich + session_chars + max_gap_s=0.05).
+    rec = pipeline.generate(
+        presets.PARAGRAPH,
+        profile="novice",
+        seed=12,
+        typo_model="rich",
+        typo_rate=0.06,
+        session_chars=120,
+    )
+    for max_gap_s in (None, 0.0, 0.05, 0.5):
+        for speed in (1.0, 2.5):
+            assert diagnostics.estimate_replay_duration_s(
+                rec, speed=speed, max_gap_s=max_gap_s
+            ) == pytest.approx(
+                _timeline_end_s(rec, speed=speed, max_gap_s=max_gap_s),
+                abs=1e-12,
+            )
+
+    # Synthetic 1-ULP boundary: gap-cap followed by same-key repeat & zero-IKI simultaneous key.
+    boundary = {
+        "keystrokes": [
+            {"kind": "key", "char": "x", "keydown_ms": 0.0, "keyup_ms": 100.0},
+            {"kind": "key", "char": "y", "keydown_ms": 120.0, "keyup_ms": 87203.1590000015},
+            {"kind": "backspace", "char": None, "keydown_ms": 1475641.858, "keyup_ms": 1475686.972},
+            {"kind": "backspace", "char": None, "keydown_ms": 1475686.972, "keyup_ms": 1475729.802},
+            {"kind": "key", "char": "A", "keydown_ms": 1475686.972, "keyup_ms": 1475750.000},
+        ]
+    }
+    for max_gap_s in (None, 0.0, 0.05, 0.5):
+        assert diagnostics.estimate_replay_duration_s(
+            boundary, max_gap_s=max_gap_s
+        ) == pytest.approx(_timeline_end_s(boundary, max_gap_s=max_gap_s), abs=1e-12)
+
+    # Extreme 1e9/1e12-scale IEEE-754 1-ULP monotonic guard & post-subtraction repeat clamp.
+    monotonic_1ulp = {
+        "keystrokes": [
+            {"kind": "key", "char": "a", "keydown_ms": 0.0, "keyup_ms": 50.0},
+            {"kind": "key", "char": "b", "keydown_ms": 1e9 + 0.123, "keyup_ms": 1e9 + 0.123},
+            {"kind": "key", "char": "c", "keydown_ms": 1e9 + 0.123, "keyup_ms": 1e9 + 10.123},
+        ]
+    }
+    assert diagnostics.estimate_replay_duration_s(
+        monotonic_1ulp, max_gap_s=0.1003
+    ) == pytest.approx(_timeline_end_s(monotonic_1ulp, max_gap_s=0.1003), abs=1e-12)
+
+    repeat_1ulp = {
+        "keystrokes": [
+            {"kind": "key", "char": "x", "keydown_ms": 0.0, "keyup_ms": 50.73},
+            {"kind": "key", "char": "a", "keydown_ms": 1e12 + 0.123, "keyup_ms": 1e12 + 50.493},
+            {"kind": "key", "char": "a", "keydown_ms": 1e12 + 50.493, "keyup_ms": 1e12 + 50.493},
+        ]
+    }
+    assert diagnostics.estimate_replay_duration_s(
+        repeat_1ulp, max_gap_s=0.1
+    ) == pytest.approx(_timeline_end_s(repeat_1ulp, max_gap_s=0.1), abs=1e-12)

@@ -1,8 +1,10 @@
 """Built-in writing setups and per-user storage paths for Typepyyy."""
 
+import contextlib
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import stat
 import sys
 from typing import Any
 
@@ -11,6 +13,10 @@ from typepyyy import macro_scripter as ms
 from typepyyy import timing_engine as te
 
 APP_NAME = "Typepyyy"
+
+# Default browser channel for the desktop GUI (uses installed Chrome so the
+# packaged Windows EXE does not require bundled Playwright Chromium binaries).
+DEFAULT_GUI_BROWSER_CHANNEL = "chrome"
 
 PARAGRAPH = (
     "On Saturday morning, our neighborhood library opened its doors for a small "
@@ -31,13 +37,45 @@ CHECK_TEXT = (
 
 
 def _ensure_private_dir(path: Path) -> Path:
-    """Create `path` and restrict permissions to owner-only on POSIX."""
-    path.mkdir(parents=True, exist_ok=True)
+    """Create `path` and restrict permissions to owner-only on POSIX.
+
+    Refuses symlinks before creating or tightening permissions so a symlinked
+    directory target is never modified.
+    """
+    if path.is_symlink():
+        raise OSError(f"Refusing symlink directory: {path}")
     if os.name == "posix":
+        if not path.parent.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            os.chmod(path, 0o700)
-        except OSError:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
             pass
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"Refusing non-directory or symlink path: {path}")
+        if (
+            hasattr(os, "O_NOFOLLOW")
+            and hasattr(os, "O_DIRECTORY")
+            and hasattr(os, "fchmod")
+        ):
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+            try:
+                st_fd = os.fstat(fd)
+                if not stat.S_ISDIR(st_fd.st_mode):
+                    raise OSError(f"Refusing non-directory path: {path}")
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
+        else:
+            with contextlib.suppress(OSError):
+                os.chmod(path, 0o700)
+        return path
+
+    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or not path.is_dir():
+        raise OSError(f"Refusing non-directory or symlink path: {path}")
     return path
 
 
@@ -45,13 +83,15 @@ def _resolve_base_data_dir() -> Path:
     """Return the platform-appropriate per-user data directory root."""
     override = os.environ.get("TYPEPYYY_DATA_DIR", "").strip()
     if override:
+        if "\x00" in override:
+            raise ValueError("TYPEPYYY_DATA_DIR must not contain NUL bytes")
         override_path = Path(override)
         if override_path.is_absolute():
             return override_path
 
     if sys.platform == "win32":
         local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
-        if local_appdata:
+        if local_appdata and "\x00" not in local_appdata:
             candidate = Path(local_appdata)
             if candidate.is_absolute():
                 return candidate
@@ -61,7 +101,7 @@ def _resolve_base_data_dir() -> Path:
         return Path.home() / "Library" / "Application Support"
 
     xdg = os.environ.get("XDG_DATA_HOME", "").strip()
-    if xdg:
+    if xdg and "\x00" not in xdg:
         candidate = Path(xdg)
         if candidate.is_absolute():
             return candidate
@@ -112,6 +152,32 @@ def default_parameter_strings() -> dict[str, str]:
     }
 
 
+def default_emit_options() -> dict[str, Any]:
+    """Default GUI emission controls (single source of truth for presets and GUI)."""
+    return {
+        "enabled": False,
+        "target": "desktop",
+        "doc_id": "",
+        "emit_speed": "1.0",
+        "emit_max_gap_s": "",
+        "headless": False,
+        "browser_profile": str(get_default_browser_profile_dir()),
+        "browser_channel": DEFAULT_GUI_BROWSER_CHANNEL,
+        "editor_timeout_s": "300",
+    }
+
+
+def _validate_preset_parameters(slug: str, parameters: dict[str, Any]) -> None:
+    valid_keys = frozenset(default_parameter_strings())
+    unknown = sorted(set(parameters) - valid_keys)
+    if unknown:
+        raise ValueError(
+            f"Preset {slug!r} has unknown parameter key(s): {', '.join(unknown)}"
+        )
+    if "profile" in parameters:
+        te.get_profile(str(parameters["profile"]))
+
+
 @dataclass(frozen=True)
 class Preset:
     slug: str
@@ -123,7 +189,11 @@ class Preset:
     emit_speed: float = 1.0
     emit_max_gap_s: float | None = None
 
+    def __post_init__(self) -> None:
+        _validate_preset_parameters(self.slug, self.parameters)
+
     def to_gui_parameters(self) -> dict[str, str]:
+        _validate_preset_parameters(self.slug, self.parameters)
         values = default_parameter_strings()
         values.update(
             {
@@ -134,19 +204,17 @@ class Preset:
         return values
 
     def to_gui_emit_options(self) -> dict[str, Any]:
-        return {
-            "enabled": self.emit_enabled,
-            "target": "desktop",
-            "emit_speed": str(self.emit_speed),
-            "emit_max_gap_s": (
-                "" if self.emit_max_gap_s is None else str(self.emit_max_gap_s)
-            ),
-            "doc_id": "",
-            "headless": False,
-            "browser_profile": str(get_default_browser_profile_dir()),
-            "browser_channel": "chrome",
-            "editor_timeout_s": "300",
-        }
+        options = default_emit_options()
+        options.update(
+            {
+                "enabled": self.emit_enabled,
+                "emit_speed": str(self.emit_speed),
+                "emit_max_gap_s": (
+                    "" if self.emit_max_gap_s is None else str(self.emit_max_gap_s)
+                ),
+            }
+        )
+        return options
 
 
 BUILTIN_PRESETS = (
@@ -189,6 +257,62 @@ BUILTIN_PRESETS = (
         parameters={"seed": 42, "typo_rate": 0.06},
         emit_enabled=True,
         emit_speed=2.5,
+    ),
+    Preset(
+        "novice-draft",
+        "Novice careful draft",
+        "Beginner or careful draft (~26 WPM): rich errors, frequent revisions, and noticeable fatigue.",
+        parameters={
+            "profile": "novice",
+            "typo_rate": "0.05",
+            "typo_model": "rich",
+            "r_burst_probability": "0.30",
+            "structural_revision_rate": "0.10",
+            "fatigue_rate": "0.05",
+        },
+        emit_enabled=False,
+    ),
+    Preset(
+        "natural-essay",
+        "Natural essay (average, rich)",
+        "Everyday adult essay drafting (~52 WPM): balanced rhythm with rich errors and natural revisions.",
+        parameters={
+            "profile": "average",
+            "typo_rate": "0.035",
+            "typo_model": "rich",
+            "r_burst_probability": "0.22",
+            "structural_revision_rate": "0.08",
+        },
+        emit_enabled=False,
+    ),
+    Preset(
+        "fast-composer",
+        "Fast touch typist",
+        "Proficient touch typist (~74 WPM): rich errors, steady bursts, and stronger digraph familiarity.",
+        parameters={
+            "profile": "fast",
+            "typo_rate": "0.03",
+            "typo_model": "rich",
+            "r_burst_probability": "0.18",
+            "structural_revision_rate": "0.06",
+            "familiarity_boost": "0.10",
+        },
+        emit_enabled=False,
+    ),
+    Preset(
+        "expert-sprint",
+        "Expert speed typist",
+        "High-speed touch typist (~100 WPM): rich errors, rapid flow, light warmup, and strong familiarity.",
+        parameters={
+            "profile": "expert",
+            "typo_rate": "0.025",
+            "typo_model": "rich",
+            "r_burst_probability": "0.12",
+            "structural_revision_rate": "0.04",
+            "warmup_strength": "0.06",
+            "familiarity_boost": "0.12",
+        },
+        emit_enabled=False,
     ),
 )
 

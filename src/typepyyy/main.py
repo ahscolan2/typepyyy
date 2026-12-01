@@ -12,15 +12,22 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 from typing import Callable, Optional
 
 from typepyyy import __version__
+from typepyyy import diagnostics
+from typepyyy import gui_state
 from typepyyy import macro_scripter as ms
 from typepyyy import pipeline, replay
 from typepyyy import timing_engine as te
-from typepyyy.presets import get_default_browser_profile_dir
+from typepyyy.presets import (
+    get_default_browser_profile_dir,
+    get_preset,
+    list_presets,
+)
 
 # Every record carries this so generated data can always be identified as
 # synthetic, wherever it ends up.
@@ -51,22 +58,62 @@ def load_text(text_arg: str, *, max_bytes: int = MAX_INPUT_BYTES) -> str:
         raw_path = text_arg[1:]
         if not raw_path or not raw_path.strip():
             raise ValueError("missing file path after '@'")
+        if "\x00" in raw_path:
+            raise ValueError("text file path must not contain NUL bytes")
         path = Path(raw_path).expanduser()
-        if path.is_dir():
-            raise ValueError(f"text path is a directory, not a file: {path}")
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
         try:
-            size = path.stat().st_size
+            fd = os.open(path, flags)
         except FileNotFoundError:
             raise FileNotFoundError(f"text file not found: {path}") from None
-        if max_bytes > 0 and size > max_bytes:
+        except IsADirectoryError:
             raise ValueError(
-                f"text file {path} is {size:,} bytes, exceeding the "
-                f"{max_bytes:,}-byte limit"
-            )
+                f"text path is a directory, not a file: {path}"
+            ) from None
+        except PermissionError:
+            if path.is_dir():
+                raise ValueError(
+                    f"text path is a directory, not a file: {path}"
+                ) from None
+            raise
+
         try:
-            return path.read_text(encoding="utf-8-sig")
-        except FileNotFoundError:
-            raise FileNotFoundError(f"text file not found: {path}") from None
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                raise ValueError(
+                    f"text path is a directory, not a file: {path}"
+                )
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"text path is not a regular file: {path}")
+            if max_bytes > 0 and st.st_size > max_bytes:
+                raise ValueError(
+                    f"text file {path} is {st.st_size:,} bytes, exceeding the "
+                    f"{max_bytes:,}-byte limit"
+                )
+        except BaseException:
+            os.close(fd)
+            raise
+
+        with os.fdopen(fd, "rb") as handle:
+            if max_bytes > 0:
+                raw = handle.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raise ValueError(
+                        f"text file {path} exceeds the {max_bytes:,}-byte limit"
+                    )
+            else:
+                raw = handle.read()
+
+        try:
+            return (
+                raw.decode("utf-8-sig")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+            )
         except UnicodeDecodeError as exc:
             raise ValueError(
                 f"text file {path} is not valid UTF-8: {exc}"
@@ -144,7 +191,7 @@ def _write_exclusive_posix(path: Path, payload: str) -> None:
     """Atomically create a new file on POSIX filesystems without hard links."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
-        fd = os.open(path, flags, 0o666)
+        fd = os.open(path, flags, 0o600)
     except FileExistsError:
         raise FileExistsError(
             f"{path} already exists; pass --force to overwrite"
@@ -237,8 +284,60 @@ def _non_negative_int(value: str) -> int:
     return number
 
 
+class _TrackingStoreAction(argparse.Action):
+    """Store an option value while recording that it was explicitly passed."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        explicit = getattr(namespace, "_explicit_args", None)
+        if explicit is None:
+            explicit = set()
+            namespace._explicit_args = explicit
+        explicit.add(self.dest)
+
+
+class _TypepyyyArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser enforcing --text unless --list-presets is requested."""
+
+    def parse_args(self, args=None, namespace=None):
+        ns = super().parse_args(args, namespace)
+        if not ns.list_presets and ns.text is None:
+            self.error("the following arguments are required: --text/-t")
+        return ns
+
+
+def format_preset_list() -> str:
+    """Format all built-in presets with slug, name, profile, and description."""
+    lines = []
+    for preset in list_presets():
+        profile = preset.to_gui_parameters()["profile"]
+        lines.append(
+            f"{preset.slug:<16}  {preset.name:<30}  [{profile:<7}]  {preset.description}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def apply_preset_to_args(args: argparse.Namespace) -> None:
+    """Apply a named preset's generator defaults for flags not explicitly passed."""
+    preset_name = getattr(args, "preset", None)
+    if preset_name is None:
+        return
+    try:
+        preset = get_preset(preset_name)
+    except KeyError as exc:
+        available = ", ".join(p.slug for p in list_presets())
+        raise ValueError(
+            f"{exc.args[0]} (available presets: {available})"
+        ) from None
+    preset_kwargs = gui_state.collect_parameters(preset.to_gui_parameters())
+    explicit = getattr(args, "_explicit_args", frozenset())
+    for key, value in preset_kwargs.items():
+        if key not in explicit:
+            setattr(args, key, value)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _TypepyyyArgumentParser(
         prog="typepyyy",
         description=(
             "Generate synthetic writing-process data (keystroke timings, "
@@ -249,6 +348,8 @@ def build_parser() -> argparse.ArgumentParser:
 Examples:
   typepyyy --text "Hello world."
   typepyyy --text "@essay.txt" --profile fast --seed 42
+  typepyyy --text "@essay.txt" --preset natural-essay --stats
+  typepyyy --list-presets
   typepyyy --text "@essay.txt" --output record.json
   typepyyy --text "@essay.txt" --emit docs --doc-id 1AbCdEfGh
   typepyyy --text "@essay.txt" --emit desktop
@@ -260,15 +361,35 @@ Examples:
         version=f"%(prog)s {__version__}",
     )
     parser.add_argument(
-        "--text", "-t", required=True,
+        "--text", "-t", default=None,
         help="Text to simulate, or @file.txt to read it from a file",
     )
     parser.add_argument(
-        "--profile", "-p", choices=["slow", "average", "fast"], default="average",
-        help="Typing speed profile (default: average, ~52 WPM)",
+        "--preset", default=None,
+        help=(
+            "Load generator parameter defaults from a named preset "
+            "(see --list-presets); explicit CLI flags take precedence"
+        ),
     )
     parser.add_argument(
-        "--seed", "-s", type=_non_negative_int, default=None,
+        "--list-presets", action="store_true",
+        help="Print all built-in writing presets and exit",
+    )
+    parser.add_argument(
+        "--profile", "-p",
+        action=_TrackingStoreAction,
+        choices=list(te.PROFILE_NAMES),
+        default="average",
+        help=(
+            "Typing skill profile: novice (~26 WPM), slow (~35), average (~52), "
+            "fast (~74), expert (~100) (default: average)"
+        ),
+    )
+    parser.add_argument(
+        "--seed", "-s",
+        action=_TrackingStoreAction,
+        type=_non_negative_int,
+        default=None,
         help="Non-negative random seed; the same seed reproduces the same record exactly",
     )
     parser.add_argument(
@@ -289,11 +410,16 @@ Examples:
         help="Overwrite the output file if it already exists",
     )
     parser.add_argument(
-        "--typo-rate", type=float, default=ms.TYPO_RATE,
+        "--typo-rate",
+        action=_TrackingStoreAction,
+        type=float,
+        default=ms.TYPO_RATE,
         help=f"Per-character typo probability (default: {ms.TYPO_RATE})",
     )
     parser.add_argument(
-        "--typo-model", choices=list(ms.TYPO_MODELS),
+        "--typo-model",
+        action=_TrackingStoreAction,
+        choices=list(ms.TYPO_MODELS),
         default=ms.TYPO_MODEL_DEFAULT,
         help=(
             "Error repertoire the typo budget is spent on: 'neighbor' is the "
@@ -303,14 +429,19 @@ Examples:
         ),
     )
     parser.add_argument(
-        "--r-burst-probability", type=float, default=ms.R_BURST_PROBABILITY,
+        "--r-burst-probability",
+        action=_TrackingStoreAction,
+        type=float,
+        default=ms.R_BURST_PROBABILITY,
         help=(
             "Probability a burst ends in a revision "
             f"(default: {ms.R_BURST_PROBABILITY})"
         ),
     )
     parser.add_argument(
-        "--structural-revision-rate", type=float,
+        "--structural-revision-rate",
+        action=_TrackingStoreAction,
+        type=float,
         default=ms.STRUCTURAL_REVISION_RATE,
         help=(
             "Probability at each completed sentence of deleting the whole "
@@ -319,7 +450,10 @@ Examples:
         ),
     )
     parser.add_argument(
-        "--session-chars", type=int, default=None,
+        "--session-chars",
+        action=_TrackingStoreAction,
+        type=int,
+        default=None,
         help=(
             "Force a writing session to end after this many characters. "
             "By default a session runs 20-90 minutes of composition, so "
@@ -327,7 +461,10 @@ Examples:
         ),
     )
     parser.add_argument(
-        "--target-autocorrelation", type=float, default=None,
+        "--target-autocorrelation",
+        action=_TrackingStoreAction,
+        type=float,
+        default=None,
         help=(
             "Target lag-1 autocorrelation of the motor inter-key intervals "
             f"(default: {te.DEFAULT_TARGET_AUTOCORRELATION}). "
@@ -335,7 +472,10 @@ Examples:
         ),
     )
     parser.add_argument(
-        "--fatigue-rate", type=float, default=te.FATIGUE_RATE,
+        "--fatigue-rate",
+        action=_TrackingStoreAction,
+        type=float,
+        default=te.FATIGUE_RATE,
         help=(
             "Fraction per ten minutes of active typing by which motor "
             "intervals inflate with fatigue "
@@ -343,7 +483,10 @@ Examples:
         ),
     )
     parser.add_argument(
-        "--warmup-strength", type=float, default=te.WARMUP_STRENGTH,
+        "--warmup-strength",
+        action=_TrackingStoreAction,
+        type=float,
+        default=te.WARMUP_STRENGTH,
         help=(
             "Initial fractional slowness of motor intervals, decaying over "
             f"roughly the first minute (default: {te.WARMUP_STRENGTH}; "
@@ -351,7 +494,10 @@ Examples:
         ),
     )
     parser.add_argument(
-        "--familiarity-boost", type=float, default=te.FAMILIARITY_BOOST,
+        "--familiarity-boost",
+        action=_TrackingStoreAction,
+        type=float,
+        default=te.FAMILIARITY_BOOST,
         help=(
             "Speedup on digraphs already typed in this document "
             f"(default: {te.FAMILIARITY_BOOST}; 0 disables)"
@@ -360,6 +506,10 @@ Examples:
     parser.add_argument(
         "--verbose", "-v", action="store_true",
         help="Print a summary to stderr",
+    )
+    parser.add_argument(
+        "--stats", action="store_true",
+        help="Print a multi-line realism diagnostics report to stderr",
     )
     parser.add_argument(
         "--emit", choices=["docs", "desktop"], default=None,
@@ -467,7 +617,14 @@ def main(argv: Optional[list] = None) -> int:
             pass
     args = build_parser().parse_args(argv)
 
+    if args.list_presets:
+        sys.stdout.write(format_preset_list())
+        sys.stdout.flush()
+        return 0
+
     try:
+        apply_preset_to_args(args)
+
         if args.emit == "docs":
             if not args.doc_id or not args.doc_id.strip():
                 raise ValueError("--doc-id is required with --emit docs")
@@ -531,6 +688,17 @@ def main(argv: Optional[list] = None) -> int:
 
         if args.verbose:
             print(summary_line(record), file=sys.stderr)
+
+        if args.stats:
+            print(
+                diagnostics.format_realism_report(
+                    record,
+                    emit_speed=args.emit_speed,
+                    emit_max_gap_s=args.emit_max_gap_s,
+                    emit_target=args.emit,
+                ),
+                file=sys.stderr,
+            )
 
         if args.emit:
             summary = emit_record(record, args)
