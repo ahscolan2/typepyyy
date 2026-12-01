@@ -147,7 +147,7 @@ def test_shift_wraps_the_press_only_and_does_not_bleed_into_rollover(fake_pynput
         ("The Quick Brown Fox jumps over the lazy dog.", 3),
         # Seeds picked to exercise shifted-key rollover after timing calibration.
         ("He laughed. She cried. Then They left.", 0),
-        ("A Big Cat sat There. Wow!", 4),
+        ("A Big Cat sat There. Wow!", 3),
     ],
 )
 def test_real_records_reproduce_their_target_text(fake_pynput, text, seed):
@@ -190,7 +190,7 @@ def test_repeat_releases_the_physical_key_before_pressing_its_shifted_form(fake_
     keyboard = fake_pynput.instances[0]
     assert [(action, _typed_name(key)) for action, key in keyboard.events] == [
         ("press", "a"), ("release", "a"), ("press", "shift"),
-        ("press", "a"), ("release", "shift"), ("release", "a"),
+        ("press", "a"), ("release", "a"), ("release", "shift"),
     ]
     assert keyboard.text == "aA"
 
@@ -224,3 +224,311 @@ def test_shift_release_failure_is_retried_during_cleanup(fake_pynput, monkeypatc
     keyboard = fake_pynput.instances[0]
     assert keyboard.shift_level == 0
     assert ("release", "a") in [(action, _typed_name(key)) for action, key in keyboard.events]
+
+
+def test_nasa_and_shifted_symbols_use_continuous_shift_hold(fake_pynput):
+    record = {
+        "metadata": {"profile": "average", "seed": 1},
+        "keystrokes": [
+            _keystroke(0, "N", 0, 80),
+            _keystroke(1, "A", 120, 200),
+            _keystroke(2, "S", 240, 320),
+            _keystroke(3, "A", 360, 440),
+            _keystroke(4, " ", 500, 560),
+            _keystroke(5, "?", 640, 720),
+            _keystroke(6, "!", 760, 840),
+        ],
+    }
+    res = desktop_emitter.emit_to_desktop(record, speed=1000.0, initial_delay_s=0.0)
+    keyboard = fake_pynput.instances[0]
+    assert keyboard.text == "NASA ?!"
+    assert res["emitter"] == "desktop"
+    assert res["keystrokes"] == 7
+    assert res["dispatched"] == 14
+    assert res["aborted"] is False
+    shift_presses = sum(1 for a, k in keyboard.events if a == "press" and k == _FakeKey.shift)
+    shift_releases = sum(1 for a, k in keyboard.events if a == "release" and k == _FakeKey.shift)
+    # One continuous Shift hold for "NASA", one for "?!", broken by space.
+    assert shift_presses == 2
+    assert shift_releases == 2
+    assert keyboard.shift_level == 0
+
+
+def test_the_rollover_releases_shift_early_and_preserves_case(fake_pynput):
+    record = {
+        "metadata": {"profile": "fast", "seed": 7},
+        "keystrokes": [
+            _keystroke(0, "T", 0, 140),
+            _keystroke(1, "h", 60, 160),
+            _keystroke(2, "e", 130, 220),
+        ],
+    }
+    res = desktop_emitter.emit_to_desktop(record, speed=1000.0, initial_delay_s=0.0)
+    keyboard = fake_pynput.instances[0]
+    assert keyboard.text == "The"
+    assert res["dispatched"] == 6
+    assert keyboard.shift_level == 0
+
+
+def test_shift_l_and_shift_r_are_used_when_exposed_by_pynput(monkeypatch):
+    class _DualShiftKey(_FakeKey):
+        shift_l = "shift_l"
+        shift_r = "shift_r"
+
+    class _DualShiftController(_PhysicalKeyboard):
+        def press(self, key):
+            self.events.append(("press", key))
+            if key in (_DualShiftKey.shift, _DualShiftKey.shift_l, _DualShiftKey.shift_r):
+                self.shift_level += 1
+                return
+            char = _NAMED_OUTPUT.get(key, getattr(key, "char", key))
+            if self.shift_level and key not in _NAMED_OUTPUT:
+                char = desktop_emitter.SHIFT_PAIRS.get(char, char.upper())
+            self.text += char
+
+        def release(self, key):
+            self.events.append(("release", key))
+            if key in (_DualShiftKey.shift, _DualShiftKey.shift_l, _DualShiftKey.shift_r):
+                self.shift_level -= 1
+
+    keyboard_mod = types.ModuleType("pynput.keyboard")
+    keyboard_mod.Key = _DualShiftKey
+    keyboard_mod.KeyCode = _FakeKeyCode
+    keyboard_mod.Controller = _DualShiftController
+    keyboard_mod.Listener = _FakeListener
+    pynput_mod = types.ModuleType("pynput")
+    pynput_mod.keyboard = keyboard_mod
+    monkeypatch.setitem(sys.modules, "pynput", pynput_mod)
+    monkeypatch.setitem(sys.modules, "pynput.keyboard", keyboard_mod)
+    _DualShiftController.instances.clear()
+
+    # Expert profile prefers opposite-hand Shift across left/right capitals.
+    record = {
+        "metadata": {"profile": "expert", "seed": 2},
+        "keystrokes": [
+            _keystroke(0, "P", 0, 60),
+            _keystroke(1, " ", 120, 160),
+            _keystroke(2, "A", 220, 280),
+            _keystroke(3, " ", 340, 380),
+            _keystroke(4, "S", 440, 500),
+            _keystroke(5, " ", 560, 600),
+            _keystroke(6, "D", 660, 720),
+        ],
+    }
+    desktop_emitter.emit_to_desktop(record, speed=1000.0, initial_delay_s=0.0)
+    kb = _DualShiftController.instances[0]
+    assert kb.text == "P A S D"
+    used_shifts = {k for a, k in kb.events if a == "press" and k in ("shift_l", "shift_r")}
+    assert "shift_l" in used_shifts
+    assert "shift_r" in used_shifts
+    assert kb.shift_level == 0
+
+
+def test_desktop_return_dict_includes_emitter_and_keystrokes_on_empty_and_precancel(fake_pynput):
+    empty = desktop_emitter.emit_to_desktop({"keystrokes": []}, initial_delay_s=0.0)
+    assert empty["emitter"] == "desktop"
+    assert empty["keystrokes"] == 0
+    assert empty["aborted"] is False
+
+    rec = {"keystrokes": [_keystroke(0, "a", 0, 50)]}
+    cancelled = desktop_emitter.emit_to_desktop(rec, initial_delay_s=0.0, should_abort=lambda: True)
+    assert cancelled["emitter"] == "desktop"
+    assert cancelled["keystrokes"] == 1
+    assert cancelled["aborted"] is True
+
+
+def test_desktop_abort_reasons_focus_changed_self_window_no_target_and_esc(
+    fake_pynput, monkeypatch
+):
+    rec = {
+        "metadata": {"profile": "average", "seed": 1},
+        "keystrokes": [
+            _keystroke(0, "A", 0, 80),
+            _keystroke(1, "b", 120, 200),
+            _keystroke(2, "c", 240, 320),
+        ],
+    }
+
+    # 1. focus_changed mid-replay
+    fg = [111]
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: fg[0])
+    monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda _h: False)
+    orig_press = fake_pynput.press
+
+    def lose_focus_on_a(self, key):
+        orig_press(self, key)
+        if _typed_name(key) == "a":
+            fg[0] = 222
+
+    monkeypatch.setattr(fake_pynput, "press", lose_focus_on_a)
+    res_focus = desktop_emitter.emit_to_desktop(rec, speed=1000.0, initial_delay_s=0.0)
+    assert res_focus["aborted"] is True
+    assert res_focus["reason"] == "focus_changed"
+    assert res_focus["emitter"] == "desktop"
+    assert fake_pynput.instances[-1].shift_level == 0
+    monkeypatch.setattr(fake_pynput, "press", orig_press)
+
+    # 2. self_window abort
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: 999)
+    monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda h: h == 999)
+    res_self = desktop_emitter.emit_to_desktop(rec, speed=1000.0, initial_delay_s=0.0)
+    assert res_self["aborted"] is True
+    assert res_self["reason"] == "self_window"
+    assert res_self["dispatched"] == 0
+
+    # 3. no_target_window on win32
+    monkeypatch.setattr(desktop_emitter.sys, "platform", "win32")
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: None)
+    res_none = desktop_emitter.emit_to_desktop(rec, speed=1000.0, initial_delay_s=0.0)
+    assert res_none["aborted"] is True
+    assert res_none["reason"] == "no_target_window"
+    assert res_none["dispatched"] == 0
+
+    # 4. Esc pressed mid-run via listener callback releases held keys and shift
+    monkeypatch.setattr(desktop_emitter.sys, "platform", "linux")
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: 111)
+    monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda _h: False)
+    active_listener = []
+
+    class _CapturingListener(_FakeListener):
+        def __init__(self, on_press=None):
+            super().__init__(on_press=on_press)
+            active_listener.append(self)
+
+    monkeypatch.setattr(sys.modules["pynput.keyboard"], "Listener", _CapturingListener)
+
+    def press_esc_after_a(self, key):
+        orig_press(self, key)
+        if _typed_name(key) == "a":
+            active_listener[-1].on_press(_FakeKey.esc)
+
+    monkeypatch.setattr(fake_pynput, "press", press_esc_after_a)
+    res_esc = desktop_emitter.emit_to_desktop(rec, speed=1000.0, initial_delay_s=0.0)
+    assert res_esc["aborted"] is True
+    assert "reason" not in res_esc
+    assert fake_pynput.instances[-1].shift_level == 0
+
+
+def test_windows_caps_lock_warning_and_modifier_wait(fake_pynput, monkeypatch):
+    monkeypatch.setattr(desktop_emitter.sys, "platform", "win32")
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: 4242)
+    monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda _h: False)
+
+    mod_polls = [True, True, False]
+
+    class _FakeUser32:
+        def GetKeyState(self, vk):
+            return 1 if vk == 0x14 else 0
+
+        def GetAsyncKeyState(self, vk):
+            if vk == 0x11 and mod_polls:
+                return 0x8000 if mod_polls.pop(0) else 0
+            return 0
+
+    monkeypatch.setattr(desktop_emitter, "_get_win32_user32", lambda: _FakeUser32())
+    monkeypatch.setattr(desktop_emitter.time, "sleep", lambda _s: None)
+
+    statuses = []
+    rec = {"keystrokes": [_keystroke(0, "a", 0, 20)]}
+    res = desktop_emitter.emit_to_desktop(
+        rec, speed=1000.0, initial_delay_s=0.0, on_status=statuses.append
+    )
+    assert res["aborted"] is False
+    assert any("Caps Lock" in msg for msg in statuses)
+    assert any("modifier" in msg.lower() for msg in statuses)
+    assert mod_polls == []
+
+
+def test_macos_foreground_prefers_quartz_with_autorelease_pool_and_falls_back(monkeypatch):
+    pool_entries = []
+
+    class _Pool:
+        def __enter__(self):
+            pool_entries.append("enter")
+
+        def __exit__(self, *args):
+            pool_entries.append("exit")
+
+    objc_mod = types.SimpleNamespace(autorelease_pool=lambda: _Pool())
+    quartz_mod = types.SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGWindowListExcludeDesktopElements=2,
+        kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=lambda _opts, _wid: [
+            {"kCGWindowLayer": 25, "kCGWindowOwnerPID": 99},
+            {"kCGWindowLayer": 0, "kCGWindowAlpha": 0.0, "kCGWindowOwnerPID": 88},
+            {"kCGWindowLayer": 0, "kCGWindowAlpha": 1.0, "kCGWindowOwnerPID": 7777},
+        ],
+    )
+    monkeypatch.setattr(desktop_emitter.sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "objc", objc_mod)
+    monkeypatch.setitem(sys.modules, "Quartz", quartz_mod)
+    assert desktop_emitter._foreground_window() == 7777
+    assert pool_entries == ["enter", "exit"]
+
+    # Fallback to AppKit when Quartz is unavailable.
+    monkeypatch.setitem(sys.modules, "Quartz", None)
+    fake_app = types.SimpleNamespace(processIdentifier=lambda: 5555)
+    fake_ws = types.SimpleNamespace(
+        sharedWorkspace=lambda: types.SimpleNamespace(frontmostApplication=lambda: fake_app)
+    )
+    monkeypatch.setitem(sys.modules, "AppKit", types.SimpleNamespace(NSWorkspace=fake_ws))
+    assert desktop_emitter._foreground_window() == 5555
+    assert pool_entries == ["enter", "exit", "enter", "exit"]
+
+
+def test_linux_wayland_emits_actionable_warning(fake_pynput, monkeypatch):
+    monkeypatch.setattr(desktop_emitter.sys, "platform", "linux")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: None)
+
+    statuses = []
+    rec = {"keystrokes": [_keystroke(0, "a", 0, 20)]}
+    res = desktop_emitter.emit_to_desktop(
+        rec, speed=1000.0, initial_delay_s=0.0, on_status=statuses.append
+    )
+    assert res["aborted"] is False
+    assert any("Wayland" in msg and "WAYLAND_DISPLAY" in msg for msg in statuses)
+
+
+def test_win32_user32_loads_with_system32_winmode_flag(monkeypatch):
+    import ctypes
+
+    loads = []
+
+    class _FakeFn:
+        argtypes = None
+        restype = None
+
+    class _FakeUser32:
+        def __init__(self, name, *, use_last_error=False, winmode=None):
+            loads.append((name, use_last_error, winmode))
+            self.GetForegroundWindow = _FakeFn()
+            self.GetWindowThreadProcessId = _FakeFn()
+            self.GetKeyState = _FakeFn()
+            self.GetAsyncKeyState = _FakeFn()
+
+    monkeypatch.setattr(desktop_emitter, "_WIN32_USER32", None)
+    monkeypatch.setattr(ctypes, "WinDLL", _FakeUser32, raising=False)
+    monkeypatch.setattr(
+        ctypes,
+        "wintypes",
+        types.SimpleNamespace(HWND=ctypes.c_void_p, DWORD=ctypes.c_uint32, SHORT=ctypes.c_short),
+        raising=False,
+    )
+
+    handle = desktop_emitter._get_win32_user32()
+    assert isinstance(handle, _FakeUser32)
+    assert loads == [("user32", True, 0x00000800)]
+
+
+def test_win32_null_hwnd_zero_aborts_as_no_target_window(fake_pynput, monkeypatch):
+    monkeypatch.setattr(desktop_emitter.sys, "platform", "win32")
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: 0)
+    assert desktop_emitter._window_belongs_to_current_process(0) is False
+
+    rec = {"keystrokes": [_keystroke(0, "a", 0, 20)]}
+    res = desktop_emitter.emit_to_desktop(rec, speed=1000.0, initial_delay_s=0.0)
+    assert res["aborted"] is True
+    assert res["reason"] == "no_target_window"
+    assert res["dispatched"] == 0

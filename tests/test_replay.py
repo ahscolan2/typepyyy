@@ -771,3 +771,231 @@ def test_the_default_format_is_still_json(capsys):
 def test_an_unknown_format_is_rejected():
     with pytest.raises(ValueError, match="unknown output format"):
         main.render_record(make_record("Hello.", seed=1), "html")
+
+
+# --- Contract 4: compute_diagnostics, enriched header, pause roles, timings --
+
+
+def test_compute_diagnostics_is_pure_finite_and_handles_empty_and_legacy_records():
+    import json
+    import math
+
+    # 1. Empty / minimal records never raise and return finite builtin scalars.
+    for empty_rec in ({}, make_record("", seed=1)):
+        before = repr(empty_rec)
+        diag = replay.compute_diagnostics(empty_rec)
+        assert repr(empty_rec) == before
+        assert diag["keystrokes"] == 0
+        assert diag["pause_count"] == 0
+        assert diag["burst_count"] == 0
+        assert diag["rollover_rate"] == 0.0
+        for val in diag.values():
+            assert type(val) in (int, float)
+            assert math.isfinite(val)
+        assert json.dumps(diag, allow_nan=False)
+
+    # 2. Legacy record lacking "intervals" and newer statistics keys.
+    legacy = {
+        "keystrokes": [
+            {
+                "index": 0, "kind": "key", "char": "a",
+                "keydown_ms": 0.0, "keyup_ms": 110.0, "dwell_ms": 110.0,
+                "iki_ms": 0.0, "motor_iki_ms": 0.0, "flight_ms": 0.0, "role": "text",
+            },
+            {
+                "index": 1, "kind": "key", "char": "b",
+                "keydown_ms": 95.0, "keyup_ms": 195.0, "dwell_ms": 100.0,
+                "iki_ms": 95.0, "motor_iki_ms": 95.0, "flight_ms": -15.0, "role": "text",
+            },
+            {
+                "index": 2, "kind": "key", "char": "c",
+                "keydown_ms": 2700.0, "keyup_ms": 2800.0, "dwell_ms": 100.0,
+                "iki_ms": 2605.0, "motor_iki_ms": 105.0, "flight_ms": 2505.0, "role": "text",
+            },
+        ],
+        "statistics": {
+            "active_time_ms": 2800.0,
+            "mean_iki_ms": 1350.0,
+            "mean_motor_iki_ms": 100.0,
+            "mean_dwell_ms": 103.333,
+            "lag1_autocorrelation": 0.12,
+        },
+    }
+    before = repr(legacy)
+    diag = replay.compute_diagnostics(legacy)
+    assert repr(legacy) == before
+    assert diag["keystrokes"] == 3
+    assert diag["rollover_keystrokes"] == 1
+    assert diag["rollover_rate"] == pytest.approx(0.5)
+    assert diag["mean_overlap_ms"] == pytest.approx(15.0)
+    assert diag["pause_count"] == 1
+    assert diag["long_pauses_2s"] == 1
+    assert diag["burst_count"] == 2
+    assert diag["max_burst_chars"] == 2
+
+
+def test_enriched_header_contains_diagnostics_lines_and_no_pause_min_collision(
+    typo_record, revision_record
+):
+    for rec in (typo_record, revision_record):
+        rendered = render(rec)
+        assert "  kinematics :" in rendered
+        assert "  rollover   :" in rendered
+        assert "  pauses     :" in rendered
+        assert "  bursts     :" in rendered
+        header_section = rendered.split("TIME", 1)[0]
+        assert not re.search(r"pause [\d.]+ min", header_section)
+        assert "wall clock" not in header_section
+
+    # Even if total pause duration exceeds 60 seconds, the header must never emit "pause X min".
+    long_pause_rec = make_record("Hello world.", seed=2, typo_rate=0.0, r_burst_probability=0.0)
+    long_pause_rec["intervals"] = [
+        {"kind": "pause", "start_ms": 500.0, "duration_ms": 75_000.0, "role": "text"},
+    ]
+    rendered_long = render(long_pause_rec, pause_threshold_ms=NO_PAUSES_MS)
+    assert not re.search(r"pause [\d.]+ min", rendered_long)
+    assert "total 1.2 min" in rendered_long or "total 1.3 min" in rendered_long
+
+
+def test_pause_roles_are_preserved_in_moments_and_tagged_in_descriptions():
+    rec = make_record("abc", seed=1, typo_rate=0.0, r_burst_probability=0.0)
+    rec["intervals"] = [
+        {"kind": "pause", "start_ms": 0.0, "duration_ms": 600.0, "role": "text"},
+        {"kind": "pause", "start_ms": 10.0, "duration_ms": 480.0, "role": "typo"},
+        {"kind": "pause", "start_ms": 20.0, "duration_ms": 910.0, "role": "revision_delete"},
+    ]
+    moments = replay._moments(rec, pause_threshold_ms=400.0)
+    pause_moments = [m for m in moments if m["kind"] == "pause"]
+    assert [m["role"] for m in pause_moments] == ["text", "typo", "revision_delete"]
+    assert [replay._describe(m) for m in pause_moments] == [
+        "pause 600 ms",
+        "pause 480 ms (typo)",
+        "pause 910 ms (revision)",
+    ]
+    rendered = render(rec)
+    events = descriptions(rendered)
+    assert "pause 600 ms" in events
+    assert "pause 480 ms (typo)" in events
+    assert "pause 910 ms (revision)" in events
+
+
+def test_show_timings_annotates_full_mode_rows_without_altering_default_output():
+    rec = make_record("The quick brown fox.", seed=3, profile="fast", typo_rate=0.0, r_burst_probability=0.0)
+    default_full = render(rec, full=True)
+    timed_full = render(rec, full=True, show_timings=True)
+    assert "[dwell " not in default_full
+    assert "[rollover " not in default_full
+
+    timed_events = descriptions(timed_full)
+    key_rows = [ev for ev in timed_events if not ev.startswith("pause ")]
+    assert all(re.search(r"\[dwell \d+ms, iki \d+ms\]", ev) for ev in key_rows)
+
+    has_rollover = any(k["flight_ms"] < 0.0 for k in rec["keystrokes"])
+    if has_rollover:
+        assert any(re.search(r"\[rollover -\d+(?:\.\d+)?ms\]", ev) for ev in key_rows)
+        assert "[rollover -0ms]" not in timed_full
+
+    # Collapsed mode ignores show_timings on folded runs and stays identical to default.
+    assert render(rec, full=False, show_timings=True) == render(rec, full=False)
+
+
+# --- MEDIUM-2 & Security F-02: Stats alignment & header sanitization ---------
+
+
+@pytest.mark.parametrize("profile", ["novice", "average", "expert"])
+def test_compute_diagnostics_aligns_dwell_and_bursts_with_pipeline_statistics(profile):
+    from typepyyy import presets
+
+    rec = make_record(
+        presets.PARAGRAPH,
+        profile=profile,
+        seed=19,
+        typo_model="rich",
+        typo_rate=0.06,
+        r_burst_probability=0.35,
+        session_chars=180,
+    )
+    stats = rec["statistics"]
+    assert stats["backspaces"] > 0
+
+    diag_full = replay.compute_diagnostics(rec)
+    rec_without_stats = {k: v for k, v in rec.items() if k != "statistics"}
+    diag_fallback = replay.compute_diagnostics(rec_without_stats)
+
+    for diag in (diag_full, diag_fallback):
+        assert diag["mean_dwell_ms"] == stats["mean_dwell_ms"]
+        assert diag["median_dwell_ms"] == stats["median_dwell_ms"]
+        assert diag["burst_count"] == stats["burst_count"]
+        assert diag["mean_burst_chars"] == stats["mean_burst_chars"]
+        assert diag["backspace_bursts"] == stats["backspace_bursts"]
+
+
+def test_compute_diagnostics_excludes_backspace_dwell_and_splits_bursts_on_2000ms_iki():
+    # Character keys have 100 ms dwell; backspace has 20 ms dwell.
+    # Event 3 has interval pause 1900 ms (< 2000 ms) + motor 180 ms -> iki_ms = 2080 ms >= 2000 ms.
+    synthetic = {
+        "keystrokes": [
+            {
+                "index": 0, "kind": "key", "char": "a",
+                "keydown_ms": 0.0, "keyup_ms": 100.0, "dwell_ms": 100.0,
+                "iki_ms": 0.0, "motor_iki_ms": 0.0, "flight_ms": 0.0, "role": "text",
+            },
+            {
+                "index": 1, "kind": "backspace", "char": None,
+                "keydown_ms": 150.0, "keyup_ms": 170.0, "dwell_ms": 20.0,
+                "iki_ms": 150.0, "motor_iki_ms": 150.0, "flight_ms": 50.0, "role": "correction",
+            },
+            {
+                "index": 2, "kind": "key", "char": "b",
+                "keydown_ms": 300.0, "keyup_ms": 400.0, "dwell_ms": 100.0,
+                "iki_ms": 150.0, "motor_iki_ms": 150.0, "flight_ms": 130.0, "role": "text",
+            },
+            {
+                "index": 3, "kind": "key", "char": "c",
+                "keydown_ms": 2380.0, "keyup_ms": 2480.0, "dwell_ms": 100.0,
+                "iki_ms": 2080.0, "motor_iki_ms": 180.0, "flight_ms": 1980.0, "role": "text",
+            },
+        ],
+        "intervals": [
+            {"kind": "pause", "start_ms": 400.0, "duration_ms": 1900.0, "role": "text"},
+        ],
+    }
+    diag = replay.compute_diagnostics(synthetic)
+    assert diag["mean_dwell_ms"] == 100.0
+    assert diag["median_dwell_ms"] == 100.0
+    # Bursts: ['a'] (ended by backspace), ['b'] (ended by iki_ms >= 2000), ['c'].
+    assert diag["burst_count"] == 3
+    assert diag["mean_burst_chars"] == 1.0
+
+    # Backspace-only record still falls back to all events for dwell.
+    bs_only = {
+        "keystrokes": [
+            {
+                "index": 0, "kind": "backspace", "char": None,
+                "keydown_ms": 0.0, "keyup_ms": 35.0, "dwell_ms": 35.0,
+                "iki_ms": 0.0, "motor_iki_ms": 0.0, "flight_ms": 0.0, "role": "correction",
+            },
+        ],
+    }
+    diag_bs = replay.compute_diagnostics(bs_only)
+    assert diag_bs["mean_dwell_ms"] == 35.0
+    assert diag_bs["median_dwell_ms"] == 35.0
+
+
+@pytest.mark.parametrize("sanitize_final", [True, False])
+def test_render_sanitizes_crafted_seed_profile_and_header_metadata_escapes(sanitize_final):
+    rec = make_record("Hello world.", seed=7, typo_rate=0.0, r_burst_probability=0.0)
+    rec["metadata"] = dict(
+        rec["metadata"],
+        profile="avg\x1b[31mRED\x1b[0m\u202e\r\nFAKE",
+        seed="42\x1b]0;pwned\x07\x9b2J\u202e\r\nINJECTED",
+        input_chars="12\x1b[32m",
+        input_words="2\r\n",
+    )
+    rendered = render(rec, sanitize_final=sanitize_final)
+    header = rendered.split("TIME", 1)[0]
+    for forbidden in ("\x1b", "\x07", "\x9b", "\u202e", "\r"):
+        assert forbidden not in header
+    # No injected line breaks inside the profile/seed/characters header lines.
+    assert "  profile    : avg␛[31mRED␛[0m␦↵↵FAKE, seed 42␛]0;pwned␇␦2J␦↵↵INJECTED" in header
+    assert "  characters : 12␛[32m  (2↵↵ words)" in header
