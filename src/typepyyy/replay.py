@@ -42,6 +42,8 @@ _UNKNOWN_CONTROL = "␦"
 
 def format_timestamp(ms: float) -> str:
     """Elapsed time as a fixed-width, human-scaled string."""
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not math.isfinite(ms):
+        return "00:00.000"
     sign = "-" if ms < 0 else ""
     total_seconds = abs(ms) / 1000.0
     whole = int(total_seconds)
@@ -63,14 +65,24 @@ def format_timestamp(ms: float) -> str:
 
 def format_duration(ms: float) -> str:
     """A duration in whichever unit reads naturally at that scale."""
-    if ms < 1000.0:
-        return f"{ms:.0f} ms"
-    if ms < 60_000.0:
-        return f"{ms / 1000.0:.1f} s"
-    if ms < 3_600_000.0:
-        return f"{ms / 60_000.0:.1f} min"
-    hours = ms / 3_600_000.0
-    if hours < 48.0:
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+        return "0 ms"
+    val = float(ms)
+    if not math.isfinite(val):
+        return "0 ms"
+    if val < 0.0:
+        return f"-{format_duration(-val)}"
+    rounded_ms = round(val)
+    if rounded_ms < 1000:
+        return f"{rounded_ms} ms"
+    seconds = val / 1000.0
+    if round(seconds, 1) < 60.0:
+        return f"{seconds:.1f} s"
+    minutes = val / 60_000.0
+    if round(minutes, 1) < 60.0:
+        return f"{minutes:.1f} min"
+    hours = val / 3_600_000.0
+    if round(hours, 1) < 48.0:
         return f"{hours:.1f} hours"
     return f"{hours / 24.0:.1f} days"
 
@@ -218,7 +230,7 @@ def compute_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
             if motor is not None and motor > 0.0:
                 motor_ikis.append(motor)
             flight = _finite_float(ev.get("flight_ms"))
-            if flight is not None and flight < 0.0:
+            if flight is not None and round(flight, 3) < 0.0:
                 overlaps.append(-flight)
 
     dwells = key_dwells if key_dwells else all_dwells
@@ -237,7 +249,7 @@ def compute_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
                 if iki is not None and motor is not None:
                     pause_ms = max(0.0, iki - motor)
                     if pause_ms > 0.0:
-                        is_gap = motor == 0.0 and pause_ms >= 60_000.0
+                        is_gap = motor == 0.0 and iki > 0.0
                         prev_up = _finite_float(prev.get("keyup_ms")) or 0.0
                         cur_down = _finite_float(ev.get("keydown_ms")) or 0.0
                         raw_intervals.append({
@@ -338,9 +350,17 @@ def compute_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
         stat_rollover = stats.get("rollover_keystrokes")
         if isinstance(stat_rollover, int) and not isinstance(stat_rollover, bool):
             rollover_count = max(0, stat_rollover)
-    rollover_rate = (
-        rollover_count / (n_keys - 1) if n_keys > 1 else 0.0
-    )
+    if n_keys > 1:
+        rollover_rate = rollover_count / (n_keys - 1)
+    elif n_keys == 0:
+        stat_rollover_rate = _finite_float(stats.get("rollover_rate"))
+        rollover_rate = (
+            max(0.0, min(1.0, stat_rollover_rate))
+            if stat_rollover_rate is not None
+            else 0.0
+        )
+    else:
+        rollover_rate = 0.0
 
     mean_iki = (
         math.fsum(ikis) / len(ikis)
@@ -421,16 +441,50 @@ def compute_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+FOLDABLE_KINDS = {
+    "typing": "run",
+    "revision_delete": "revision_delete_run",
+    "revision_retype": "revision_retype_run",
+}
+
+
 def _moments(
     record: dict[str, Any],
     pause_threshold_ms: float,
     width: int = DEFAULT_WIDTH,
+    *,
+    collapse: bool = False,
 ) -> list[dict]:
-    """Merge intervals and keys, retaining only the visible document tail."""
-    intervals = sorted(record.get("intervals", []), key=lambda item: item["start_ms"])
+    """Merge intervals and keys, retaining only the visible document tail.
+
+    When ``collapse=True``, consecutive ``FOLDABLE_KINDS`` keystrokes are folded
+    on the fly so ``snapshot()`` is only computed when flushing a run or
+    emitting an uncollapsed moment (avoiding O(N * width) snapshot work).
+    """
+    if not isinstance(record, dict):
+        record = {}
+    raw_intervals = record.get("intervals")
+    has_intervals = "intervals" in record and isinstance(raw_intervals, list)
+    intervals = sorted(
+        (
+            iv
+            for iv in (raw_intervals if has_intervals else [])
+            if isinstance(iv, dict)
+            and _finite_float(iv.get("start_ms")) is not None
+            and _finite_float(iv.get("duration_ms")) is not None
+            and isinstance(iv.get("kind"), str)
+        ),
+        key=lambda item: item["start_ms"],
+    )
+    raw_keystrokes = record.get("keystrokes")
+    keystrokes = raw_keystrokes if isinstance(raw_keystrokes, list) else []
+
     interval_index = 0
     moments: list[dict] = []
     buffer: list[str] = []
+    run_kind: Optional[str] = None
+    run_chars = 0
+    run_last_at_ms = 0.0
 
     def snapshot() -> str:
         tail = []
@@ -442,10 +496,25 @@ def _moments(
                 break
         return "".join(reversed(tail))
 
+    def flush_run() -> None:
+        nonlocal run_kind, run_chars
+        if run_kind is None:
+            return
+        moments.append({
+            "kind": FOLDABLE_KINDS[run_kind],
+            "at_ms": run_last_at_ms,
+            "chars": run_chars,
+            "text": snapshot(),
+        })
+        run_kind = None
+        run_chars = 0
+
     def add_interval(interval: dict) -> None:
         if interval["kind"] == "pause":
             if interval["duration_ms"] < pause_threshold_ms:
                 return
+            if collapse:
+                flush_run()
             moments.append({
                 "kind": "pause",
                 "at_ms": interval["start_ms"],
@@ -454,6 +523,8 @@ def _moments(
                 "text": snapshot(),
             })
         elif interval["kind"] == "session_gap":
+            if collapse:
+                flush_run()
             moments.append({
                 "kind": "session_gap",
                 "at_ms": interval["start_ms"],
@@ -461,66 +532,95 @@ def _moments(
                 "text": snapshot(),
             })
 
-    previous = None
-    for position, event in enumerate(record["keystrokes"]):
-        while (
-            interval_index < len(intervals)
-            and intervals[interval_index]["start_ms"] <= event["keydown_ms"]
-        ):
-            add_interval(intervals[interval_index])
-            interval_index += 1
+    previous: Optional[dict[str, Any]] = None
+    for position, event in enumerate(keystrokes):
+        if not isinstance(event, dict):
+            continue
+        ev_down = _finite_float(event.get("keydown_ms"))
+        if ev_down is None:
+            ev_down = 0.0
+        ev_up = _finite_float(event.get("keyup_ms"))
+        ev_dwell = _finite_float(event.get("dwell_ms"))
+        is_zero_dwell = (
+            (ev_up is not None and ev_up <= ev_down)
+            or (ev_up is None and ev_dwell is not None and ev_dwell <= 0.0)
+        )
+
+        while interval_index < len(intervals):
+            iv_start = intervals[interval_index]["start_ms"]
+            if iv_start < ev_down or (iv_start == ev_down and not is_zero_dwell):
+                add_interval(intervals[interval_index])
+                interval_index += 1
+            else:
+                break
 
         # Older records lack explicit intervals. Keep their pause estimate,
         # clamping the start timestamp to event["keydown_ms"] so rollovers
         # cannot place an inferred pause after the next keydown.
-        if "intervals" not in record and previous is not None:
-            pause_ms = max(0.0, event["iki_ms"] - event["motor_iki_ms"])
-            if pause_ms > 0.0:
-                is_gap = event["motor_iki_ms"] == 0.0 and pause_ms >= 60_000.0
-                add_interval({
-                    "kind": "session_gap" if is_gap else "pause",
-                    "start_ms": min(previous["keyup_ms"], event["keydown_ms"]),
-                    "duration_ms": pause_ms,
-                    "role": event.get("role", "text"),
-                })
+        if not has_intervals and previous is not None:
+            iki_ms = _finite_float(event.get("iki_ms"))
+            motor_ms = _finite_float(event.get("motor_iki_ms"))
+            if iki_ms is not None and motor_ms is not None:
+                pause_ms = max(0.0, iki_ms - motor_ms)
+                if pause_ms > 0.0:
+                    is_gap = motor_ms == 0.0 and iki_ms > 0.0
+                    prev_up = _finite_float(previous.get("keyup_ms"))
+                    start_ms = min(prev_up, ev_down) if prev_up is not None else ev_down
+                    add_interval({
+                        "kind": "session_gap" if is_gap else "pause",
+                        "start_ms": start_ms,
+                        "duration_ms": pause_ms,
+                        "role": event.get("role", "text"),
+                    })
 
-        is_backspace = event["kind"] == "backspace"
-        if is_backspace:
-            if buffer:
-                buffer.extend(iter_graphemes(buffer.pop()[:-1]))
-        else:
-            previous_cluster = buffer.pop() if buffer else ""
-            buffer.extend(iter_graphemes(previous_cluster + event["char"]))
-
-        role = event["role"]
+        is_backspace = event.get("kind") == "backspace"
+        char = event.get("char")
+        role = event.get("role", "text")
         if role in {"typo", "correction", "revision_delete", "revision_retype"}:
             kind = role
         else:
             kind = "begin" if position == 0 else "typing"
-        moments.append({
-            "kind": kind,
-            "at_ms": event["keydown_ms"],
-            "char": event["char"],
-            "is_backspace": is_backspace,
-            "role": role,
-            "dwell_ms": event.get("dwell_ms"),
-            "iki_ms": event.get("iki_ms"),
-            "flight_ms": event.get("flight_ms"),
-            "text": snapshot(),
-            "index": position,
-        })
+
+        if collapse and kind in FOLDABLE_KINDS:
+            if run_kind is not None and run_kind != kind:
+                flush_run()
+            if is_backspace:
+                if buffer:
+                    buffer.extend(iter_graphemes(buffer.pop()[:-1]))
+            elif isinstance(char, str):
+                previous_cluster = buffer.pop() if buffer else ""
+                buffer.extend(iter_graphemes(previous_cluster + char))
+            run_kind = kind
+            run_chars += 1
+            run_last_at_ms = ev_down
+        else:
+            if collapse:
+                flush_run()
+            if is_backspace:
+                if buffer:
+                    buffer.extend(iter_graphemes(buffer.pop()[:-1]))
+            elif isinstance(char, str):
+                previous_cluster = buffer.pop() if buffer else ""
+                buffer.extend(iter_graphemes(previous_cluster + char))
+            moments.append({
+                "kind": kind,
+                "at_ms": ev_down,
+                "char": char,
+                "is_backspace": is_backspace,
+                "role": role,
+                "dwell_ms": event.get("dwell_ms"),
+                "iki_ms": event.get("iki_ms"),
+                "flight_ms": event.get("flight_ms"),
+                "text": snapshot(),
+                "index": position,
+            })
         previous = event
 
     for interval in intervals[interval_index:]:
         add_interval(interval)
+    if collapse:
+        flush_run()
     return moments
-
-
-FOLDABLE_KINDS = {
-    "typing": "run",
-    "revision_delete": "revision_delete_run",
-    "revision_retype": "revision_retype_run",
-}
 
 
 def _collapse(moments: list[dict]) -> list[dict]:
@@ -564,7 +664,7 @@ def _format_timing_suffix(moment: dict) -> str:
     if iki is not None:
         parts.append(f"iki {iki:.0f}ms")
     suffix = f" [{', '.join(parts)}]" if parts else ""
-    if flight is not None and flight < 0.0:
+    if flight is not None and round(flight, 3) < 0.0:
         overlap = abs(flight)
         if round(overlap) == 0:
             suffix += f" [rollover -{overlap:.1f}ms]"
@@ -578,10 +678,19 @@ _SINGLE_KEY_KINDS = frozenset(
 )
 
 
-def _describe(moment: dict, *, show_timings: bool = False) -> str:
+def _describe(
+    moment: dict,
+    *,
+    show_timings: bool = False,
+    full: bool = False,
+    continuation_backspace: bool = False,
+) -> str:
     kind = moment["kind"]
     if kind == "begin":
-        desc = "start writing"
+        if full and not moment.get("is_backspace") and moment.get("char") is not None:
+            desc = f"start writing {display_char(moment['char'])!r}"
+        else:
+            desc = "start writing"
     elif kind == "run":
         return f"type {moment['chars']} characters"
     elif kind == "revision_delete_run":
@@ -604,13 +713,16 @@ def _describe(moment: dict, *, show_timings: bool = False) -> str:
         desc = f"mistype {display_char(moment['char'])!r}"
     elif kind == "correction":
         if moment["is_backspace"]:
-            desc = "notice it, backspace"
+            desc = "backspace" if continuation_backspace else "notice it, backspace"
         else:
             desc = f"retype {display_char(moment['char'])!r}"
     elif kind == "revision_delete":
         desc = "delete back" if moment["is_backspace"] else "revise"
     elif kind == "revision_retype":
-        desc = "rewrite"
+        if moment.get("char") is not None:
+            desc = f"rewrite {display_char(moment['char'])!r}"
+        else:
+            desc = "rewrite"
     elif kind == "session_gap":
         return f"STOP - {format_duration(moment['duration_ms'])} until the next session"
     elif kind == "typing":
@@ -654,11 +766,64 @@ def render(
     ):
         raise ValueError("pause_threshold_ms must be finite and >= 0")
 
-    stats = record["statistics"]
-    meta = record["metadata"]
-    target = record["target_text"]
+    if not isinstance(record, dict):
+        record = {}
+    raw_stats = record.get("statistics")
+    stats = raw_stats if isinstance(raw_stats, dict) else {}
+    raw_meta = record.get("metadata")
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
+    raw_target = record.get("target_text")
+    target = raw_target if isinstance(raw_target, str) else ""
+    raw_keystrokes = record.get("keystrokes")
+    keystrokes = raw_keystrokes if isinstance(raw_keystrokes, list) else []
+    raw_intervals = record.get("intervals")
+    intervals_list = raw_intervals if isinstance(raw_intervals, list) else []
+
+    diag = compute_diagnostics(record)
+
+    max_keyup_ms = 0.0
+    for ev in keystrokes:
+        if isinstance(ev, dict):
+            up = _finite_float(ev.get("keyup_ms"))
+            if up is not None and up > max_keyup_ms:
+                max_keyup_ms = up
+    session_gap_total_ms = math.fsum(
+        dur
+        for iv in intervals_list
+        if isinstance(iv, dict)
+        and iv.get("kind") == "session_gap"
+        and (dur := _finite_float(iv.get("duration_ms"))) is not None
+        and dur >= 0.0
+    )
+
+    active_time_ms = _finite_float(stats.get("active_time_ms"))
+    if active_time_ms is None:
+        active_time_ms = max(0.0, max_keyup_ms - session_gap_total_ms)
+    total_time_ms = _finite_float(stats.get("total_time_ms"))
+    if total_time_ms is None:
+        total_time_ms = max(max_keyup_ms, active_time_ms + session_gap_total_ms)
+    wpm_active = _finite_float(stats.get("wpm_active"))
+    if wpm_active is None:
+        wpm_active = (
+            (len(target) / 5.0) / (active_time_ms / 60_000.0)
+            if active_time_ms > 0.0
+            else 0.0
+        )
+
+    fallback_backspaces = sum(
+        1 for ev in keystrokes if isinstance(ev, dict) and ev.get("kind") == "backspace"
+    )
+    fallback_typos = sum(
+        1 for ev in keystrokes if isinstance(ev, dict) and ev.get("role") == "typo"
+    )
+    fallback_gaps = sum(
+        1 for iv in intervals_list if isinstance(iv, dict) and iv.get("kind") == "session_gap"
+    )
+    stat_session_gaps = stats.get("session_gaps", fallback_gaps)
+    has_session_gaps = bool(stat_session_gaps) and str(stat_session_gaps) != "0"
+
     safe_profile = sanitize_terminal_text(
-        str(meta["profile"]), preserve_whitespace=False
+        str(meta.get("profile", "unknown")), preserve_whitespace=False
     )
     safe_seed = (
         sanitize_terminal_text(str(meta["seed"]), preserve_whitespace=False)
@@ -666,25 +831,24 @@ def render(
         else None
     )
     safe_input_chars = sanitize_terminal_text(
-        str(meta["input_chars"]), preserve_whitespace=False
+        str(meta.get("input_chars", len(target))), preserve_whitespace=False
     )
     safe_input_words = sanitize_terminal_text(
-        str(meta["input_words"]), preserve_whitespace=False
+        str(meta.get("input_words", len(target.split()))), preserve_whitespace=False
     )
     safe_keystrokes = sanitize_terminal_text(
-        str(stats["keystrokes"]), preserve_whitespace=False
+        str(stats.get("keystrokes", len(keystrokes))), preserve_whitespace=False
     )
     safe_backspaces = sanitize_terminal_text(
-        str(stats["backspaces"]), preserve_whitespace=False
+        str(stats.get("backspaces", fallback_backspaces)), preserve_whitespace=False
     )
     safe_typo_keystrokes = sanitize_terminal_text(
-        str(stats["typo_keystrokes"]), preserve_whitespace=False
+        str(stats.get("typo_keystrokes", fallback_typos)), preserve_whitespace=False
     )
     safe_session_gaps = sanitize_terminal_text(
-        str(stats["session_gaps"]), preserve_whitespace=False
+        str(stat_session_gaps), preserve_whitespace=False
     )
     rendered_target = sanitize_terminal_text(target) if sanitize_final else target
-    diag = compute_diagnostics(record)
 
     lines = [
         "Typepyyy writing replay",
@@ -693,13 +857,13 @@ def render(
         f"  characters : {safe_input_chars}  ({safe_input_words} words)",
         f"  profile    : {safe_profile}"
         + (f", seed {safe_seed}" if safe_seed is not None else ""),
-        f"  elapsed    : {format_duration(stats['active_time_ms'])} writing"
+        f"  elapsed    : {format_duration(active_time_ms)} writing"
         + (
-            f", {format_duration(stats['total_time_ms'])} wall clock"
-            if stats["session_gaps"]
+            f", {format_duration(total_time_ms)} wall clock"
+            if has_session_gaps
             else ""
         ),
-        f"  speed      : {stats['wpm_active']:.1f} WPM",
+        f"  speed      : {wpm_active:.1f} WPM",
         f"  keystrokes : {safe_keystrokes}"
         f" ({safe_backspaces} backspaces,"
         f" {safe_typo_keystrokes} typo keystrokes,"
@@ -722,7 +886,7 @@ def render(
         f" {diag['revision_pauses']} revision,"
         f" {diag['long_pauses_2s']} >=2s;"
         f" total {format_duration(diag['total_pause_ms'])},"
-        f" {diag['pause_time_ratio'] * 100.0:.0f}% active)",
+        f" {diag['pause_time_ratio'] * 100.0:.0f}% of active time)",
         f"  bursts     : {diag['burst_count']}"
         f" (mean {diag['mean_burst_chars']:.1f} chars,"
         f" max {diag['max_burst_chars']};"
@@ -730,9 +894,7 @@ def render(
         "",
     ]
 
-    moments = _moments(record, pause_threshold_ms, width)
-    if not full:
-        moments = _collapse(moments)
+    moments = _moments(record, pause_threshold_ms, width, collapse=not full)
 
     if not moments:
         lines.append("  (no keystrokes)")
@@ -742,20 +904,27 @@ def render(
     lines.append(f"  {'-' * 12}  {'-' * (width + 2)} {'-' * 30}")
 
     inline_timings = bool(show_timings and full)
+    prev_was_correction_bs = False
     for moment in moments:
         if moment["kind"] == "session_gap":
+            prev_was_correction_bs = False
             lines.append("")
             lines.append(
                 f"  {format_timestamp(moment['at_ms']):>12}  {_describe(moment)}"
             )
             lines.append("")
             continue
+        is_correction_bs = (
+            moment["kind"] == "correction" and bool(moment.get("is_backspace"))
+        )
         document = visible_tail(moment["text"], width)
         padding = " " * max(0, width + 2 - wcswidth(document))
         lines.append(
             f"  {format_timestamp(moment['at_ms']):>12}  "
-            f"{document}{padding} {_describe(moment, show_timings=inline_timings)}"
+            f"{document}{padding} "
+            f"{_describe(moment, show_timings=inline_timings, full=full, continuation_backspace=is_correction_bs and prev_was_correction_bs)}"
         )
+        prev_was_correction_bs = is_correction_bs
 
     lines.extend(["", "Final text", "-" * 10, rendered_target, ""])
     return "\n".join(lines)

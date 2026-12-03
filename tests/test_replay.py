@@ -230,15 +230,22 @@ def test_every_timestamp_fits_the_time_column():
         (1, "1 ms"),
         (95.98, "96 ms"),
         (999, "999 ms"),
+        (999.4, "999 ms"),
+        (999.6, "1.0 s"),
         (1000, "1.0 s"),
         (1500, "1.5 s"),
-        (59_999, "60.0 s"),
+        (59_940, "59.9 s"),
+        (59_960, "1.0 min"),
+        (59_999, "1.0 min"),
         (60_000, "1.0 min"),
         (90_000, "1.5 min"),
-        (3_599_999, "60.0 min"),
+        (3_594_000, "59.9 min"),
+        (3_599_000, "1.0 hours"),
+        (3_599_999, "1.0 hours"),
         (3_600_000, "1.0 hours"),
         (5_400_000, "1.5 hours"),
-        (172_799_999, "48.0 hours"),
+        (172_440_000, "47.9 hours"),
+        (172_799_000, "2.0 days"),
         (172_800_000, "2.0 days"),
         (432_000_000, "5.0 days"),
     ],
@@ -250,18 +257,28 @@ def test_duration_uses_the_unit_that_reads_at_that_scale(ms, expected):
 @pytest.mark.parametrize(
     "ms,unit",
     [
-        (999.999, "ms"),
+        (999.4, "ms"),
+        (999.6, "s"),
         (1000.0, "s"),
-        (59_999.999, "s"),
+        (59_940.0, "s"),
+        (59_960.0, "min"),
         (60_000.0, "min"),
-        (3_599_999.999, "min"),
+        (3_594_000.0, "min"),
+        (3_599_000.0, "hours"),
         (3_600_000.0, "hours"),
-        (172_799_999.999, "hours"),
+        (172_440_000.0, "hours"),
+        (172_799_000.0, "days"),
         (172_800_000.0, "days"),
     ],
 )
 def test_each_unit_boundary_falls_on_the_larger_unit(ms, unit):
     assert format_duration(ms).split()[-1] == unit
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), None, True])
+def test_format_duration_and_timestamp_handle_non_finite_values_safely(bad):
+    assert format_duration(bad) == "0 ms"
+    assert format_timestamp(bad) == "00:00.000"
 
 
 # --- display_char ------------------------------------------------------------
@@ -999,3 +1016,163 @@ def test_render_sanitizes_crafted_seed_profile_and_header_metadata_escapes(sanit
     # No injected line breaks inside the profile/seed/characters header lines.
     assert "  profile    : avg␛[31mRED␛[0m␦↵↵FAKE, seed 42␛]0;pwned␇␦2J␦↵↵INJECTED" in header
     assert "  characters : 12␛[32m  (2↵↵ words)" in header
+
+
+# --- Audit 2: On-the-fly folding, rollover fallback, short legacy gaps, defensive render --
+
+
+def test_moments_on_the_fly_collapse_matches_post_hoc_collapse_and_skips_mid_run_snapshots(
+    record, typo_record, revision_record, gappy_record, monkeypatch
+):
+    for rec in (record, typo_record, revision_record, gappy_record):
+        for thresh in (replay.DEFAULT_PAUSE_THRESHOLD_MS, NO_PAUSES_MS):
+            direct = replay._moments(rec, thresh, width=WIDTH, collapse=True)
+            two_pass = replay._collapse(
+                replay._moments(rec, thresh, width=WIDTH, collapse=False)
+            )
+            assert direct == two_pass
+
+    # Verify PERF-01: a 500-char plain run calls _display_cluster O(width), not O(N * width).
+    plain_rec = make_record("a" * 500, seed=1, typo_rate=0.0, r_burst_probability=0.0)
+    calls = [0]
+    real_display = replay._display_cluster
+
+    def counting_display(cluster):
+        calls[0] += 1
+        return real_display(cluster)
+
+    monkeypatch.setattr(replay, "_display_cluster", counting_display)
+    moments_collapsed = replay._moments(plain_rec, NO_PAUSES_MS, width=40, collapse=True)
+    collapsed_calls = calls[0]
+    assert len(moments_collapsed) == 2  # begin + 1 folded run
+    # Only 2 snapshots (1 char for begin + ~41 chars for final run) vs ~20,000 for 500 keys!
+    assert collapsed_calls <= 60
+
+
+def test_compute_diagnostics_summary_only_rollover_rate_and_flight_rounding():
+    summary_only = {
+        "keystrokes": [],
+        "statistics": {
+            "rollover_keystrokes": 12,
+            "rollover_rate": 0.25,
+            "mean_dwell_ms": 110.0,
+            "mean_motor_iki_ms": 140.0,
+        },
+    }
+    diag = replay.compute_diagnostics(summary_only)
+    assert diag["rollover_keystrokes"] == 12
+    assert diag["rollover_rate"] == pytest.approx(0.25)
+
+    # Sub-0.0005 ms negative float dust rounds to 0.000 and must not count as rollover.
+    dust = {
+        "keystrokes": [
+            {
+                "index": 0, "kind": "key", "char": "a",
+                "keydown_ms": 0.0, "keyup_ms": 100.0, "dwell_ms": 100.0,
+                "iki_ms": 0.0, "motor_iki_ms": 0.0, "flight_ms": 0.0, "role": "text",
+            },
+            {
+                "index": 1, "kind": "key", "char": "b",
+                "keydown_ms": 100.0, "keyup_ms": 200.0, "dwell_ms": 100.0,
+                "iki_ms": 100.0, "motor_iki_ms": 100.0, "flight_ms": -0.0004, "role": "text",
+            },
+            {
+                "index": 2, "kind": "key", "char": "c",
+                "keydown_ms": 199.0, "keyup_ms": 299.0, "dwell_ms": 100.0,
+                "iki_ms": 99.0, "motor_iki_ms": 99.0, "flight_ms": -1.0, "role": "text",
+            },
+        ],
+    }
+    diag_dust = replay.compute_diagnostics(dust)
+    assert diag_dust["rollover_keystrokes"] == 1
+    assert diag_dust["rollover_rate"] == pytest.approx(0.5)
+
+
+def test_legacy_short_session_gap_under_60s_is_classified_as_session_gap():
+    legacy_short_gap = {
+        "target_text": "ab",
+        "keystrokes": [
+            {
+                "index": 0, "kind": "key", "char": "a",
+                "keydown_ms": 0.0, "keyup_ms": 100.0, "dwell_ms": 100.0,
+                "iki_ms": 0.0, "motor_iki_ms": 0.0, "flight_ms": 0.0, "role": "text",
+            },
+            {
+                "index": 1, "kind": "key", "char": "b",
+                "keydown_ms": 15_100.0, "keyup_ms": 15_200.0, "dwell_ms": 100.0,
+                "iki_ms": 15_100.0, "motor_iki_ms": 0.0, "flight_ms": 15_000.0, "role": "text",
+            },
+        ],
+    }
+    diag = replay.compute_diagnostics(legacy_short_gap)
+    assert diag["pause_count"] == 0
+    assert diag["burst_count"] == 2
+
+    moments = replay._moments(legacy_short_gap, pause_threshold_ms=400.0)
+    assert [m["kind"] for m in moments] == ["begin", "session_gap", "typing"]
+    rendered = render(legacy_short_gap)
+    assert "STOP - 15.1 s until the next session" in rendered
+
+
+def test_zero_dwell_keystroke_emits_before_pause_starting_at_same_timestamp():
+    rec = {
+        "target_text": "ab",
+        "keystrokes": [
+            {
+                "index": 0, "kind": "key", "char": "a",
+                "keydown_ms": 100.0, "keyup_ms": 100.0, "dwell_ms": 0.0,
+                "iki_ms": 0.0, "motor_iki_ms": 0.0, "flight_ms": 0.0, "role": "text",
+            },
+            {
+                "index": 1, "kind": "key", "char": "b",
+                "keydown_ms": 700.0, "keyup_ms": 780.0, "dwell_ms": 80.0,
+                "iki_ms": 600.0, "motor_iki_ms": 100.0, "flight_ms": 600.0, "role": "text",
+            },
+        ],
+        "intervals": [
+            {"kind": "pause", "start_ms": 100.0, "duration_ms": 500.0, "role": "text"},
+        ],
+    }
+    moments = replay._moments(rec, pause_threshold_ms=400.0)
+    assert [(m["kind"], m["text"]) for m in moments] == [
+        ("begin", "a"),
+        ("pause", "a"),
+        ("typing", "ab"),
+    ]
+
+
+def test_render_defensively_handles_missing_keys_and_clarifies_descriptions():
+    # Completely empty dict and minimal keystrokes-only dict never raise KeyError.
+    empty_out = render({})
+    assert "(no keystrokes)" in empty_out
+    assert "% of active time)" in empty_out
+
+    minimal = {
+        "keystrokes": [
+            {"kind": "key", "char": "H", "keydown_ms": 0.0, "keyup_ms": 80.0, "role": "text"},
+            {"kind": "key", "char": "x", "keydown_ms": 150.0, "keyup_ms": 220.0, "role": "typo"},
+            {"kind": "key", "char": "y", "keydown_ms": 280.0, "keyup_ms": 340.0, "role": "typo"},
+            {"kind": "backspace", "char": None, "keydown_ms": 500.0, "keyup_ms": 540.0, "role": "correction"},
+            {"kind": "backspace", "char": None, "keydown_ms": 580.0, "keyup_ms": 620.0, "role": "correction"},
+            {"kind": "key", "char": "i", "keydown_ms": 700.0, "keyup_ms": 780.0, "role": "correction"},
+            {"kind": "backspace", "char": None, "keydown_ms": 900.0, "keyup_ms": 940.0, "role": "revision_delete"},
+            {"kind": "key", "char": "!", "keydown_ms": 1000.0, "keyup_ms": 1080.0, "role": "revision_retype"},
+        ],
+    }
+    full_out = render(minimal, full=True)
+    assert "% of active time)" in full_out
+    full_events = descriptions(full_out)
+    assert full_events == [
+        "start writing 'H'",
+        "mistype 'x'",
+        "mistype 'y'",
+        "notice it, backspace",
+        "backspace",
+        "retype 'i'",
+        "delete back",
+        "rewrite '!'",
+    ]
+    # Collapsed mode still starts with plain "start writing" and collapses second backspace cleanly.
+    collapsed_events = descriptions(render(minimal, full=False))
+    assert collapsed_events[0] == "start writing"
+    assert collapsed_events[3:5] == ["notice it, backspace", "backspace"]
