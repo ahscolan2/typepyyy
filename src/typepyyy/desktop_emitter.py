@@ -65,9 +65,10 @@ _FOCUS_POLL_INTERVAL_S = 0.025
 # prevent DLL planting from the current working directory.
 _LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 
-# Isolated Win32 user32 handle so we never mutate ctypes.windll.user32 global
-# state shared with pynput or other libraries.
+# Isolated Win32 user32 / kernel32 handles so we never mutate ctypes.windll
+# global state shared with pynput or other libraries.
 _WIN32_USER32 = None
+_WIN32_KERNEL32 = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,24 @@ def _get_win32_user32():
     return _WIN32_USER32
 
 
+def _get_win32_kernel32():
+    """Return a private Win32 kernel32 DLL handle with explicit FFI signatures."""
+    global _WIN32_KERNEL32
+    if _WIN32_KERNEL32 is None:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL(
+            "kernel32",
+            use_last_error=True,
+            winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        kernel32.GetConsoleWindow.argtypes = []
+        kernel32.GetConsoleWindow.restype = wintypes.HWND
+        _WIN32_KERNEL32 = kernel32
+    return _WIN32_KERNEL32
+
+
 def _win32_caps_lock_on() -> bool:
     """True on Windows when Caps Lock is currently toggled on."""
     if sys.platform != "win32":
@@ -157,12 +176,27 @@ def _win32_any_modifier_down() -> bool:
         return False
 
 
-def _darwin_foreground_pid() -> Optional[int]:
-    """Return the frontmost application's PID on macOS safely and freshly.
+def _darwin_window_has_positive_area(info: Any) -> bool:
+    """True when a Quartz window dict has positive on-screen width and height."""
+    bounds = info.get("kCGWindowBounds")
+    if bounds is None:
+        return True
+    try:
+        width = float(bounds.get("Width", 0))
+        height = float(bounds.get("Height", 0))
+    except Exception:
+        return True
+    return width > 0.0 and height > 0.0
+
+
+def _darwin_foreground_window() -> Optional[tuple[int, Optional[int]]]:
+    """Return `(owner_pid, window_number)` for the frontmost macOS window.
 
     Wraps Objective-C calls in an autorelease pool (preventing per-poll leaks)
-    and prefers Quartz CGWindowListCopyWindowInfo over NSWorkspace so CLI
-    processes without a running NSRunLoop never observe stale frontmost state.
+    and prefers Quartz CGWindowListCopyWindowInfo (filtering out zero-area and
+    non-layer-0 windows) over NSWorkspace so CLI processes without a running
+    NSRunLoop never observe stale frontmost state and switching between two
+    windows of the same app is detected.
     """
     pool_cm: Any = contextlib.nullcontext()
     with contextlib.suppress(Exception):
@@ -185,36 +219,52 @@ def _darwin_foreground_pid() -> Optional[int]:
             )
             if windows:
                 for info in windows:
-                    if info.get("kCGWindowLayer") == 0 and info.get("kCGWindowAlpha", 1) > 0:
+                    if (
+                        info.get("kCGWindowLayer") == 0
+                        and info.get("kCGWindowAlpha", 1) > 0
+                        and _darwin_window_has_positive_area(info)
+                    ):
                         pid = info.get("kCGWindowOwnerPID")
                         if pid is not None:
-                            return int(pid)
+                            win_num = info.get("kCGWindowNumber")
+                            return (
+                                int(pid),
+                                int(win_num) if win_num is not None else None,
+                            )
 
         try:
             from AppKit import NSWorkspace  # type: ignore[import-not-found]
 
             app = NSWorkspace.sharedWorkspace().frontmostApplication()
-            return int(app.processIdentifier()) if app is not None else None
+            if app is not None:
+                return (int(app.processIdentifier()), None)
+            return None
         except Exception:
             return None
+
+
+def _darwin_foreground_pid() -> Optional[int]:
+    """Return the frontmost application's PID on macOS safely and freshly."""
+    window = _darwin_foreground_window()
+    return window[0] if window is not None else None
 
 
 def _foreground_window():
     """Return an identifier for the active foreground window/app when supported.
 
     On Windows, returns the foreground HWND (or None when no window is focused).
-    On macOS, returns the frontmost application's PID via Quartz/AppKit.
+    On macOS, returns `(owner_pid, window_number)` via Quartz/AppKit.
     Returns None when the platform does not expose foreground window identity.
     """
     if sys.platform == "win32":
         return _get_win32_user32().GetForegroundWindow()
     if sys.platform == "darwin":
-        return _darwin_foreground_pid()
+        return _darwin_foreground_window()
     return None
 
 
 def _window_belongs_to_current_process(window_handle) -> bool:
-    """True if `window_handle` belongs to this Typepyyy process."""
+    """True if `window_handle` belongs to this Typepyyy process or its CLI host."""
     if not window_handle:
         return False
     if sys.platform == "win32":
@@ -225,9 +275,30 @@ def _window_belongs_to_current_process(window_handle) -> bool:
         _get_win32_user32().GetWindowThreadProcessId(
             window_handle, ctypes.byref(pid)
         )
-        return int(pid.value) == os.getpid()
-    if sys.platform == "darwin" and isinstance(window_handle, int):
-        return window_handle == os.getpid()
+        if int(pid.value) == os.getpid():
+            return True
+        with contextlib.suppress(Exception):
+            console_hwnd = _get_win32_kernel32().GetConsoleWindow()
+            if console_hwnd and int(console_hwnd) == int(window_handle):
+                return True
+        return False
+    if sys.platform == "darwin" or os.name == "posix":
+        if isinstance(window_handle, tuple) and window_handle:
+            handle_pid = window_handle[0]
+        elif isinstance(window_handle, int) and not isinstance(window_handle, bool):
+            handle_pid = window_handle
+        else:
+            return False
+        if not isinstance(handle_pid, int) or isinstance(handle_pid, bool) or handle_pid <= 0:
+            return False
+        if handle_pid == os.getpid():
+            return True
+        getppid = getattr(os, "getppid", None)
+        if callable(getppid):
+            ppid = getppid()
+            if ppid > 1 and handle_pid == ppid:
+                return True
+        return False
     return False
 
 
@@ -262,8 +333,8 @@ def emit_to_desktop(
 ) -> dict:
     """Replay the record's keystroke clock as real key events on the desktop."""
     initial_delay_s = finite_number(initial_delay_s, "initial_delay_s")
+    validate_live_text(record, target="desktop")
     events = list(iter_execution_timeline(record, speed=speed, max_gap_s=max_gap_s))
-    validate_live_text(record)
     keystrokes = record.get("keystrokes", [])
     if should_abort is not None and should_abort():
         return {
@@ -322,6 +393,12 @@ def emit_to_desktop(
     def resolve(spec: KeySpec):
         if spec.name is not None:
             return getattr(keyboard.Key, spec.name)
+        if spec.char is not None and ord(spec.char) > 0xFFFF:
+            raise ValueError(
+                f"desktop replay does not support non-BMP / astral Unicode character "
+                f"{spec.char!r} (U+{ord(spec.char):04X}); remove emoji/astral "
+                f"characters or use Google Docs replay (--emit docs)"
+            )
         return keyboard.KeyCode.from_char(spec.char)
 
     def resolve_shift(side: str = "left"):
@@ -331,18 +408,28 @@ def emit_to_desktop(
     controller = keyboard.Controller()
     held: dict[tuple[str, str], object] = {}
     held_shifts: dict[str, object] = {}
+    last_dispatch_at = 0.0
 
     def dispatch(event: str, keystroke: dict) -> None:
-        if cancelled(force_focus=True):
+        nonlocal last_dispatch_at
+        now = time.perf_counter()
+        after_pause = (
+            event == "down"
+            and keystroke.get("kind") != "modifier"
+            and last_dispatch_at > 0.0
+            and (now - last_dispatch_at) >= _FOCUS_POLL_INTERVAL_S
+        )
+        if cancelled(force_focus=after_pause):
             raise ReplayCancelled()
+        last_dispatch_at = now
         if keystroke.get("kind") == "modifier" and keystroke.get("modifier") == "shift":
             side = keystroke.get("side", "left")
             if side not in ("left", "right"):
                 side = "left"
             shift_key = resolve_shift(side)
             if event == "down":
-                controller.press(shift_key)
                 held_shifts[side] = shift_key
+                controller.press(shift_key)
             else:
                 held_key = held_shifts.get(side, shift_key)
                 controller.release(held_key)
@@ -357,17 +444,15 @@ def emit_to_desktop(
             else ("key", physical_key(keystroke["char"]))
         )
         if event == "down":
-            controller.press(key)
             held[slot] = key
+            controller.press(key)
         else:
             controller.release(key)
             held.pop(slot, None)
 
     listener = keyboard.Listener(on_press=_on_press)
-    listener_started = False
     try:
         listener.start()
-        listener_started = True
         wait_fn = getattr(listener, "wait", None)
         if callable(wait_fn):
             with contextlib.suppress(Exception):
@@ -437,7 +522,12 @@ def emit_to_desktop(
                             if remaining_mod <= 0.0:
                                 break
                             time.sleep(min(0.05, remaining_mod))
-                if cancelled(force_focus=True):
+                        if not cancelled() and _win32_any_modifier_down():
+                            abort_reason = "modifiers_held"
+                            status(
+                                "Replay cancelled: modifier keys (Shift/Ctrl/Alt/Win) remained held."
+                            )
+                if abort_reason is not None or cancelled(force_focus=True):
                     result = {"dispatched": 0, "aborted": True, "duration_s": 0.0}
                 else:
                     status(
@@ -454,7 +544,7 @@ def emit_to_desktop(
             controller,
             held,
             held_shifts,
-            listener if listener_started else None,
+            listener,
         )
 
     result["emitter"] = "desktop"
@@ -471,6 +561,8 @@ def emit_to_desktop(
         state = "stopped because no target window was focused"
     elif abort_reason == "self_window":
         state = "stopped because Typepyyy remained focused"
+    elif abort_reason == "modifiers_held":
+        state = "stopped because modifier keys remained held"
     elif result["aborted"]:
         state = "stopped"
     else:
