@@ -702,6 +702,33 @@ def test_overflow_and_negative_zero_guards():
     assert "-0s" not in report
     assert diagnostics.format_duration_human(-0.0) == "0.0s"
 
+    # Subnormal / tiny elapsed_ms in fallback WPM must neither ZeroDivisionError
+    # nor emit non-finite Infinity into strict JSON.
+    for tiny_ms in (1e-320, 1e-308):
+        tiny_rec = {
+            "target_text": "hello world",
+            "statistics": {
+                "total_time_ms": tiny_ms,
+                "active_time_ms": tiny_ms,
+                "session_gap_ms": 0.0,
+            },
+        }
+        tiny_summary = diagnostics.summarize_realism(tiny_rec)
+        assert tiny_summary["wpm_active"] == 0.0
+        assert tiny_summary["wpm_wall_clock"] == 0.0
+        assert json.dumps(tiny_summary, allow_nan=False)
+
+    # Fallback active_time_ms rounds to 3 decimals without float subtraction dust.
+    dust_rec = {
+        "target_text": "ab",
+        "statistics": {
+            "total_time_ms": 1000.3,
+            "session_gap_ms": 100.1,
+        },
+    }
+    dust_summary = diagnostics.summarize_realism(dust_rec)
+    assert dust_summary["active_time_ms"] == 900.2
+
 
 def test_estimate_typing_duration_validation_session_chars_and_max_gap_above_1s():
     for bad_prob in (-0.01, 1.01, float("nan"), float("inf"), True):

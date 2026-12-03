@@ -676,13 +676,19 @@ def summarize_realism(
     active_time_ms = (
         _clean_float(stats["active_time_ms"])
         if "active_time_ms" in stats
-        else max(0.0, total_time_ms - session_gap_ms)
+        else round(max(0.0, total_time_ms - session_gap_ms), 3) + 0.0
     )
 
     def _calc_wpm(chars: int, elapsed_ms: float) -> float:
         if chars <= 0 or elapsed_ms <= 0.0:
             return 0.0
-        return round((chars / 5.0) / (elapsed_ms / 60_000.0), 3) + 0.0
+        elapsed_min = elapsed_ms / 60_000.0
+        if elapsed_min <= 0.0:
+            return 0.0
+        wpm = (chars / 5.0) / elapsed_min
+        if not math.isfinite(wpm):
+            return 0.0
+        return round(wpm, 3) + 0.0
 
     wpm_active = (
         _clean_float(stats["wpm_active"])
@@ -941,7 +947,15 @@ def format_realism_report(
     emit_max_gap_s: Any = _UNSET,
     emit_target: Any = _UNSET,
 ) -> str:
-    """Format a concise multi-line ASCII realism report for CLI or GUI display."""
+    """Format a concise multi-line ASCII realism report for CLI or GUI display.
+
+    Accepts either a full Typepyyy record or a pre-built ``summarize_realism()``
+    summary dict. Explicit ``emit_speed``, ``emit_max_gap_s``, and ``emit_target``
+    overrides are honored on both inputs; however, exact ``emit_max_gap_s``
+    replay-duration recalculation requires passing the full record (pre-built
+    summary dicts lack keystroke timestamps and only rescale ``emit_speed`` and
+    ``emit_target`` duration offsets).
+    """
     if _is_summary_dict(record_or_summary):
         s = dict(record_or_summary)
         has_override = (
