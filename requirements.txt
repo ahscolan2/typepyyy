@@ -12,5 +12,5 @@ wcwidth>=0.3.0,<2
 
 # Optional emitter dependencies, used only by "typepyyy --emit ...".
 # The generator itself imports neither; uncomment only if you use --emit.
-# playwright>=1.40,<2   # --emit docs; also run: playwright install chromium
+# playwright>=1.62,<2   # --emit docs; also run: playwright install chromium
 # pynput>=1.8,<2        # --emit desktop

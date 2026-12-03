@@ -10,14 +10,12 @@ permissions:
   contents: read
 
 jobs:
-  release-windows:
-    name: Build, attest, and release Typepyyy.exe
+  build-and-test:
+    name: Build, lint, test, and self-test Typepyyy.exe
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,9 +28,87 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             requirements.txt
+            requirements-dev.txt
 
-      - name: Install build dependencies
-        run: python -m pip install -e ".[build]"
+      - name: Verify tag, package, pyproject, and manifest version parity
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        shell: python
+        run: |
+          import ast
+          import os
+          from pathlib import Path
+          import re
+          import tomllib
+
+          init_path = Path("src/typepyyy/__init__.py")
+          tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+          pkg_version = None
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if (
+                          isinstance(target, ast.Name)
+                          and target.id == "__version__"
+                          and isinstance(node.value, ast.Constant)
+                          and isinstance(node.value.value, str)
+                      ):
+                          pkg_version = node.value.value
+              elif (
+                  isinstance(node, ast.AnnAssign)
+                  and isinstance(node.target, ast.Name)
+                  and node.target.id == "__version__"
+                  and isinstance(node.value, ast.Constant)
+                  and isinstance(node.value.value, str)
+              ):
+                  pkg_version = node.value.value
+          assert pkg_version, "Could not locate __version__ in src/typepyyy/__init__.py"
+
+          pyproject_version = tomllib.loads(
+              Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          assert pyproject_version == pkg_version, (
+              f"pyproject.toml version {pyproject_version!r} != __version__ {pkg_version!r}"
+          )
+
+          match = re.match(
+              r"^(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?", pkg_version.strip()
+          )
+          assert match, f"Cannot derive Win32 version from {pkg_version!r}"
+          expected_manifest = ".".join(
+              str(int(part) if part is not None else 0) for part in match.groups()
+          )
+          manifest_text = Path("Typepyyy.manifest").read_text(encoding="utf-8")
+          manifest_match = re.search(
+              r'<assemblyIdentity\b[^>]*\bversion="([^"]+)"', manifest_text
+          )
+          assert manifest_match, "Could not locate assemblyIdentity version in Typepyyy.manifest"
+          manifest_version = manifest_match.group(1)
+          assert manifest_version == expected_manifest, (
+              f"Typepyyy.manifest version {manifest_version!r} != expected {expected_manifest!r}"
+          )
+
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref.startswith("refs/tags/"):
+              expected_tag = f"v{pkg_version}"
+              assert ref_name == expected_tag, (
+                  f"Release tag {ref_name!r} does not match package version {expected_tag!r}"
+              )
+          print(
+              f"Version parity verified: package={pkg_version}, "
+              f"manifest={manifest_version}, ref={ref_name}"
+          )
+
+      - name: Install build and dev dependencies
+        run: python -m pip install -e ".[build,dev]"
+
+      - name: Lint
+        run: ruff check --output-format=github .
+
+      - name: Run test suite
+        run: python -m pytest -q
 
       - name: Build Typepyyy.exe
         run: python build_exe.py --clean
@@ -42,12 +118,20 @@ jobs:
         run: |
           $exe = (Resolve-Path "dist\Typepyyy.exe").Path
           $expected = (Get-Content "dist\Typepyyy.exe.sha256").Split()[0].ToLower()
-          $actual = (Get-FileHash "dist\Typepyyy.exe" -Algorithm SHA256).Hash.ToLower()
+          $actual = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           if ($actual -ne $expected) {
             throw "SHA256 mismatch: expected $expected, got $actual"
           }
           $report = Join-Path $env:RUNNER_TEMP "self-test-result.json"
-          $proc = Start-Process -FilePath $exe -ArgumentList "--self-test", $report -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
+          # Use ProcessStartInfo.ArgumentList so paths containing spaces are never split
+          # and WaitForExit() blocks reliably on the GUI-subsystem executable.
+          $psi = [System.Diagnostics.ProcessStartInfo]::new($exe)
+          $psi.WorkingDirectory = $env:RUNNER_TEMP
+          $psi.UseShellExecute = $false
+          $psi.ArgumentList.Add("--self-test")
+          $psi.ArgumentList.Add($report)
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $proc.WaitForExit()
           if (Test-Path $report) {
             Get-Content $report
           } else {
@@ -62,11 +146,6 @@ jobs:
           }
           Copy-Item $report "dist\self-test-result.json"
 
-      - name: Generate build provenance attestation
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/Typepyyy.exe
-
       - name: Upload release workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -79,28 +158,53 @@ jobs:
             dist/self-test-result.json
           retention-days: 14
 
+  release:
+    name: Attest and publish GitHub Release
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release workflow artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: Typepyyy-release-windows
+          path: dist
+
+      - name: Verify downloaded EXE checksum
+        shell: bash
+        run: |
+          (cd dist && sha256sum -c Typepyyy.exe.sha256)
+
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/Typepyyy.exe
+
       - name: Publish GitHub Release assets
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
-        shell: pwsh
+        shell: bash
         run: |
-          $tag = $env:TAG_NAME
-          gh release view $tag 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag `
-              dist/Typepyyy.exe `
-              dist/Typepyyy.exe.sha256 `
-              dist/build-info.json `
-              dist/THIRD_PARTY_LICENSES.txt `
-              --title "Typepyyy $tag" `
-              --generate-notes
-          } else {
-            gh release upload $tag `
-              dist/Typepyyy.exe `
-              dist/Typepyyy.exe.sha256 `
-              dist/build-info.json `
-              dist/THIRD_PARTY_LICENSES.txt `
+          set -euo pipefail
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" \
+              dist/Typepyyy.exe \
+              dist/Typepyyy.exe.sha256 \
+              dist/build-info.json \
+              dist/THIRD_PARTY_LICENSES.txt \
               --clobber
-          }
+          else
+            gh release create "$TAG_NAME" \
+              dist/Typepyyy.exe \
+              dist/Typepyyy.exe.sha256 \
+              dist/build-info.json \
+              dist/THIRD_PARTY_LICENSES.txt \
+              --title "Typepyyy $TAG_NAME" \
+              --generate-notes
+          fi
