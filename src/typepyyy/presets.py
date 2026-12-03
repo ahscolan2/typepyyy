@@ -18,6 +18,11 @@ from typepyyy import timing_engine as te
 APP_NAME = "Typepyyy"
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 
+# Safe numeric bounds for replay-timing fields (aligned with main.py and gui_state.py).
+MIN_EMIT_SPEED = 1e-4
+MAX_EMIT_SPEED = 1e4
+MAX_EMIT_MAX_GAP_S = 86_400.0
+
 # Default browser channel for the desktop GUI (uses installed Chrome so the
 # packaged Windows EXE does not require bundled Playwright Chromium binaries).
 DEFAULT_GUI_BROWSER_CHANNEL = "chrome"
@@ -324,9 +329,10 @@ def _validate_preset_emit_timing(
             f"Preset {slug!r} emit_speed must be a finite positive number, got {emit_speed!r}"
         )
     speed = float(emit_speed)
-    if not math.isfinite(speed) or speed <= 0.0:
+    if not math.isfinite(speed) or speed < MIN_EMIT_SPEED or speed > MAX_EMIT_SPEED:
         raise ValueError(
-            f"Preset {slug!r} emit_speed must be finite and > 0, got {emit_speed!r}"
+            f"Preset {slug!r} emit_speed must be finite and in "
+            f"[{MIN_EMIT_SPEED:g}, {MAX_EMIT_SPEED:g}], got {emit_speed!r}"
         )
 
     gap: float | None = None
@@ -339,10 +345,10 @@ def _validate_preset_emit_timing(
                 f"got {emit_max_gap_s!r}"
             )
         gap = float(emit_max_gap_s)
-        if not math.isfinite(gap) or gap < 0.0:
+        if not math.isfinite(gap) or gap < 0.0 or gap > MAX_EMIT_MAX_GAP_S:
             raise ValueError(
-                f"Preset {slug!r} emit_max_gap_s must be finite and >= 0, "
-                f"got {emit_max_gap_s!r}"
+                f"Preset {slug!r} emit_max_gap_s must be finite and in "
+                f"[0, {MAX_EMIT_MAX_GAP_S:g}], got {emit_max_gap_s!r}"
             )
         gap += 0.0
 

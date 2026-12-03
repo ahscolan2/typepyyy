@@ -372,19 +372,23 @@ def test_github_workflows_harden_runner_os_retention_and_checksum_before_attest(
         assert 'Start-Process -FilePath $exe -ArgumentList "--self-test", $report' not in workflow
         assert "ProcessStartInfo" in workflow
 
-    # CI checks sdist install, Linux xvfb-run, and installed benchmark module.
+    # CI checks sdist install (verifying import resolves under target dir), Linux xvfb-run,
+    # and installed benchmark module.
     assert "dist/*.tar.gz" in ci_text
+    assert "is_relative_to" in ci_text
     assert "xvfb-run" in ci_text
     assert "python -m typepyyy.benchmark" in ci_text
     assert "python benchmark.py" not in ci_text
 
-    # Release workflow splits build-and-test (read-only) from release (write/attest).
+    # Release workflow splits build-and-test (read-only) from release (write/attest),
+    # and passes GH_REPO so `gh release` works without actions/checkout.
     assert "build-and-test:" in release_text
     assert "needs: build-and-test" in release_text
     assert "ruff check" in release_text
     assert "python -m pytest" in release_text
     assert "actions/download-artifact@" in release_text
     assert "Typepyyy.manifest" in release_text
+    assert "GH_REPO: ${{ github.repository }}" in release_text
 
 
 def test_spec_prepends_src_root_bundles_pynput_metadata_and_checks_manifest(

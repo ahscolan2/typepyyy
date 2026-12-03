@@ -60,7 +60,7 @@ def compute_window_geometry(
 ) -> tuple[int, int, int, int]:
     """Return `(min_w, min_h, width, height)` clamped to screen dimensions."""
     min_w = min(760, screen_w)
-    min_h = min(620, max(400, screen_h - 60))
+    min_h = min(620, screen_h, max(400, screen_h - 60))
     width = min(screen_w, max(min_w, min(1000, screen_w - 80)))
     height = min(screen_h, max(min_h, min(780, screen_h - 100)))
     return min_w, min_h, width, height

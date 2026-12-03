@@ -676,6 +676,29 @@ def test_safe_stream_concurrent_rotation_permission_error_reopens_append(
     assert "still-logged\n" in content
 
 
+def test_safe_stream_concurrent_rotation_file_not_found_opens_fresh_log(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(launcher, "MAX_LOG_BYTES", 16)
+    log_path = tmp_path / "raced.log"
+
+    stream = launcher.SafeStream(log_path, name="stdout")
+    try:
+        # Simulate another concurrent process rotating log_path away right before os.replace.
+        def fake_replace(src, _dst):
+            Path(src).unlink(missing_ok=True)
+            raise FileNotFoundError(str(src))
+
+        monkeypatch.setattr(launcher.os, "replace", fake_replace)
+        assert stream.write("b" * 20) == 20
+        assert stream._file is not None
+        assert stream.write("after-race\n") == 11
+    finally:
+        stream.close()
+
+    assert log_path.read_text(encoding="utf-8") == "after-race\n"
+
+
 def test_resolve_log_dir_catches_invalid_typepyyy_data_dir_value_error(
     tmp_path, monkeypatch
 ):

@@ -92,12 +92,18 @@ jobs:
                   ],
                   check=True,
               )
-              env = dict(os.environ, PYTHONPATH=tmp)
+              env = dict(os.environ, PYTHONPATH=tmp, SDIST_TARGET=tmp)
               subprocess.run(
                   [
                       sys.executable,
                       "-c",
-                      "import typepyyy; print('sdist ok:', typepyyy.__version__, typepyyy.__file__)",
+                      (
+                          "import os; from pathlib import Path; import typepyyy; "
+                          "resolved = Path(typepyyy.__file__).resolve(); "
+                          "target = Path(os.environ['SDIST_TARGET']).resolve(); "
+                          "assert resolved.is_relative_to(target), f'{resolved} not under {target}'; "
+                          "print('sdist ok:', typepyyy.__version__, resolved)"
+                      ),
                   ],
                   env=env,
                   check=True,

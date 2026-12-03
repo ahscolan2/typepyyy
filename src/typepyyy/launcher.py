@@ -260,6 +260,10 @@ class SafeStream(io.TextIOBase):
                 self._file = None
                 self._bytes_written = 0
             return
+        except FileNotFoundError:
+            # Another concurrent instance already rotated the log file; proceed
+            # to open a fresh log file in append mode below.
+            pass
         except OSError:
             self._file = None
             self._bytes_written = 0

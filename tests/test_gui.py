@@ -1173,6 +1173,12 @@ def test_compute_window_geometry_clamps_for_small_high_dpi_screens():
     assert min_h2 == 420
     assert width2 <= 640 and height2 <= 480
 
+    # Extremely small screens (screen_h < 400) must still clamp min_h <= screen_h.
+    min_w3, min_h3, width3, height3 = gui_state.compute_window_geometry(320, 300)
+    assert min_w3 == 320
+    assert min_h3 == 300
+    assert width3 == 320 and height3 == 300
+
 
 def test_gui_worker_and_tk_exception_handler_via_stubbed_tkinter():
     """Exercise gui._run_worker and _install_tk_exception_handler without _tkinter."""
@@ -1258,6 +1264,88 @@ stderr_out = buf.getvalue()
 assert "Unhandled Tk exception" in stderr_out
 assert "T" in stderr_out and "tk callback boom" in stderr_out
 assert mb_calls and "tk callback boom" in mb_calls[0][0][1]
+
+# 5. Application._drain() UI-error recovery never lets secondary UI failures
+# escape or unlock controls while a worker thread is still alive.
+class _DummyButton:
+    def __init__(self):
+        self.states = []
+    def configure(self, **kw):
+        self.states.append(kw.get("state"))
+
+class _FakeApp:
+    _drain = gui.Application._drain
+    _worker_alive = gui.Application._worker_alive
+
+    def __init__(self):
+        self._drain_job = None
+        self._closing = False
+        self._busy = True
+        self._recovering_from_ui_error = False
+        self._run_id = 1
+        self._stop_requested = threading.Event()
+        self._worker_thread = None
+        self._results = queue.Queue()
+        self.stop_button = _DummyButton()
+        self.busy_calls = []
+        self.after_calls = []
+        self.status = types.SimpleNamespace(
+            set=lambda _v: (_ for _ in ()).throw(RuntimeError("broken status"))
+        )
+
+    def winfo_exists(self):
+        return True
+
+    def after(self, delay, fn):
+        self.after_calls.append((delay, fn))
+        return "job-1"
+
+    def _log(self, _line):
+        raise tk_mod.TclError("broken log widget")
+
+    def _set_busy_controls(self, busy, **kw):
+        self.busy_calls.append(busy)
+
+gate = threading.Event()
+worker = threading.Thread(target=gate.wait, args=(5.0,), daemon=True)
+worker.start()
+try:
+    fake = _FakeApp()
+    fake._worker_thread = worker
+    fake._results.put((1, "status", "hello", None))
+    # Both status.set (RuntimeError) and _log (TclError) fail, yet _drain must
+    # not raise, must keep _busy=True while worker is alive, and reschedule polling.
+    fake._drain()
+    assert fake._busy is True
+    assert fake._recovering_from_ui_error is True
+    assert fake._stop_requested.is_set() is True
+    assert fake.busy_calls == []
+    assert fake.stop_button.states == ["disabled"]
+    assert fake._drain_job == "job-1"
+
+    # Once the worker exits, the next _drain tick unlocks controls cleanly.
+    gate.set()
+    worker.join(timeout=5.0)
+    fake._drain()
+    assert fake._busy is False
+    assert fake._recovering_from_ui_error is False
+    assert fake._worker_thread is None
+    assert fake.busy_calls == [False]
+finally:
+    gate.set()
+    worker.join(timeout=5.0)
+
+# 6. Modal showerror keeps _busy=True until messagebox.showerror returns.
+fake_err = _FakeApp()
+fake_err.status = types.SimpleNamespace(set=lambda _v: None)
+fake_err._log = lambda _v: None
+busy_inside = []
+mb_mod.showerror = lambda *_a, **_k: busy_inside.append(fake_err._busy)
+fake_err._results.put((1, "error", RuntimeError("gen fail"), None))
+fake_err._drain()
+assert busy_inside == [True]
+assert fake_err._busy is False
+assert fake_err.busy_calls == [False]
 """
     result = subprocess.run(
         [sys.executable, "-c", script],
@@ -1397,20 +1485,20 @@ def test_gui_drain_keeps_busy_during_error_dialog_and_waits_for_live_worker_on_u
         app._run_id = 8
         app._worker_thread = worker
         app._set_busy_controls(True, emitting=True)
-        monkeypatch.setattr(
-            app.status,
-            "set",
-            lambda _v: (_ for _ in ()).throw(RuntimeError("ui glitch")),
-        )
-        app._results.put((8, "status", "trigger", None))
-        app._drain()
-        assert app._busy is True
-        assert app._recovering_from_ui_error is True
-        assert app._stop_requested.is_set() is True
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                app.status,
+                "set",
+                lambda _v: (_ for _ in ()).throw(RuntimeError("ui glitch")),
+            )
+            app._results.put((8, "status", "trigger", None))
+            app._drain()
+            assert app._busy is True
+            assert app._recovering_from_ui_error is True
+            assert app._stop_requested.is_set() is True
 
         gate.set()
         worker.join(timeout=5.0)
-        monkeypatch.undo()
         app._drain()
         assert app._busy is False
         assert app._recovering_from_ui_error is False

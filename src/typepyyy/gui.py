@@ -1339,19 +1339,23 @@ class Application(ttk.Frame):
             # while avoiding unlocking controls while a worker thread is alive.
             self._run_id += 1
             self._stop_requested.set()
-            try:
-                self._log(f"ui error: {type(exc).__name__}: {exc}")
-                if self._worker_alive():
-                    self._recovering_from_ui_error = True
-                    self.stop_button.configure(state="disabled")
-                    self.status.set("Stopping after UI error…")
-                else:
-                    self._worker_thread = None
-                    self._recovering_from_ui_error = False
-                    self._busy = False
-                    self._set_busy_controls(False)
-            except tk.TclError:
+            worker_alive = self._worker_alive()
+            if worker_alive:
+                self._recovering_from_ui_error = True
+            else:
+                self._worker_thread = None
+                self._recovering_from_ui_error = False
                 self._busy = False
+            with contextlib.suppress(Exception):
+                self._log(f"ui error: {type(exc).__name__}: {exc}")
+            if worker_alive:
+                with contextlib.suppress(Exception):
+                    self.stop_button.configure(state="disabled")
+                with contextlib.suppress(Exception):
+                    self.status.set("Stopping after UI error…")
+            else:
+                with contextlib.suppress(Exception):
+                    self._set_busy_controls(False)
         finally:
             if not self._closing and self.winfo_exists():
                 self._drain_job = self.after(POLL_MS, self._drain)
