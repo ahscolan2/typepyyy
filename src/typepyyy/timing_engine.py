@@ -64,9 +64,11 @@ DEFAULT_TARGET_AUTOCORRELATION = 0.35
 
 # Fallback variance and lag-1 autocorrelation of log(effective_base) over
 # ordinary English prose. calibrate() replaces these with values measured on
-# the text actually being typed.
+# the text actually being typed once at least MIN_CALIBRATION_DIGRAPHS digraphs
+# are observed.
 VAR_LOG_BASE_TYPICAL = 0.0648
 RHO_LOG_BASE_TYPICAL = 0.0279
+MIN_CALIBRATION_DIGRAPHS = 30
 
 # Physical bounds on a single motor inter-key interval, ms. MIN_IKI_MS reflects
 # physical key travel; MAX_MOTOR_IKI_MS bounds extreme parameter combinations
@@ -569,6 +571,11 @@ class TimingEngine:
             math.lgamma(1.0 - self._sigma_e)
             - self._sigma_e * float(np.euler_gamma)
         )
+        burst_sigma_e = 0.45 * self._sigma_e
+        self._mu_e_burst = (
+            math.lgamma(1.0 - burst_sigma_e)
+            - burst_sigma_e * float(np.euler_gamma)
+        )
 
         # Two-timescale AR(1) decomposition whose exact lag-1 persistence is phi:
         # w_fast * phi_fast + w_slow * phi_slow == phi for all phi in (0, 1).
@@ -611,7 +618,6 @@ class TimingEngine:
         self._key_release_ms: dict[tuple[str, str], float] = {}
 
         self._active_ms = 0.0
-        self._familiar_digraphs: set[str] = set()
         self._digraph_counts: dict[str, int] = {}
 
     @property
@@ -641,7 +647,6 @@ class TimingEngine:
         self._innov_slow = self._sigma_slow * math.sqrt(
             1.0 - self._phi_slow * self._phi_slow
         )
-        self._innovation_sd = self.sigma_a * math.sqrt(1.0 - self.phi * self.phi)
 
         if self.sigma_a <= 0.0:
             self._a_fast = 0.0
@@ -679,6 +684,30 @@ class TimingEngine:
         )
 
         for char in chars:
+            if char == BACKSPACE:
+                if prev is not None:
+                    x = math.log(BASE_DELAY_SAME_HAND_DIFF_FINGER)
+                    if n == 0:
+                        x0 = x
+                        d = 0.0
+                        min_x = x
+                        max_x = x
+                    else:
+                        d = x - x0
+                        if x < min_x:
+                            min_x = x
+                        if x > max_x:
+                            max_x = x
+                        sum_prod += prev_d * d
+                    sum_d += d
+                    sum_d2 += d * d
+                    prev_d = d
+                    n += 1
+                prev_prev = None
+                prev = None
+                prev_shifted = False
+                continue
+
             if prev is not None:
                 x = math.log(
                     self._effective_base(
@@ -714,7 +743,7 @@ class TimingEngine:
             prev = char
             prev_shifted = self._needs_shift(char)
 
-        if n < 30:
+        if n < MIN_CALIBRATION_DIGRAPHS:
             return
 
         if min_x == max_x:
@@ -746,7 +775,7 @@ class TimingEngine:
 
     @staticmethod
     def _needs_shift(char: str) -> bool:
-        return char in SHIFTED_CHARS or (len(char) == 1 and char.isupper())
+        return char in SHIFTED_CHARS or (len(char) == 1 and "A" <= char <= "Z")
 
     def _hand(self, char: str) -> str:
         key = self._base_key(char)
@@ -944,6 +973,11 @@ class TimingEngine:
         prev_shifted: Optional[bool] = None,
     ) -> float:
         """Base interval for a digraph with full QWERTY geometry, lexical, and Shift effects."""
+        # CRLF ("\r\n") represents a single physical Enter press encoded as
+        # two code points; avoid applying a same-finger Enter-to-Enter penalty.
+        if prev_char == "\r" and char == "\n":
+            return BASE_DELAY_SPACE * 0.5
+
         spec = self.profile_spec
         base = self._base_delay(prev_char, char)
 
@@ -1158,7 +1192,7 @@ class TimingEngine:
                         _MAX_LOG_IKI,
                         math.log(burst_base)
                         + (0.30 * a - 0.5 * var_burst_a)
-                        + 0.45 * (e - self._mu_e),
+                        + (0.45 * e - self._mu_e_burst),
                     ),
                 )
                 iki = math.exp(log_burst) * within_doc
@@ -1181,7 +1215,6 @@ class TimingEngine:
                     )
                     if self.familiarity_boost > 0.0 and not effective_is_backspace:
                         digraph = self._base_key(self.prev_key) + self._base_key(char)
-                        self._familiar_digraphs.add(digraph)
                         self._digraph_counts[digraph] = (
                             self._digraph_counts.get(digraph, 0) + 1
                         )
@@ -1216,7 +1249,11 @@ class TimingEngine:
                 prev_rel = self._finger_release_ms.get(cur_f)
                 if prev_rel is not None:
                     prev_f_key = self._finger_key.get(cur_f)
-                    if prev_f_key is not None and prev_f_key != cur_phys:
+                    is_same_key = (
+                        prev_f_key == cur_phys
+                        or (prev_f_key == "\r" and cur_phys == "\n")
+                    )
+                    if prev_f_key is not None and not is_same_key:
                         min_flight = spec.min_same_finger_flight_ms
                     else:
                         min_flight = 0.5 * spec.min_same_finger_flight_ms
@@ -1306,8 +1343,12 @@ class TimingEngine:
             self._finger_key[cur_f] = cur_phys
         self._key_release_ms[cur_key_id] = next_active_ms + dwell
 
-        self._prev_prev_key = self.prev_key
-        self.prev_key = BACKSPACE if effective_is_backspace else char
+        if literal_bs_char:
+            self._prev_prev_key = None
+            self.prev_key = None
+        else:
+            self._prev_prev_key = self.prev_key
+            self.prev_key = BACKSPACE if effective_is_backspace else char
         self._prev_dwell = dwell
         self._prev_shifted = curr_shifted
         self._prev_was_backspace = effective_is_backspace

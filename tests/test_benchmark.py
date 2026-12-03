@@ -159,7 +159,97 @@ def test_tracking_prints_all_five_text_kinds(capsys):
 def test_lag_autocorrelation_segments_edge_cases():
     with pytest.raises(ValueError, match="lag"):
         benchmark.lag_autocorrelation_segments([[100.0, 120.0]], 0)
+    with pytest.raises(ValueError, match="lag"):
+        benchmark.lag_autocorrelation_segments([[100.0, 120.0]], True)
     assert benchmark.lag_autocorrelation_segments([], 2) == 0.0
     assert benchmark.lag_autocorrelation_segments([[100.0] * 10], 2) == 0.0
     assert benchmark.lag_autocorrelation_segments([[100.0, 110.0, 120.0]], 5) == 0.0
+
+    # Unbiased pooled Pearson across short segments for lag 1 and lag 5.
+    assert benchmark.lag_autocorrelation_segments(
+        [[1.0, 1.0], [10.0, 10.0]], 1
+    ) == pytest.approx(1.0)
+    assert benchmark.lag_autocorrelation_segments(
+        [[1.0] * 6, [10.0] * 6, [50.0] * 3, [2.0]], 5
+    ) == pytest.approx(1.0)
+
+
+def test_measure_record_realism_excludes_session_gaps_from_iki_shape():
+    from typepyyy import pipeline
+
+    rec = pipeline.generate(
+        benchmark.PROSE * 2, profile="average", seed=3, session_chars=80
+    )
+    assert rec["statistics"]["session_gaps"] >= 5
+    diag = benchmark.measure_record_realism(rec)
+    assert diag["iki_cv"] < 3.0
+
+
+def test_keystroke_wpm_uses_literal_char_mode_and_prev_overlap(monkeypatch):
+    # Literal '\b' must not be timed as a backspace delete burst.
+    wpm_lit = benchmark.keystroke_wpm("a" + te.BACKSPACE * 10, "average", 1)
+    assert wpm_lit > 0.0
+
+    # When the final keystroke rolls over the previous key with prev_overlap_ms
+    # larger than the final dwell_ms, max_release must include prev_overlap_ms.
+    class FakeEngine:
+        def __init__(self, **_kwargs):
+            self._it = iter([
+                te.KeyTiming(iki_ms=0.0, dwell_ms=100.0, prev_overlap_ms=0.0),
+                te.KeyTiming(iki_ms=100.0, dwell_ms=50.0, prev_overlap_ms=400.0),
+            ])
+
+        def calibrate(self, _text):
+            pass
+
+        def next_keystroke(self, _char, *, is_backspace=None):
+            assert is_backspace is False
+            return next(self._it)
+
+    monkeypatch.setattr(te, "TimingEngine", FakeEngine)
+    # 2 chars over 500 ms (100 + 400 prev_overlap) -> (2/5)/(0.5/60) = 48.0 WPM.
+    assert benchmark.keystroke_wpm("ab", "average", 1) == pytest.approx(48.0)
+
+
+def test_floor_bin_density_anchored_at_min_iki_ms():
+    assert benchmark._floor_bin_density([200.0] * 50) == 0.0
+    assert benchmark._floor_bin_density(
+        [15.0, 18.0, 20.0, 50.0, 100.0]
+    ) == pytest.approx(0.6)
+
+
+def test_same_finger_rollover_rate_detects_non_adjacent_and_thumb_overlaps():
+    base_stats = {
+        "wpm_active": 50.0,
+        "mean_dwell_ms": 100.0,
+        "std_dwell_ms": 10.0,
+        "lag1_autocorrelation": 0.3,
+        "rollover_rate": 0.2,
+        "deletion_ratio": 0.0,
+    }
+    # Non-adjacent left-middle finger overlap: 'e' (0..200), 'j' (20..60), 'd' (40..80).
+    non_adj = {
+        "statistics": base_stats,
+        "keystrokes": [
+            {"kind": "key", "char": "e", "keydown_ms": 0.0, "keyup_ms": 200.0, "dwell_ms": 200.0, "iki_ms": 0.0, "motor_iki_ms": 0.0, "flight_ms": 0.0},
+            {"kind": "key", "char": "j", "keydown_ms": 20.0, "keyup_ms": 60.0, "dwell_ms": 40.0, "iki_ms": 20.0, "motor_iki_ms": 20.0, "flight_ms": -180.0},
+            {"kind": "key", "char": "d", "keydown_ms": 40.0, "keyup_ms": 80.0, "dwell_ms": 40.0, "iki_ms": 20.0, "motor_iki_ms": 20.0, "flight_ms": -20.0},
+        ],
+    }
+    assert benchmark.measure_record_realism(non_adj)["same_finger_rollover_rate"] == 1.0
+
+    # Non-adjacent thumb (finger 11) overlap: ' ' (0..200), 'a' (20..60), ' ' (40..80).
+    thumb_overlap = {
+        "statistics": base_stats,
+        "keystrokes": [
+            {"kind": "key", "char": " ", "keydown_ms": 0.0, "keyup_ms": 200.0, "dwell_ms": 200.0, "iki_ms": 0.0, "motor_iki_ms": 0.0, "flight_ms": 0.0},
+            {"kind": "key", "char": "a", "keydown_ms": 20.0, "keyup_ms": 60.0, "dwell_ms": 40.0, "iki_ms": 20.0, "motor_iki_ms": 20.0, "flight_ms": -180.0},
+            {"kind": "key", "char": " ", "keydown_ms": 40.0, "keyup_ms": 80.0, "dwell_ms": 40.0, "iki_ms": 20.0, "motor_iki_ms": 20.0, "flight_ms": -20.0},
+        ],
+    }
+    assert benchmark.measure_record_realism(thumb_overlap)["same_finger_rollover_rate"] == 1.0
+
+
+def test_unused_interval_helper_is_removed():
+    assert not hasattr(benchmark, "interval")
 

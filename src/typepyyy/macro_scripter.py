@@ -469,8 +469,20 @@ class MacroScripter:
             from typepyyy import error_models
 
             self._error_models = error_models
+            self._is_grapheme_safe = error_models.is_grapheme_safe_span
         else:
             self._error_models = None
+            self._is_grapheme_safe = None
+
+    def _grapheme_safe_fn(self):
+        """Return `error_models.is_grapheme_safe_span`, importing lazily once."""
+        fn = self._is_grapheme_safe
+        if fn is None:
+            from typepyyy import error_models
+
+            fn = error_models.is_grapheme_safe_span
+            self._is_grapheme_safe = fn
+        return fn
 
     # -- sampling ------------------------------------------------------------
 
@@ -496,9 +508,21 @@ class MacroScripter:
             return _SHIFTED_NEIGHBORS.get(typo, typo.upper())
         return typo
 
-    def _maybe_typo(self, char: str) -> Optional[str]:
+    def _maybe_typo(
+        self,
+        char: str,
+        *,
+        text: Optional[str] = None,
+        index: Optional[int] = None,
+    ) -> Optional[str]:
         """Return a neighbour-key substitution for `char`, or None."""
         if self._rng.random() >= self.typo_rate:
+            return None
+        if (
+            text is not None
+            and index is not None
+            and not self._grapheme_safe_fn()(text, index, index + 1)
+        ):
             return None
         neighbors = NEIGHBOR_KEYS.get(char.lower())
         if not neighbors:
@@ -519,7 +543,12 @@ class MacroScripter:
         return min(1.0, self.typo_rate * (1.0 + boost))
 
     def _rich_error(
-        self, text: str, index: int, effective_rate: Optional[float] = None
+        self,
+        text: str,
+        index: int,
+        effective_rate: Optional[float] = None,
+        *,
+        use_typographic_apostrophe: Optional[bool] = None,
     ):
         """One planned error at `text[index]` under the rich model, or None."""
         rate = self.typo_rate if effective_rate is None else effective_rate
@@ -529,7 +558,12 @@ class MacroScripter:
         candidates = em.extended_candidate_edits(
             text, index, neighbor_keys=NEIGHBOR_KEYS
         )
-        lex = em.lexical_slip_candidate(text, index, rng=self._rng)
+        lex = em.lexical_slip_candidate(
+            text,
+            index,
+            rng=self._rng,
+            use_typographic_apostrophe=use_typographic_apostrophe,
+        )
         if lex is not None:
             candidates.append(lex)
         if not candidates:
@@ -651,7 +685,10 @@ class MacroScripter:
     @staticmethod
     def _paragraph_trailing(text: str, prev_end: int, next_start: int) -> bool:
         """True if the whitespace gap `[prev_end, next_start)` holds a paragraph break."""
-        between = text[prev_end:next_start].replace("\r\n", "\n").replace("\r", "\n")
+        raw = text[prev_end:next_start]
+        if not raw.isspace():
+            return False
+        between = raw.replace("\r\n", "\n").replace("\r", "\n")
         return "\n\n" in between or "\u2029" in between
 
     def _maybe_word_load_pause(self, piece: str) -> Optional[ScriptEvent]:
@@ -668,7 +705,9 @@ class MacroScripter:
             OP_PAUSE, duration_ms=duration, role=ROLE_TEXT, tag="word_load"
         )
 
-    def _false_start_revision(self, upcoming_word: str) -> list[ScriptEvent]:
+    def _false_start_revision(
+        self, upcoming_word: str, *, sentence_opens: bool = False
+    ) -> list[ScriptEvent]:
         """Type a short abandoned phrasing, pause, and delete it completely."""
         if not upcoming_word:
             return []
@@ -678,7 +717,11 @@ class MacroScripter:
         if len(upcoming_word) > 1 and upcoming_word.isupper():
             return []
 
-        pool = _FALSE_START_UPPER if first.isupper() else _FALSE_START_LOWER
+        pool = (
+            _FALSE_START_UPPER
+            if sentence_opens and first.isupper()
+            else _FALSE_START_LOWER
+        )
         lower_upcoming = upcoming_word.lower()
         filtered = [
             phrase
@@ -735,6 +778,11 @@ class MacroScripter:
             return events
 
         tokens = tokenize(text)
+        doc_typographic_apostrophe = (
+            self._error_models.TYPOGRAPHIC_APOSTROPHE in text and "'" not in text
+            if self._error_models is not None
+            else False
+        )
 
         burst_limit, is_r_burst = self._burst_limit()
         words_in_burst = 0
@@ -744,9 +792,11 @@ class MacroScripter:
 
         committed = 0
         burst_start = 0
+        pending_burst_start = True
 
         pending_context: Optional[str] = None
         newlines_since_word = 0
+        paragraph_paused = False
         just_paused_boundary = False
 
         # Track completed sentence spans (start, end) within the current
@@ -771,6 +821,10 @@ class MacroScripter:
                 )
                 unit_chars = ("\r", "\n") if is_crlf else (piece,)
                 unit_is_newline = is_crlf or _is_newline(piece)
+                next_idx = token_index + (2 if is_crlf else 1)
+                next_is_newline = next_idx < len(tokens) and _is_newline(
+                    tokens[next_idx]
+                )
 
                 if unit_is_newline:
                     newlines_since_word += 1
@@ -778,14 +832,17 @@ class MacroScripter:
                 if pending_context is not None:
                     context = pending_context
                     pending_context = None
-                elif unit_is_newline and (newlines_since_word >= 2 or piece == "\u2029"):
-                    context = "paragraph"
                 else:
                     context = "word"
 
-                if unit_is_newline and (newlines_since_word == 2 or piece == "\u2029"):
-                    # A blank line ends any unpunctuated heading/line above it.
+                is_paragraph_break = unit_is_newline and (
+                    newlines_since_word >= 2 or piece == "\u2029"
+                )
+                if is_paragraph_break:
+                    # A blank line ends any unpunctuated heading/line above it
+                    # and keeps R-bursts from deleting back across paragraphs.
                     sentence_opens = True
+                    pending_burst_start = True
 
                 if self._rng.random() < BOUNDARY_PAUSE_PROBABILITIES.get(
                     context, 0.0
@@ -797,7 +854,7 @@ class MacroScripter:
                             tag=_BOUNDARY_PAUSE_TAGS.get(context, "boundary_word"),
                         )
                     )
-                    if context in ("sentence", "paragraph"):
+                    if context == "sentence":
                         just_paused_boundary = True
 
                 for ch in unit_chars:
@@ -805,7 +862,26 @@ class MacroScripter:
                     committed += 1
                     chars_this_session += 1
 
-                token_index += 2 if is_crlf else 1
+                if (
+                    is_paragraph_break
+                    and not paragraph_paused
+                    and not next_is_newline
+                    and next_idx < len(tokens)
+                ):
+                    if self._rng.random() < BOUNDARY_PAUSE_PROBABILITIES.get(
+                        "paragraph", 0.0
+                    ):
+                        events.append(
+                            ScriptEvent(
+                                OP_PAUSE,
+                                duration_ms=self._pause_ms("paragraph"),
+                                tag=_BOUNDARY_PAUSE_TAGS["paragraph"],
+                            )
+                        )
+                        just_paused_boundary = True
+                    paragraph_paused = True
+
+                token_index = next_idx
                 continue
 
             # Word token. Check session boundaries before starting a word so a
@@ -826,13 +902,20 @@ class MacroScripter:
                 burst_limit, is_r_burst = self._burst_limit()
                 words_in_burst = 0
                 burst_start = committed
+                pending_burst_start = False
                 # Structural revisions cannot reach back across a session gap.
                 sentence_spans.clear()
                 current_sentence_start = None
                 sentence_opens = True
 
             newlines_since_word = 0
+            paragraph_paused = False
 
+            if pending_burst_start:
+                burst_start = committed
+                pending_burst_start = False
+
+            word_opens_sentence = sentence_opens
             if sentence_opens:
                 current_sentence_start = committed
                 sentence_opens = False
@@ -846,7 +929,9 @@ class MacroScripter:
                         self.typo_model == "rich"
                         and self._rng.random() < _FALSE_START_PROBABILITY
                     ):
-                        rev_events = self._false_start_revision(piece)
+                        rev_events = self._false_start_revision(
+                            piece, sentence_opens=word_opens_sentence
+                        )
                     if not rev_events:
                         rev_events = self._revise(text, burst_start, committed)
                     if rev_events:
@@ -885,7 +970,12 @@ class MacroScripter:
 
                 if self.typo_model == "rich":
                     effective_rate = self._effective_typo_rate(chars_this_session)
-                    edit = self._rich_error(text, committed, effective_rate)
+                    edit = self._rich_error(
+                        text,
+                        committed,
+                        effective_rate,
+                        use_typographic_apostrophe=doc_typographic_apostrophe,
+                    )
                     if edit is not None:
                         em = self._error_models
                         allow_space = (
@@ -939,7 +1029,7 @@ class MacroScripter:
                         pos += 1
                     continue
 
-                typo = self._maybe_typo(char)
+                typo = self._maybe_typo(char, text=text, index=committed)
                 if typo is not None:
                     self.error_kinds[KIND_NEIGHBOR] = (
                         self.error_kinds.get(KIND_NEIGHBOR, 0) + 1
@@ -1000,10 +1090,13 @@ class MacroScripter:
                         and self._rng.random() < STRUCTURAL_BACK_ACROSS_PARAGRAPH
                     ):
                         span_start = prev_start
-                events.extend(self._revise(text, span_start, committed, 1.0))
-                burst_limit, is_r_burst = self._burst_limit()
-                words_in_burst = 0
-                burst_start = committed
+                rev_events = self._revise(text, span_start, committed, 1.0)
+                if rev_events:
+                    events.extend(rev_events)
+                    burst_limit, is_r_burst = self._burst_limit()
+                    words_in_burst = 0
+                    burst_start = committed
+                    pending_burst_start = True
 
             token_index += 1
 
@@ -1022,7 +1115,7 @@ class MacroScripter:
         """Snap an R-burst delete span to the nearest grapheme-safe word boundary."""
         span = committed - span_start
         target_cut = committed - raw_count
-        em = self._error_models
+        is_safe = self._grapheme_safe_fn()
         boundaries: list[int] = []
         for idx in range(span_start, committed):
             is_word_start = idx == span_start or (
@@ -1030,11 +1123,11 @@ class MacroScripter:
             )
             if not is_word_start:
                 continue
-            if em is not None and not em.is_grapheme_safe_span(text, idx, idx):
+            if not is_safe(text, idx, committed):
                 continue
             boundaries.append(idx)
         if not boundaries:
-            return raw_count
+            return 0
         best_cut = min(boundaries, key=lambda pos: (abs(pos - target_cut), pos))
         return max(1, min(span, committed - best_cut))
 
@@ -1058,6 +1151,11 @@ class MacroScripter:
             delete_count = self._snap_delete_count(
                 text, span_start, committed, delete_count
             )
+            if delete_count <= 0:
+                return []
+
+        if not self._grapheme_safe_fn()(text, committed - delete_count, committed):
+            return []
 
         retyped = text[committed - delete_count:committed]
         if not retyped:

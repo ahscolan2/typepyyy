@@ -8,9 +8,9 @@ stutters, and homophone confusions.
 By default nothing runs this model: `typepyyy` and the desktop app use
 macro_scripter's own neighbour-key typo model. Passing `--typo-model rich`
 switches the generator to the wider taxonomy: MacroScripter then draws error
-candidates from candidate_edits() and corrections from edit_correction_events()
-below, at typing time inside its own burst flow, spending the same --typo-rate
-budget.
+candidates from extended_candidate_edits() and lexical_slip_candidate() and
+builds corrections with delayed_correction_events() below, at typing time inside
+its own burst flow, spending the same --typo-rate budget.
 
 It is written to compose with macro_scripter rather than to replace it. The
 scripts it emits are macro_scripter.ScriptEvent objects in the same op
@@ -118,12 +118,19 @@ def candidate_edits(text: str, index: int) -> list[ErrorEdit]:
         raise IndexError(f"index {index!r} out of range for text of length {len(text)}")
 
     candidates: list[ErrorEdit] = []
+    if not is_grapheme_safe_span(text, index, index + 1):
+        return candidates
+
     char = text[index]
     if not char.isalpha():
         return candidates
 
     following = text[index + 1] if index + 1 < len(text) else ""
-    if following.isalpha() and following != char:
+    if (
+        following.isalpha()
+        and following != char
+        and is_grapheme_safe_span(text, index, index + 2)
+    ):
         candidates.append(
             ErrorEdit(
                 KIND_EXCHANGE,
@@ -141,6 +148,7 @@ def candidate_edits(text: str, index: int) -> list[ErrorEdit]:
         if (
             ahead < len(text)
             and text[ahead] != char
+            and is_grapheme_safe_span(text, index, ahead + 1)
             and all(text[pos].isalpha() for pos in range(index + 1, ahead + 1))
         ):
             candidates.append(
@@ -152,6 +160,7 @@ def candidate_edits(text: str, index: int) -> list[ErrorEdit]:
         if (
             behind >= 0
             and text[behind] != char
+            and is_grapheme_safe_span(text, behind, index + 1)
             and all(text[pos].isalpha() for pos in range(behind, index))
         ):
             candidates.append(
@@ -202,10 +211,10 @@ def _is_grapheme_piece(char: str) -> bool:
 def is_grapheme_safe_span(text: str, start: int, end: int) -> bool:
     """True if `text[start:end]` never splits or deletes inside a grapheme cluster.
 
-    Rejects spans containing or adjacent to combining marks (M*), ZWJ/ZWNJ,
-    variation selectors, emoji skin-tone modifiers, regional indicators, Hangul
-    Jamo, or any multi-codepoint UAX #29 grapheme cluster (such as Indic Virama
-    conjuncts).
+    Rejects spans splitting or containing CRLF (UAX #29 GB3), combining marks
+    (M*), ZWJ/ZWNJ, variation selectors, emoji skin-tone modifiers, regional
+    indicators, Hangul Jamo, or any multi-codepoint UAX #29 grapheme cluster
+    (such as Indic Virama conjuncts).
     """
     if (
         isinstance(start, bool)
@@ -216,6 +225,25 @@ def is_grapheme_safe_span(text: str, start: int, end: int) -> bool:
         or end > len(text)
         or start > end
     ):
+        return False
+
+    # UAX #29 GB3: CRLF ("\r\n") is an indivisible two-codepoint grapheme
+    # cluster even though it is pure ASCII. Guard it before the isascii() fast path.
+    if (
+        start > 0
+        and start < len(text)
+        and text[start - 1] == "\r"
+        and text[start] == "\n"
+    ):
+        return False
+    if (
+        end > 0
+        and end < len(text)
+        and text[end - 1] == "\r"
+        and text[end] == "\n"
+    ):
+        return False
+    if "\r\n" in text[start:end]:
         return False
 
     for pos in range(start, end):
@@ -394,6 +422,7 @@ def lexical_slip_candidate(
     index: int,
     *,
     rng: Optional[random.Random] = None,
+    use_typographic_apostrophe: Optional[bool] = None,
 ) -> Optional[ErrorEdit]:
     """Return a self-correctable homophone slip if a confusable word starts at `index`.
 
@@ -420,13 +449,27 @@ def lexical_slip_candidate(
 
     replacement = rng.choice(options) if rng is not None else options[0]
     replacement = _match_case(word, replacement)
-    if TYPOGRAPHIC_APOSTROPHE in word or (
-        TYPOGRAPHIC_APOSTROPHE in text and "'" not in text
-    ):
-        replacement = replacement.replace("'", TYPOGRAPHIC_APOSTROPHE)
+    if "'" in replacement:
+        if TYPOGRAPHIC_APOSTROPHE in word or (
+            use_typographic_apostrophe
+            if use_typographic_apostrophe is not None
+            else (TYPOGRAPHIC_APOSTROPHE in text and "'" not in text)
+        ):
+            replacement = replacement.replace("'", TYPOGRAPHIC_APOSTROPHE)
     if replacement == word:
         return None
     return ErrorEdit(KIND_LEXICAL_SLIP, start, word, replacement)
+
+
+def _validate_pause_ms(value: object, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0.0
+    ):
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return float(value)
 
 
 def edit_correction_events(
@@ -438,6 +481,7 @@ def edit_correction_events(
     both characters of a stutter) so every error follows the uniform
     typo-TYPE -> typo-PAUSE -> correction-DELETE -> correction-TYPE structure.
     """
+    reaction_pause_ms = _validate_pause_ms(reaction_pause_ms, "reaction_pause_ms")
     events: list[ScriptEvent] = [
         ScriptEvent(ms.OP_TYPE, char=ch, role=ms.ROLE_TYPO)
         for ch in edit.typed
@@ -450,14 +494,15 @@ def edit_correction_events(
             tag="typo_detect",
         )
     )
-    events.append(
-        ScriptEvent(
-            ms.OP_DELETE,
-            count=len(edit.typed),
-            role=ms.ROLE_CORRECTION,
-            tag="typo_backspace",
+    if edit.typed:
+        events.append(
+            ScriptEvent(
+                ms.OP_DELETE,
+                count=len(edit.typed),
+                role=ms.ROLE_CORRECTION,
+                tag="typo_backspace",
+            )
         )
-    )
     events.extend(
         ScriptEvent(ms.OP_TYPE, char=ch, role=ms.ROLE_CORRECTION)
         for ch in edit.intended
@@ -487,20 +532,8 @@ def delayed_correction_events(
     spillover), only the single duplicate keystroke is deleted instead of
     deleting and retyping both characters.
     """
-    if (
-        isinstance(reaction_pause_ms, bool)
-        or not isinstance(reaction_pause_ms, (int, float))
-        or not math.isfinite(reaction_pause_ms)
-        or reaction_pause_ms < 0.0
-    ):
-        raise ValueError(f"reaction_pause_ms must be finite and >= 0, got {reaction_pause_ms!r}")
-    if (
-        isinstance(reorient_pause_ms, bool)
-        or not isinstance(reorient_pause_ms, (int, float))
-        or not math.isfinite(reorient_pause_ms)
-        or reorient_pause_ms < 0.0
-    ):
-        raise ValueError(f"reorient_pause_ms must be finite and >= 0, got {reorient_pause_ms!r}")
+    reaction_pause_ms = _validate_pause_ms(reaction_pause_ms, "reaction_pause_ms")
+    reorient_pause_ms = _validate_pause_ms(reorient_pause_ms, "reorient_pause_ms")
 
     if (
         instant_stutter_single_delete
@@ -867,8 +900,9 @@ class SemanticSubstitution:
         replacement = self._rng.choice(self.substitutions[self._lookup_key(word)])
         replacement = _match_case(word, replacement)
         # Keep the apostrophe style of the word or surrounding document.
-        if TYPOGRAPHIC_APOSTROPHE in word or (
-            TYPOGRAPHIC_APOSTROPHE in text and "'" not in text
+        if "'" in replacement and (
+            TYPOGRAPHIC_APOSTROPHE in word
+            or (TYPOGRAPHIC_APOSTROPHE in text and "'" not in text)
         ):
             replacement = replacement.replace("'", TYPOGRAPHIC_APOSTROPHE)
 

@@ -21,7 +21,6 @@ from collections.abc import Sequence
 from itertools import pairwise
 import json
 import math
-import statistics
 import sys
 
 from typepyyy import macro_scripter as ms
@@ -134,33 +133,41 @@ def lag_autocorrelation_segments(
     segments: Sequence[Sequence[float]], lag: int
 ) -> float:
     """Pooled within-segment lag-k autocorrelation of log(values)."""
-    if lag < 1:
+    if isinstance(lag, bool) or not isinstance(lag, int) or lag < 1:
         raise ValueError(f"lag must be >= 1, got {lag}")
-    log_segments = [
-        [math.log(v) for v in seg if math.isfinite(v) and v > 0.0]
-        for seg in segments
-    ]
-    all_values = [x for seg in log_segments for x in seg]
-    if len(all_values) < lag + 2 or min(all_values) == max(all_values):
+    xs: list[float] = []
+    ys: list[float] = []
+    for seg in segments:
+        logs = [math.log(v) for v in seg if math.isfinite(v) and v > 0.0]
+        if len(logs) > lag:
+            xs.extend(logs[:-lag])
+            ys.extend(logs[lag:])
+    n = len(xs)
+    if n < 2:
         return 0.0
-    mean = math.fsum(all_values) / len(all_values)
-    denom = math.fsum((x - mean) ** 2 for x in all_values)
-    if denom <= 0.0:
+    if min(xs) == max(xs) or min(ys) == max(ys):
         return 0.0
-    num = math.fsum(
-        (seg[i] - mean) * (seg[i + lag] - mean)
-        for seg in log_segments
-        for i in range(len(seg) - lag)
-    )
-    return float(max(-1.0, min(1.0, num / denom)))
+    mean_x = math.fsum(xs) / n
+    mean_y = math.fsum(ys) / n
+    var_x = math.fsum((x - mean_x) ** 2 for x in xs)
+    var_y = math.fsum((y - mean_y) ** 2 for y in ys)
+    if var_x <= 0.0 or var_y <= 0.0:
+        return 0.0
+    cov = math.fsum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True))
+    return float(max(-1.0, min(1.0, cov / math.sqrt(var_x * var_y))))
 
 
-def _floor_bin_density(values: Sequence[float], bin_width_ms: float = 5.0) -> float:
-    """Fraction of values landing in the lowest `bin_width_ms` bin."""
+def _floor_bin_density(
+    values: Sequence[float],
+    bin_width_ms: float = 5.0,
+    *,
+    floor_ms: float = te.MIN_IKI_MS,
+) -> float:
+    """Fraction of values landing within `bin_width_ms` of `floor_ms`."""
     if len(values) < 2:
         return 0.0
-    lo = min(values)
-    count = sum(1 for v in values if v <= lo + bin_width_ms)
+    ceiling = floor_ms + bin_width_ms
+    count = sum(1 for v in values if v <= ceiling)
     return float(count / len(values))
 
 
@@ -179,23 +186,20 @@ def _round_finite(value: float, digits: int = 4) -> float:
     return round(float(value), digits) + 0.0
 
 
-def interval(values: Sequence[float]) -> str:
-    """Mean with a min-max band."""
-    return f"{statistics.mean(values):.1f} [{min(values):.1f}, {max(values):.1f}]"
-
-
 def keystroke_wpm(text: str, profile: str, seed: int) -> float:
     """WPM on the keystroke clock: transcription through the engine alone."""
     if not text:
         return 0.0
     engine = te.TimingEngine(profile=profile, seed=seed)
     engine.calibrate(text)
-    timings = [engine.next_keystroke(char) for char in text]
+    timings = [engine.next_keystroke(char, is_backspace=False) for char in text]
     keydown = 0.0
     max_release = 0.0
     for idx, timing in enumerate(timings):
         if idx > 0:
             keydown += timing.iki_ms
+            if timing.prev_overlap_ms > 0.0:
+                max_release = max(max_release, keydown + timing.prev_overlap_ms)
         max_release = max(max_release, keydown + timing.dwell_ms)
     if max_release <= 0.0:
         return 0.0
@@ -215,11 +219,37 @@ def measure_record_realism(record: dict) -> dict[str, float]:
         if math.isfinite(e["dwell_ms"])
     ]
 
+    # Exclude session-gap resume IKIs (motor_iki_ms == 0.0) so multi-minute
+    # inter-session breaks do not distort within-session IKI CV/skew/kurtosis.
     ikis = [
         float(e["iki_ms"])
         for e in events[1:]
-        if math.isfinite(e["iki_ms"]) and e["iki_ms"] > 0.0
+        if (
+            math.isfinite(e["iki_ms"])
+            and e["iki_ms"] > 0.0
+            and math.isfinite(e["motor_iki_ms"])
+            and e["motor_iki_ms"] > 0.0
+        )
     ]
+
+    # Track active release per finger across both adjacent and non-adjacent
+    # events (including thumb finger 11) to detect any physical same-finger overlap.
+    same_finger_transitions = 0
+    same_finger_rollovers = 0
+    last_release_by_finger: dict[int, float] = {}
+    for ev in events:
+        cf = _event_finger(ev)
+        keydown = float(ev["keydown_ms"])
+        keyup = float(ev["keyup_ms"])
+        if cf != 0 and math.isfinite(keydown) and math.isfinite(keyup):
+            prev_rel = last_release_by_finger.get(cf)
+            if prev_rel is not None:
+                same_finger_transitions += 1
+                if keydown < prev_rel:
+                    same_finger_rollovers += 1
+            last_release_by_finger[cf] = (
+                keyup if prev_rel is None else max(prev_rel, keyup)
+            )
 
     # Prose motor segments (character-to-character motor runs, matching
     # pipeline.summarize's lag1_autocorrelation segmentation).
@@ -227,17 +257,8 @@ def measure_record_realism(record: dict) -> dict[str, float]:
     current_segment: list[float] = []
     dwell_pairs_d: list[float] = []
     dwell_pairs_m: list[float] = []
-    same_finger_transitions = 0
-    same_finger_rollovers = 0
 
     for prev, curr in pairwise(events):
-        pf = _event_finger(prev)
-        cf = _event_finger(curr)
-        if pf != 0 and pf == cf and pf != 11:
-            same_finger_transitions += 1
-            if math.isfinite(curr["flight_ms"]) and curr["flight_ms"] < 0.0:
-                same_finger_rollovers += 1
-
         motor = float(curr["motor_iki_ms"])
         if (
             prev["kind"] == pipeline.KIND_KEY

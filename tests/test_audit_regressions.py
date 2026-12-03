@@ -92,7 +92,7 @@ def test_crlf_single_line_break_never_inserts_pause_or_gap_between_cr_and_lf():
     assert script[cr_idx + 1].op == ms.OP_TYPE and script[cr_idx + 1].char == "\n"
     # No paragraph pause should be emitted on a single CRLF line break.
     assert not any(
-        e.op == ms.OP_PAUSE and e.duration_ms > 5000 for e in script
+        e.op == ms.OP_PAUSE and e.tag == "boundary_paragraph" for e in script
     )
 
 
@@ -438,7 +438,7 @@ def test_pause_resets_timing_engine_digraph_context():
         ms.ScriptEvent(ms.OP_TYPE, char="h"),
     ]
     pipeline.build_timeline(script, engine)
-    assert "th" not in engine._familiar_digraphs
+    assert "th" not in engine._digraph_counts
 
 
 def test_candidate_edits_stay_within_contiguous_word_letters():

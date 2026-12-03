@@ -1182,33 +1182,41 @@ def test_five_profiles_have_monotone_wpm_rollover_and_human_realism_bands(long_p
         assert dwell_means["novice"] / dwell_means["expert"] < 1.45
         assert active_wpms["expert"] / active_wpms["novice"] > 2.5
 
-    # Human IKI CV, skewness, and zero same-finger rollover on rich average prose.
-    rec = generate(long_prose * 2, profile="average", seed=7, typo_model="rich")
-    stats = rec["statistics"]
-    iki_cv = stats["std_iki_ms"] / stats["mean_iki_ms"]
-    assert 0.55 <= iki_cv <= 2.50
-
-    ikis = [
-        e["iki_ms"] for e in rec["keystrokes"][1:] if e["iki_ms"] > 0.0
-    ]
-    mean_i = math.fsum(ikis) / len(ikis)
-    sd_i = math.sqrt(math.fsum((x - mean_i) ** 2 for x in ikis) / len(ikis))
-    skew_i = math.fsum(((x - mean_i) / sd_i) ** 3 for x in ikis) / len(ikis)
-    assert skew_i > 1.2
-
-    for prev, curr in pairwise(rec["keystrokes"]):
-        pf = (
-            te.BACKSPACE_FINGER
-            if prev["kind"] == KIND_BACKSPACE
-            else te.finger_of(prev["char"])
+    # Human IKI CV, skewness, and zero same-finger rollover on rich average prose
+    # (pin session_chars large so no accidental automatic session gap fires).
+    for seed in (7, 11, 19):
+        rec = generate(
+            long_prose * 2,
+            profile="average",
+            seed=seed,
+            typo_model="rich",
+            session_chars=100_000,
         )
-        cf = (
-            te.BACKSPACE_FINGER
-            if curr["kind"] == KIND_BACKSPACE
-            else te.finger_of(curr["char"])
-        )
-        if pf != 0 and pf == cf and pf != 11:
-            assert curr["flight_ms"] >= 0.0
+        stats = rec["statistics"]
+        iki_cv = stats["std_iki_ms"] / stats["mean_iki_ms"]
+        assert 0.55 <= iki_cv <= 2.50
+
+        ikis = [
+            e["iki_ms"] for e in rec["keystrokes"][1:] if e["iki_ms"] > 0.0
+        ]
+        mean_i = math.fsum(ikis) / len(ikis)
+        sd_i = math.sqrt(math.fsum((x - mean_i) ** 2 for x in ikis) / len(ikis))
+        skew_i = math.fsum(((x - mean_i) / sd_i) ** 3 for x in ikis) / len(ikis)
+        assert skew_i > 1.2
+
+        for prev, curr in pairwise(rec["keystrokes"]):
+            pf = (
+                te.BACKSPACE_FINGER
+                if prev["kind"] == KIND_BACKSPACE
+                else te.finger_of(prev["char"])
+            )
+            cf = (
+                te.BACKSPACE_FINGER
+                if curr["kind"] == KIND_BACKSPACE
+                else te.finger_of(curr["char"])
+            )
+            if pf != 0 and pf == cf and pf != 11:
+                assert curr["flight_ms"] >= 0.0
 
 
 @pytest.mark.parametrize("profile", ("novice", "expert"))
@@ -1370,4 +1378,164 @@ def test_benchmark_measure_record_realism_sanitizes_non_finite_stats():
         assert diag[key] == 0.0
     assert all(math.isfinite(v) for v in diag.values())
     assert json.dumps(diag, allow_nan=False)
+
+
+def test_lag1_autocorrelation_segments_is_unbiased_on_short_segments():
+    assert pipeline.lag1_autocorrelation_segments(
+        [[1.0, 1.0], [10.0, 10.0]]
+    ) == pytest.approx(1.0)
+    assert pipeline.lag1_autocorrelation_segments(
+        [[1.0, 10.0], [10.0, 1.0]]
+    ) == pytest.approx(-1.0)
+    # Length <= 1 segments must not bias the denominator downward.
+    assert pipeline.lag1_autocorrelation_segments(
+        [[1.0, 1.0], [10.0, 10.0], [100.0], [0.01]]
+    ) == pytest.approx(1.0)
+    # Fewer than 2 valid pairs returns 0.0.
+    assert pipeline.lag1_autocorrelation_segments([[1.0, 2.0]]) == 0.0
+    assert pipeline.lag1_autocorrelation_segments([[1.0], [2.0], [3.0]]) == 0.0
+
+
+@pytest.mark.parametrize(
+    "bad_timing",
+    [
+        te.KeyTiming(-1.0, 40.0),
+        te.KeyTiming(20.0, -5.0),
+        te.KeyTiming(20.0, 40.0, -2.0),
+    ],
+)
+def test_build_timeline_rejects_negative_engine_timings(bad_timing):
+    class NegEngine:
+        def calibrate(self, _keys):
+            pass
+
+        def next_keystroke(self, _char):
+            return bad_timing
+
+        def reset_context(self):
+            pass
+
+        def reset_speed(self):
+            pass
+
+    with pytest.raises(ValueError, match="negative"):
+        build_timeline([ScriptEvent(ms.OP_TYPE, char="a")], NegEngine())
+
+
+def test_build_timeline_calibration_threshold_matches_min_digraphs():
+    calibrated_with = []
+
+    class CaptureEngine:
+        def calibrate(self, keys):
+            calibrated_with.append(list(keys))
+
+        def next_keystroke(self, _char):
+            return te.KeyTiming(100.0, 80.0)
+
+        def reset_context(self):
+            pass
+
+        def reset_speed(self):
+            pass
+
+    # 30 typed chars yield only 29 digraphs (< 30) -> falls back to all_keys.
+    script_30 = [
+        *[ScriptEvent(ms.OP_TYPE, char="a") for _ in range(30)],
+        ScriptEvent(ms.OP_DELETE, count=2, role=ms.ROLE_CORRECTION),
+    ]
+    build_timeline(script_30, CaptureEngine())
+    assert len(calibrated_with[-1]) == 32  # all_keys (30 + 2 backspaces)
+
+    # 31 typed chars yield 30 digraphs (>= 30) -> calibrates on typed_chars alone.
+    script_31 = [
+        *[ScriptEvent(ms.OP_TYPE, char="a") for _ in range(31)],
+        ScriptEvent(ms.OP_DELETE, count=2, role=ms.ROLE_CORRECTION),
+    ]
+    build_timeline(script_31, CaptureEngine())
+    assert len(calibrated_with[-1]) == 31  # typed_chars only
+
+
+@pytest.mark.parametrize("op", [ms.OP_PAUSE, ms.OP_SESSION_GAP])
+def test_submicrosecond_silence_rounds_to_zero_without_interval_or_reset(op):
+    resets = []
+
+    class SpyEngine:
+        def calibrate(self, _keys):
+            pass
+
+        def next_keystroke(self, _char):
+            return te.KeyTiming(120.0, 80.0)
+
+        def reset_context(self):
+            resets.append("context")
+
+        def reset_speed(self):
+            resets.append("speed")
+
+    script = [
+        ScriptEvent(ms.OP_TYPE, char="a"),
+        ScriptEvent(op, duration_ms=0.0001),
+        ScriptEvent(ms.OP_TYPE, char="b"),
+    ]
+    timeline = build_timeline(script, SpyEngine())
+    assert timeline.intervals == []
+    assert resets == []
+    assert timeline.events[1].motor_iki_ms == 120.0
+    assert timeline.events[1].keydown_ms == 120.0
+
+
+def test_pause_interval_ends_seamlessly_at_next_keydown():
+    class FixedEngine:
+        def __init__(self, *timings):
+            self._it = iter(timings)
+
+        def calibrate(self, _keys):
+            pass
+
+        def next_keystroke(self, _char):
+            return next(self._it)
+
+        def reset_context(self):
+            pass
+
+        def reset_speed(self):
+            pass
+
+    script = [
+        ScriptEvent(ms.OP_TYPE, char="a"),
+        ScriptEvent(ms.OP_PAUSE, duration_ms=500.0),
+        ScriptEvent(ms.OP_TYPE, char="b"),
+    ]
+    timeline = build_timeline(
+        script, FixedEngine(te.KeyTiming(20.0, 100.0), te.KeyTiming(350.0, 100.0))
+    )
+    pause = timeline.intervals[0]
+    assert pause.start_ms == 100.0
+    assert pause.duration_ms == 500.0
+    # Pause [100, 600] ends directly at key 'b' keydown (600) with zero dead gap.
+    assert timeline.events[1].keydown_ms == 600.0
+    assert timeline.events[1].flight_ms == 500.0
+    assert timeline.events[1].iki_ms == 600.0
+    assert timeline.events[1].motor_iki_ms == 350.0
+
+
+def test_summarize_counts_plain_revision_role_as_revision_pause():
+    timeline = Timeline(
+        events=[
+            KeyEvent(
+                index=0, kind=KIND_KEY, char="a",
+                keydown_ms=0.0, keyup_ms=100.0, dwell_ms=100.0,
+                iki_ms=0.0, motor_iki_ms=0.0, flight_ms=0.0, role=ms.ROLE_TEXT,
+            ),
+        ],
+        intervals=[
+            pipeline.Interval(
+                kind="pause", start_ms=100.0, duration_ms=500.0, role="revision"
+            ),
+        ],
+    )
+    stats = summarize("a", timeline, [])
+    assert stats["pauses"] == 1
+    assert stats["revision_pauses"] == 1
+    assert stats["thinking_pauses"] == 0
 
