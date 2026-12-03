@@ -667,3 +667,170 @@ def test_max_gap_s_clamps_post_subtraction_1ulp_repeat_and_simultaneous_keydowns
         "A",
         check_shift=True,
     )
+
+
+# --- Audit 2: Beta Shift timing, persona consistency, pinky chords, pump_fn --
+
+
+def test_shift_lead_and_lag_follow_right_skewed_beta_and_dwell_coupling():
+    leads = []
+    lags = []
+    for seed in range(200):
+        rec = _record(_keystroke(0, 0, 115, char="N"))
+        rec["metadata"] = {"profile": "average", "seed": seed}
+        events = list(emit_common.iter_execution_timeline(rec))
+        shift_down, shift_up = _shift_events(events)
+        n_down = next(o for o, ev, p in events if ev == "down" and p.get("char") == "N")
+        n_up = next(o for o, ev, p in events if ev == "up" and p.get("char") == "N")
+        lead_ms = (n_down - shift_down[0]) * 1000.0
+        lag_ms = (shift_up[0] - n_up) * 1000.0
+        assert 35.0 <= lead_ms <= 85.0
+        assert 18.0 <= lag_ms <= 52.0
+        leads.append(lead_ms)
+        lags.append(lag_ms)
+
+    # Beta(2.0, 2.8) has theoretical mean fraction ~0.417 (< 0.50 midpoint).
+    mean_lead = sum(leads) / len(leads)
+    mean_lag = sum(lags) / len(lags)
+    assert mean_lead < 60.0  # midpoint of [35, 85] is 60
+    assert mean_lag < 35.0   # midpoint of [18, 52] is 35
+
+    # Gentle dwell coupling: longer key dwell shifts lead/lag upward within [lo, hi].
+    longer_count = 0
+    for seed in range(40):
+        short_rec = _record(_keystroke(0, 0, 55, char="N"))
+        short_rec["metadata"] = {"profile": "average", "seed": seed}
+        long_rec = _record(_keystroke(0, 0, 195, char="N"))
+        long_rec["metadata"] = {"profile": "average", "seed": seed}
+        s_ev = list(emit_common.iter_execution_timeline(short_rec))
+        l_ev = list(emit_common.iter_execution_timeline(long_rec))
+        s_lead = next(o for o, ev, p in s_ev if ev == "down" and p.get("char") == "N")
+        l_lead = next(o for o, ev, p in l_ev if ev == "down" and p.get("char") == "N")
+        assert l_lead >= s_lead - 1e-9
+        if l_lead > s_lead + 1e-9:
+            longer_count += 1
+    assert longer_count >= 30
+
+
+def test_shift_persona_is_consistent_per_record_and_scales_with_skill():
+    def _build_left_caps_record(profile, seed):
+        chars = list("TDSFGREWCV" * 3)
+        ks = []
+        t = 0
+        for i, ch in enumerate(chars):
+            ks.append(_keystroke(i * 2, t, t + 80, char=ch))
+            ks.append(_keystroke(i * 2 + 1, t + 140, t + 200, char=" "))
+            t += 300
+        rec = _record(*ks)
+        rec["metadata"] = {"profile": profile, "seed": seed}
+        return rec
+
+    # Each average record should commit cleanly to either left-dominant or alternating.
+    saw_left_dom = False
+    saw_alt = False
+    for seed in range(30):
+        events = list(emit_common.iter_execution_timeline(_build_left_caps_record("average", seed)))
+        sides = [p["side"] for _, ev, p in _shift_events(events) if ev == "down"]
+        right_ratio = sides.count("right") / len(sides)
+        assert right_ratio <= 0.25 or right_ratio >= 0.75, (
+            f"seed {seed} mixed Shift sides inconsistently: right_ratio={right_ratio:.2f}"
+        )
+        if right_ratio <= 0.25:
+            saw_left_dom = True
+        if right_ratio >= 0.75:
+            saw_alt = True
+    assert saw_left_dom and saw_alt
+
+    # Alternating persona frequency increases across skill tiers.
+    alt_counts = {}
+    for profile in ("novice", "slow", "average", "fast", "expert"):
+        count = 0
+        for seed in range(80):
+            rec = _record(_keystroke(0, 0, 80, char="A"))
+            rec["metadata"] = {"profile": profile, "seed": seed}
+            side = _shift_events(list(emit_common.iter_execution_timeline(rec)))[0][2]["side"]
+            if side == "right":
+                count += 1
+        alt_counts[profile] = count
+    assert alt_counts["novice"] < alt_counts["average"] < alt_counts["fast"] < alt_counts["expert"]
+
+
+@pytest.mark.parametrize("pair", ["AP", "A:", "A?", "A)", "A_", "A+", "A{", "A}", 'A"', "A|"])
+def test_continuous_shift_runs_with_right_pinky_keys_avoid_right_shift(pair):
+    for seed in range(25):
+        rec = _record(
+            _keystroke(0, 0, 80, char=pair[0]),
+            _keystroke(1, 120, 200, char=pair[1]),
+        )
+        rec["metadata"] = {"profile": "expert", "seed": seed}
+        shifts = _shift_events(list(emit_common.iter_execution_timeline(rec)))
+        assert len(shifts) == 2
+        assert shifts[0][2]["side"] == "left"
+
+
+def test_iter_execution_timeline_realistic_shift_false_normalizes_only_once(monkeypatch):
+    calls = 0
+    real_normalize = emit_common._normalize_keystrokes
+
+    def counting_normalize(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_normalize(*args, **kwargs)
+
+    monkeypatch.setattr(emit_common, "_normalize_keystrokes", counting_normalize)
+    rec = _record(_keystroke(0, 0, 50, char="A"), _keystroke(1, 100, 150, char="b"))
+    list(emit_common.iter_execution_timeline(rec, realistic_shift=False))
+    assert calls == 1
+
+
+def test_validate_live_text_target_desktop_rejects_astral_unicode():
+    astral_rec = _record(_keystroke(0, 0, 50, char="🙂"))
+    # Backwards-compatible default and docs target accept non-deleted astral emoji.
+    emit_common.validate_live_text(astral_rec)
+    emit_common.validate_live_text(astral_rec, target="docs")
+    with pytest.raises(ValueError, match="astral Unicode"):
+        emit_common.validate_live_text(astral_rec, target="desktop")
+    with pytest.raises(ValueError, match="target must be"):
+        emit_common.validate_live_text(astral_rec, target="invalid")
+
+
+def test_run_timeline_invokes_pump_fn_during_idle_waits_and_stops_on_abort(monkeypatch):
+    clock = [0.0]
+    pumps = []
+    aborted_flag = [False]
+
+    monkeypatch.setattr(emit_common.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(emit_common.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+
+    def pump():
+        pumps.append(clock[0])
+        if len(pumps) >= 3:
+            aborted_flag[0] = True
+
+    events = [
+        (0.0, "down", {"kind": "key", "char": "a"}),
+        (0.5, "up", {"kind": "key", "char": "a"}),
+    ]
+    dispatched = []
+    res = emit_common.run_timeline(
+        events,
+        lambda ev, ks: dispatched.append((ev, ks["char"])),
+        should_abort=lambda: aborted_flag[0],
+        pump_fn=pump,
+    )
+    assert len(pumps) >= 3
+    assert res["aborted"] is True
+    assert dispatched == [("down", "a")]
+
+
+def test_finite_number_and_run_timeline_reject_invalid_inputs():
+    for bad in (True, False, "1", None, float("nan"), float("inf"), float("-inf"), -0.1):
+        with pytest.raises(ValueError):
+            emit_common.finite_number(bad, "x")
+    with pytest.raises(ValueError):
+        emit_common.finite_number(0.0, "x", positive=True)
+
+    with pytest.raises(ValueError, match="ordered down/up"):
+        emit_common.run_timeline([(0.1, "down", {"kind": "key", "char": "a"}), (0.05, "up", {"kind": "key", "char": "a"})], lambda *_: None)
+    with pytest.raises(ValueError, match="ordered down/up"):
+        emit_common.run_timeline([(0.0, "press", {"kind": "key", "char": "a"})], lambda *_: None)
