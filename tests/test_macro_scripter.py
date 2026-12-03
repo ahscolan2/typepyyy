@@ -244,29 +244,40 @@ PAUSE_SAMPLES = 200_000
 PAUSE_MEDIAN_TOLERANCE = 0.02
 
 
+def _mixture_median(spec: tuple[float, float, float, float, float]) -> float:
+    """Exact theoretical median of a two-component lognormal mixture."""
+    w1, m1, s1, m2, s2 = spec
+    w2 = 1.0 - w1
+    lo, hi = min(m1, m2) * 0.25, max(m1, m2) * 4.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        cdf = (
+            w1 * 0.5 * (1.0 + math.erf((math.log(mid) - math.log(m1)) / (s1 * math.sqrt(2.0))))
+            + w2 * 0.5 * (1.0 + math.erf((math.log(mid) - math.log(m2)) / (s2 * math.sqrt(2.0))))
+        )
+        if cdf < 0.5:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
 @pytest.mark.parametrize(
-    "context,parameters",
-    [
-        ("word", ms.PAUSE_WORD),
-        ("clause", ms.PAUSE_CLAUSE),
-        ("sentence", ms.PAUSE_SENTENCE),
-        ("paragraph", ms.PAUSE_PARAGRAPH),
-    ],
+    "context",
+    ["word", "clause", "sentence", "paragraph"],
 )
-def test_pause_median_matches_the_lognormal_median(context, parameters):
-    mu, _sigma = parameters
+def test_pause_median_matches_the_lognormal_median(context):
     sampler = MacroScripter(seed=20240617)
     draws = [sampler._pause_ms(context) for _ in range(PAUSE_SAMPLES)]
 
-    expected = math.exp(mu)
+    expected = _mixture_median(ms.PAUSE_MIXTURES[context])
     observed = statistics.median(draws)
     assert observed == pytest.approx(expected, rel=PAUSE_MEDIAN_TOLERANCE)
 
 
 def test_documented_pause_medians_are_the_ones_in_the_constants():
-    # The module comment names 90/181/493/1097ms; if a constant is retuned the
-    # comment has to move with it.
-    expected = [90, 181, 493, 1097]
+    # Primary lognormal anchor medians documented in macro_scripter.py and docs/model.md.
+    expected = [310, 400, 580, 1050]
     actual = [
         round(math.exp(mu))
         for mu, _ in (
@@ -274,6 +285,12 @@ def test_documented_pause_medians_are_the_ones_in_the_constants():
         )
     ]
     assert actual == expected
+    # Mixture theoretical medians preserve strict syntactic ordering too.
+    mix_medians = [
+        _mixture_median(ms.PAUSE_MIXTURES[ctx])
+        for ctx in ("word", "clause", "sentence", "paragraph")
+    ]
+    assert mix_medians == sorted(mix_medians) and len(set(mix_medians)) == 4
 
 
 def test_pauses_are_ordered_by_syntactic_boundary():
@@ -402,9 +419,9 @@ def test_typos_appear_as_a_four_event_correction_sequence(long_prose):
 
         assert pause.op == ms.OP_PAUSE and pause.role == ms.ROLE_TYPO
         assert (
-            ms.TYPO_REACTION_RANGE[0]
+            ms.NEIGHBOR_TYPO_REACTION_BOUNDS_MS[0]
             <= pause.duration_ms
-            <= ms.TYPO_REACTION_RANGE[1]
+            <= ms.NEIGHBOR_TYPO_REACTION_BOUNDS_MS[1]
         )
         assert delete.op == ms.OP_DELETE
         assert delete.count == 1 and delete.role == ms.ROLE_CORRECTION
@@ -754,7 +771,6 @@ def test_paragraph_boundaries_always_pause():
     ]
     assert len(newlines) == 2
     assert newlines[1] == newlines[0] + 1
-    assert script[newlines[0] - 1].op != ms.OP_PAUSE  # sentence roll: seed 1 misses
     assert script[newlines[1] + 1].op == ms.OP_PAUSE
     assert script[newlines[1] + 1].tag == "boundary_paragraph"
     assert script[newlines[1] + 2].op == ms.OP_TYPE and script[newlines[1] + 2].char == "T"
@@ -786,15 +802,15 @@ def test_paragraph_boundaries_always_pause():
 
 
 def test_boundary_pauses_fire_at_their_model_rates():
-    # Sentence and clause boundaries pause on a roll of 0.4 and 0.2
-    # (BOUNDARY_PAUSE_PROBABILITIES), so across a seeded sweep both counts sit
-    # strictly between none and all.
+    # Sentence and clause boundaries pause at BOUNDARY_PAUSE_PROBABILITIES
+    # (0.72 and 0.38), so across a seeded sweep both counts sit strictly between
+    # none and all and track the configured model rates.
     text = ("One two three four. Five, six seven eight. " * 6).strip()
     sentences_per_run = text.count(". ") + text.count(".\n")
     clauses_per_run = text.count(", ")
     paused_sentence = 0
     paused_clause = 0
-    seeds = range(10)
+    seeds = range(20)
     for seed in seeds:
         events = MacroScripter(
             seed=seed, typo_rate=0.0, r_burst_probability=0.0,
@@ -817,8 +833,12 @@ def test_boundary_pauses_fire_at_their_model_rates():
     total_clauses = clauses_per_run * len(seeds)
     assert 0 < paused_sentence < total_sentences
     assert 0 < paused_clause < total_clauses
-    assert paused_sentence / total_sentences == pytest.approx(0.4, abs=0.15)
-    assert paused_clause / total_clauses == pytest.approx(0.2, abs=0.12)
+    assert paused_sentence / total_sentences == pytest.approx(
+        ms.BOUNDARY_PAUSE_PROBABILITIES["sentence"], abs=0.12
+    )
+    assert paused_clause / total_clauses == pytest.approx(
+        ms.BOUNDARY_PAUSE_PROBABILITIES["clause"], abs=0.12
+    )
 
 
 def test_reported_corpus_index_is_stable():
@@ -1253,3 +1273,35 @@ def test_neighbor_and_rich_modes_pass_live_validation_with_revisions_on_grapheme
                 )
                 assert rec["target_text"] == text
                 emit_common.validate_live_text(rec)
+
+
+def test_asymmetric_revision_pauses_and_profile_scaled_sessions():
+    sampler = MacroScripter(seed=77)
+    burst_think = [
+        sampler._sample_revision_pause_ms("think", structural=False)
+        for _ in range(4000)
+    ]
+    burst_retype = [
+        sampler._sample_revision_pause_ms("retype", structural=False)
+        for _ in range(4000)
+    ]
+    sent_think = [
+        sampler._sample_revision_pause_ms("think", structural=True)
+        for _ in range(4000)
+    ]
+    sent_retype = [
+        sampler._sample_revision_pause_ms("retype", structural=True)
+        for _ in range(4000)
+    ]
+    assert statistics.median(burst_think) > 2.0 * statistics.median(burst_retype)
+    assert statistics.median(sent_think) > 1.8 * statistics.median(sent_retype)
+    assert statistics.median(sent_think) > 1.4 * statistics.median(burst_think)
+    assert any(d > 2000.0 for d in sent_think)
+
+    # Profile-scaled automatic session budgets scale monotonically with skill.
+    cpms = [
+        ms.effective_composition_cpm(p)
+        for p in ("novice", "slow", "average", "fast", "expert")
+    ]
+    assert cpms == sorted(cpms) and cpms[0] < cpms[-1]
+    assert cpms[0] >= 65.0 and cpms[-1] <= 320.0

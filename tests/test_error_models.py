@@ -27,33 +27,48 @@ import pytest
 
 from typepyyy import macro_scripter as ms
 from typepyyy.error_models import (
+    ALL_ERROR_KINDS,
     ANTICIPATION_DISTANCES,
+    COGNITIVE_ERROR_KINDS,
     CONFUSION_SETS,
     CONFUSIONS,
     DEFAULT_ERROR_RATE,
+    DIGIT_NEIGHBOR_MAP,
+    DRAFT_SYNONYM_GROUPS,
+    DRAFT_SYNONYMS,
+    ERROR_KINDS,
     EXTENDED_STUTTER_KEYS,
     HAND_MIRROR_MAP,
     KIND_ANTICIPATION,
+    KIND_DIGIT_NEIGHBOR,
+    KIND_DOUBLING_SHIFT,
     KIND_EXCHANGE,
     KIND_HAND_MIRROR,
     KIND_INSERTION,
     KIND_LEXICAL_SLIP,
     KIND_OMISSION,
     KIND_PERSEVERATION,
+    KIND_PUNCT_NEIGHBOR,
     KIND_SHIFT_MISS,
     KIND_SHIFT_STICKY,
+    KIND_SPACE_OMIT,
+    KIND_SPACE_SWAP,
     KIND_STUTTER,
     PERSEVERATION_DISTANCES,
+    PUNCT_NEIGHBOR_MAP,
+    RICH_ERROR_KINDS,
     STUTTER_KEYS,
     CognitiveErrorModel,
     ErrorEdit,
     SemanticSubstitution,
     Substitution,
     delayed_correction_events,
+    draft_synonym_for,
     extended_candidate_edits,
     is_grapheme_safe_span,
     is_suffix_edit,
     lexical_slip_candidate,
+    minimal_correction_prefix_len,
 )
 from typepyyy.macro_scripter import replay
 
@@ -1147,9 +1162,20 @@ def test_delayed_correction_events_handles_spillover_reorient_and_instant_stutte
     assert replay(full_stutter) == "t"
     assert any(e.op == ms.OP_DELETE and e.count == 2 for e in full_stutter)
 
+    # With prefix preservation (default), spilled stutter keeps the valid first 't'
+    # as ROLE_TEXT and backspaces only the duplicate 't' + "he" (3 chars).
     spilled_stutter = delayed_correction_events(stutter, "he", 280.0)
     assert replay(spilled_stutter) == "the"
-    assert any(e.op == ms.OP_DELETE and e.count == 4 for e in spilled_stutter)
+    assert spilled_stutter[0].char == "t" and spilled_stutter[0].role == ms.ROLE_TEXT
+    assert spilled_stutter[1].char == "t" and spilled_stutter[1].role == ms.ROLE_TYPO
+    assert any(e.op == ms.OP_DELETE and e.count == 3 for e in spilled_stutter)
+
+    # Disabling preserve_prefix deletes the full 4-char span.
+    spilled_stutter_full = delayed_correction_events(
+        stutter, "he", 280.0, preserve_prefix=False
+    )
+    assert replay(spilled_stutter_full) == "the"
+    assert any(e.op == ms.OP_DELETE and e.count == 4 for e in spilled_stutter_full)
 
     # Omission with spillover replays cleanly.
     omission = ErrorEdit(KIND_OMISSION, 2, "it", "t")
@@ -1275,3 +1301,155 @@ def test_lexical_slip_candidate_typographic_apostrophe_override_and_parity():
     assert lexical_slip_candidate(
         "its", 0, use_typographic_apostrophe=True
     ) == ErrorEdit(KIND_LEXICAL_SLIP, 0, "its", "it\u2019s")
+
+
+def test_expanded_rich_error_taxonomy_exports_and_candidates():
+    assert len(COGNITIVE_ERROR_KINDS) == 4
+    assert len(RICH_ERROR_KINDS) == 16
+    assert ERROR_KINDS == RICH_ERROR_KINDS
+    assert ALL_ERROR_KINDS == RICH_ERROR_KINDS
+    for kind in (
+        KIND_SPACE_SWAP,
+        KIND_SPACE_OMIT,
+        KIND_PUNCT_NEIGHBOR,
+        KIND_DIGIT_NEIGHBOR,
+        KIND_DOUBLING_SHIFT,
+    ):
+        assert kind in RICH_ERROR_KINDS
+
+    # Space swap: premature thumb spacebar at word-final letter before space.
+    swap_cands = [
+        e for e in extended_candidate_edits("the cat", 2, neighbor_keys=ms.NEIGHBOR_KEYS)
+        if e.kind == KIND_SPACE_SWAP
+    ]
+    assert swap_cands == [ErrorEdit(KIND_SPACE_SWAP, 2, "e ", " e")]
+
+    # Space omit: skipped spacebar between two words ("the cat" -> "thec").
+    omit_cands = [
+        e for e in extended_candidate_edits("the cat", 3, neighbor_keys=ms.NEIGHBOR_KEYS)
+        if e.kind == KIND_SPACE_OMIT
+    ]
+    assert omit_cands == [ErrorEdit(KIND_SPACE_OMIT, 3, " c", "c")]
+
+    # Word-final omission before space and before punctuation.
+    wf_space = [
+        e for e in extended_candidate_edits("cat sat", 2, neighbor_keys=ms.NEIGHBOR_KEYS)
+        if e.kind == KIND_OMISSION
+    ]
+    assert ErrorEdit(KIND_OMISSION, 2, "t ", " ") in wf_space
+    wf_punct = [
+        e for e in extended_candidate_edits("cat.", 2, neighbor_keys=ms.NEIGHBOR_KEYS)
+        if e.kind == KIND_OMISSION
+    ]
+    assert ErrorEdit(KIND_OMISSION, 2, "t.", ".") in wf_punct
+
+    # Punctuation neighbors.
+    for ch, expected in ((",", "."), (";", "'"), ("?", "/"), ("(", ")"), ("-", "=")):
+        assert expected in PUNCT_NEIGHBOR_MAP[ch]
+        punct_cands = [
+            e for e in extended_candidate_edits(f"a{ch}b", 1, neighbor_keys=ms.NEIGHBOR_KEYS)
+            if e.kind == KIND_PUNCT_NEIGHBOR
+        ]
+        assert any(e.typed == expected and e.intended == ch for e in punct_cands)
+
+    # Digit neighbors across 0-9.
+    for digit in "0123456789":
+        assert DIGIT_NEIGHBOR_MAP[digit]
+        digit_cands = [
+            e for e in extended_candidate_edits(f"v{digit}x", 1, neighbor_keys=ms.NEIGHBOR_KEYS)
+            if e.kind == KIND_DIGIT_NEIGHBOR
+        ]
+        assert {e.typed for e in digit_cands} == set(DIGIT_NEIGHBOR_MAP[digit])
+
+    # Rumelhart & Norman doubling shift: double-letter omission & migration.
+    dbl_omit = [
+        e for e in extended_candidate_edits("letter", 2, neighbor_keys=ms.NEIGHBOR_KEYS)
+        if e.kind == KIND_DOUBLING_SHIFT
+    ]
+    assert ErrorEdit(KIND_DOUBLING_SHIFT, 2, "tte", "te") in dbl_omit
+    dbl_migrate = [
+        e for e in extended_candidate_edits("book", 1, neighbor_keys=ms.NEIGHBOR_KEYS)
+        if e.kind == KIND_DOUBLING_SHIFT
+    ]
+    assert ErrorEdit(KIND_DOUBLING_SHIFT, 1, "ook", "okk") in dbl_migrate
+
+    # Every new candidate is grapheme-safe and never splits combining clusters.
+    assert [
+        e for e in extended_candidate_edits("cafe\u0301 test", 3, neighbor_keys=ms.NEIGHBOR_KEYS)
+        if e.kind in (KIND_SPACE_SWAP, KIND_OMISSION)
+    ] == []
+    assert [
+        e for e in extended_candidate_edits("the e\u0301cole", 3, neighbor_keys=ms.NEIGHBOR_KEYS)
+        if e.kind == KIND_SPACE_OMIT
+    ] == []
+
+
+def test_prefix_preserving_minimal_deletion_across_error_kinds():
+    # Insertion: "t" -> "tr" keeps 't' as ROLE_TEXT and deletes only 'r' (no retype!).
+    ins = ErrorEdit(KIND_INSERTION, 0, "t", "tr")
+    assert minimal_correction_prefix_len(ins) == 1
+    ins_events = delayed_correction_events(ins, "", 250.0)
+    assert replay(ins_events) == "t"
+    assert ins_events[0].role == ms.ROLE_TEXT and ins_events[0].char == "t"
+    assert ins_events[1].role == ms.ROLE_TYPO and ins_events[1].char == "r"
+    assert next(e for e in ins_events if e.op == ms.OP_DELETE).count == 1
+    assert not [e for e in ins_events if e.op == ms.OP_TYPE and e.role == ms.ROLE_CORRECTION]
+
+    # Insertion with spillover "he": deletes 'r' + "he" (3 chars) and retypes "he".
+    ins_spill = delayed_correction_events(ins, "he", 250.0)
+    assert replay(ins_spill) == "the"
+    assert next(e for e in ins_spill if e.op == ms.OP_DELETE).count == 3
+    assert "".join(
+        e.char for e in ins_spill if e.op == ms.OP_TYPE and e.role == ms.ROLE_CORRECTION
+    ) == "he"
+
+    # Lexical slip "their" -> "there" shares "the" (3 chars): deletes only "re" (2 chars).
+    lex = ErrorEdit(KIND_LEXICAL_SLIP, 0, "their", "there")
+    assert minimal_correction_prefix_len(lex) == 3
+    lex_events = delayed_correction_events(lex, "", 300.0)
+    assert replay(lex_events) == "their"
+    assert next(e for e in lex_events if e.op == ms.OP_DELETE).count == 2
+    assert "".join(
+        e.char for e in lex_events if e.op == ms.OP_TYPE and e.role == ms.ROLE_CORRECTION
+    ) == "ir"
+
+    # Prefix clamp: when typed is a strict prefix of intended ("to" for "too"),
+    # prefix_len is clamped to len(typed) - 1 so >= 1 ROLE_TYPO and >= 1 delete emit.
+    short_lex = ErrorEdit(KIND_LEXICAL_SLIP, 0, "too", "to")
+    assert minimal_correction_prefix_len(short_lex) == 1
+    short_events = delayed_correction_events(short_lex, "", 300.0)
+    assert replay(short_events) == "too"
+    assert any(e.op == ms.OP_TYPE and e.role == ms.ROLE_TYPO for e in short_events)
+    assert next(e for e in short_events if e.op == ms.OP_DELETE).count == 1
+
+    # Doubling shift migration "ook" -> "okk" preserves leading 'o' (deletes 2, retypes "ok").
+    dbl = ErrorEdit(KIND_DOUBLING_SHIFT, 1, "ook", "okk")
+    assert minimal_correction_prefix_len(dbl) == 1
+    dbl_events = delayed_correction_events(dbl, "", 250.0)
+    assert replay(dbl_events) == "ook"
+    assert next(e for e in dbl_events if e.op == ms.OP_DELETE).count == 2
+
+
+def test_draft_synonyms_are_symmetric_and_preserve_capitalization():
+    assert len(DRAFT_SYNONYM_GROUPS) >= 120
+    assert len(DRAFT_SYNONYMS) >= 350
+
+    for word, alts in DRAFT_SYNONYMS.items():
+        assert word == word.lower() and word.isascii() and word.isalpha()
+        assert word not in alts
+        for alt in alts:
+            assert alt in DRAFT_SYNONYMS
+            assert word in DRAFT_SYNONYMS[alt]
+
+    rng = random.Random(7)
+    lower_alt = draft_synonym_for("important", rng)
+    assert lower_alt is not None and lower_alt.islower() and lower_alt != "important"
+
+    title_alt = draft_synonym_for("Important", random.Random(7))
+    assert title_alt is not None and title_alt[0].isupper() and title_alt[1:].islower()
+
+    upper_alt = draft_synonym_for("IMPORTANT", random.Random(7))
+    assert upper_alt is not None and upper_alt.isupper()
+
+    assert draft_synonym_for("zzznonexistentword", rng) is None
+    assert draft_synonym_for("", rng) is None

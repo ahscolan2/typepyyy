@@ -253,3 +253,87 @@ def test_same_finger_rollover_rate_detects_non_adjacent_and_thumb_overlaps():
 def test_unused_interval_helper_is_removed():
     assert not hasattr(benchmark, "interval")
 
+
+def test_benchmark_stdout_and_json_include_forensic_telemetry(capsys):
+    rc = benchmark.main(
+        ["--seeds", "2", "--repeat", "2", "--typo-model", "rich", "--skip-tracking"]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Forensic Realism Telemetry" in out
+    assert "Verbatim revision rate" in out
+    assert "P-burst word-length shape" in out
+    assert "Pause-location hierarchy" in out
+    assert "DFA-1 alpha" in out
+
+    rc_json = benchmark.main(
+        ["--seeds", "2", "--repeat", "2", "--typo-model", "rich", "--skip-tracking", "--json"]
+    )
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert json.dumps(payload, allow_nan=False)
+    _assert_all_numbers_finite(payload)
+
+    forensic = payload["achieved"]["forensic"]
+    expected_keys = {
+        "dfa_alpha",
+        "lag20_acf",
+        "lag50_acf",
+        "flight_cliff_ratio_40ms",
+        "same_hand_diff_finger_rollover_rate",
+        "verbatim_revision_rate",
+        "pause_hierarchy_medians_ms",
+        "pause_pct_over_2s",
+        "p_burst_cv",
+        "p_burst_skew",
+        "split_half_key_dwell_r",
+        "post_error_slowing_ms",
+        "lexical_onset_contrast_ms",
+        "autorepeat_delay_valid",
+        "shift_side_consistency",
+        "shift_lead_skew",
+    }
+    assert expected_keys <= set(forensic.keys())
+    assert set(forensic["pause_hierarchy_medians_ms"].keys()) == {
+        "within_word", "between_word", "clause", "sentence", "paragraph",
+    }
+    assert set(forensic["pause_pct_over_2s"].keys()) == {
+        "between_word", "clause", "sentence", "paragraph",
+    }
+
+
+def test_measure_forensic_realism_and_flat_record_realism_contract():
+    from typepyyy import pipeline
+
+    text = f"{benchmark.PROSE}\n\n{benchmark.PROSE}"
+    rec = pipeline.generate(text, profile="average", typo_model="rich", seed=7)
+    flat = benchmark.measure_record_realism(rec)
+    assert all(isinstance(v, float) and math.isfinite(v) for v in flat.values())
+    for key in (
+        "dfa_alpha",
+        "lag20_acf",
+        "lag50_acf",
+        "flight_cliff_ratio_40ms",
+        "same_hand_diff_finger_rollover_rate",
+        "verbatim_revision_rate",
+        "p_burst_cv",
+        "p_burst_skew",
+        "split_half_key_dwell_r",
+        "post_error_slowing_ms",
+        "lexical_onset_contrast_ms",
+        "autorepeat_delay_valid",
+        "shift_side_consistency",
+        "shift_lead_skew",
+    ):
+        assert key in flat
+
+    nested = benchmark.measure_forensic_realism(rec)
+    assert isinstance(nested["autorepeat_delay_valid"], bool)
+    assert isinstance(nested["pause_hierarchy_medians_ms"], dict)
+    assert isinstance(nested["pause_pct_over_2s"], dict)
+    # Empty record degrades cleanly without raising.
+    empty_forensic = benchmark.measure_forensic_realism({"keystrokes": []})
+    assert empty_forensic["dfa_alpha"] == 0.0
+    assert empty_forensic["verbatim_revision_rate"] == 0.0
+    assert empty_forensic["autorepeat_delay_valid"] is True
+

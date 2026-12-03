@@ -22,7 +22,9 @@ from itertools import pairwise
 import json
 import math
 import sys
+from typing import Any
 
+from typepyyy import emit_common
 from typepyyy import macro_scripter as ms
 from typepyyy import pipeline
 from typepyyy import timing_engine as te
@@ -180,10 +182,727 @@ def _event_finger(event: dict) -> int:
     return te.finger_of(char)
 
 
+def _event_hand(char: str) -> str:
+    """Return hand classification matching TimingEngine._hand()."""
+    if not isinstance(char, str) or len(char) != 1:
+        return "unknown"
+    key = te._base_key_of(char)
+    if key == " ":
+        return "thumb"
+    if key == "\t":
+        return "left"
+    if key in ("\n", "\r", te.BACKSPACE):
+        return "right"
+    if key in te.LEFT_HAND_KEYS:
+        return "left"
+    if key in te.RIGHT_HAND_KEYS:
+        return "right"
+    return "unknown"
+
+
 def _round_finite(value: float, digits: int = 4) -> float:
     if not math.isfinite(value):
         return 0.0
     return round(float(value), digits) + 0.0
+
+
+# --- Forensic Realism Metric Calculators (12 metrics) ------------------------
+
+
+def dfa_alpha(values: Sequence[float]) -> float:
+    """DFA-1 scaling exponent on log(values) over box sizes n in [8, min(256, N/4)]."""
+    logs = [math.log(v) for v in values if math.isfinite(v) and v > 0.0]
+    n_pts = len(logs)
+    max_box = min(256, n_pts // 4)
+    if max_box < 8:
+        return 0.0
+
+    mu = math.fsum(logs) / n_pts
+    profile: list[float] = []
+    acc = 0.0
+    for val in logs:
+        acc += val - mu
+        profile.append(acc)
+
+    lo_l = math.log(8.0)
+    hi_l = math.log(float(max_box))
+    boxes = sorted(
+        {
+            max(8, min(max_box, round(math.exp(lo_l + (hi_l - lo_l) * i / 13.0))))
+            for i in range(14)
+        }
+    )
+    if len(boxes) < 2:
+        return 0.0
+
+    log_n: list[float] = []
+    log_f: list[float] = []
+    for box in boxes:
+        n_seg = n_pts // box
+        if n_seg < 1:
+            continue
+        t_bar = 0.5 * (box - 1)
+        s_tt = box * (box * box - 1) / 12.0
+        if s_tt <= 0.0:
+            continue
+
+        starts = [idx * box for idx in range(n_seg)]
+        rem = n_pts % box
+        if rem > 0:
+            starts.extend(n_pts - (idx + 1) * box for idx in range(n_seg))
+
+        seg_vars: list[float] = []
+        for start in starts:
+            seg = profile[start:start + box]
+            y_bar = math.fsum(seg) / box
+            s_ty = math.fsum(
+                (t - t_bar) * (val - y_bar) for t, val in enumerate(seg)
+            )
+            slope = s_ty / s_tt
+            intercept = y_bar - slope * t_bar
+            mse = (
+                math.fsum(
+                    (val - (intercept + slope * t)) ** 2
+                    for t, val in enumerate(seg)
+                )
+                / box
+            )
+            seg_vars.append(max(0.0, mse))
+
+        fluct = math.sqrt(math.fsum(seg_vars) / len(seg_vars)) if seg_vars else 0.0
+        if fluct > 0.0 and math.isfinite(fluct):
+            log_n.append(math.log(float(box)))
+            log_f.append(math.log(fluct))
+
+    if len(log_n) < 2:
+        return 0.0
+    mx = math.fsum(log_n) / len(log_n)
+    my = math.fsum(log_f) / len(log_f)
+    vx = math.fsum((x - mx) ** 2 for x in log_n)
+    if vx <= 0.0:
+        return 0.0
+    cov = math.fsum((x - mx) * (y - my) for x, y in zip(log_n, log_f, strict=True))
+    return float(cov / vx)
+
+
+def _flight_cliff_counts(events: Sequence[dict]) -> tuple[int, int]:
+    """Counts of cross-hand motor flights in (15, 40] ms vs (40, 65] ms."""
+    in_lo = 0
+    in_hi = 0
+    for prev, curr in pairwise(events):
+        if prev.get("kind") != pipeline.KIND_KEY or curr.get("kind") != pipeline.KIND_KEY:
+            continue
+        motor = float(curr.get("motor_iki_ms", 0.0))
+        iki = float(curr.get("iki_ms", 0.0))
+        flight = float(curr.get("flight_ms", 0.0))
+        if not (math.isfinite(motor) and math.isfinite(iki) and math.isfinite(flight)):
+            continue
+        if motor <= 0.0 or (iki - motor) >= 1.0:
+            continue
+        p_hand = _event_hand(prev.get("char", ""))
+        c_hand = _event_hand(curr.get("char", ""))
+        if "unknown" in (p_hand, c_hand) or p_hand == c_hand:
+            continue
+        if 15.0 < flight <= 40.0:
+            in_lo += 1
+        elif 40.0 < flight <= 65.0:
+            in_hi += 1
+    return in_lo, in_hi
+
+
+def flight_cliff_ratio_40ms(events: Sequence[dict]) -> float:
+    """Opposite-hand flight density in (15, 40] ms divided by (40, 65] ms."""
+    in_lo, in_hi = _flight_cliff_counts(events)
+    return float(in_lo / in_hi) if in_hi > 0 else 0.0
+
+
+def _shdf_rollover_counts(events: Sequence[dict]) -> tuple[int, int]:
+    """Count (rollovers, transitions) on same-hand different-finger motor pairs."""
+    rollovers = 0
+    transitions = 0
+    for prev, curr in pairwise(events):
+        if prev.get("kind") != pipeline.KIND_KEY or curr.get("kind") != pipeline.KIND_KEY:
+            continue
+        motor = float(curr.get("motor_iki_ms", 0.0))
+        flight = float(curr.get("flight_ms", 0.0))
+        if not (math.isfinite(motor) and math.isfinite(flight)) or motor <= 0.0:
+            continue
+        p_ch = prev.get("char", "")
+        c_ch = curr.get("char", "")
+        p_hand = _event_hand(p_ch)
+        c_hand = _event_hand(c_ch)
+        if p_hand not in ("left", "right") or p_hand != c_hand:
+            continue
+        pf = te.finger_of(p_ch)
+        cf = te.finger_of(c_ch)
+        if pf == 0 or cf == 0 or pf == cf:
+            continue
+        transitions += 1
+        if round(flight, 3) < 0.0:
+            rollovers += 1
+    return rollovers, transitions
+
+
+def same_hand_diff_finger_rollover_rate(events: Sequence[dict]) -> float:
+    """Rollover fraction on same-hand different-finger transitions."""
+    rollovers, transitions = _shdf_rollover_counts(events)
+    return float(rollovers / transitions) if transitions > 0 else 0.0
+
+
+def _revision_verbatim_counts(
+    events: Sequence[dict], *, min_chars: int = 6
+) -> tuple[int, int]:
+    """Count `(verbatim, total)` multi-char (`>= min_chars`) delete->retype spans."""
+    buf: list[str] = []
+    verbatim = 0
+    total = 0
+    i = 0
+    n = len(events)
+    while i < n:
+        ev = events[i]
+        if ev.get("kind") == pipeline.KIND_BACKSPACE:
+            j = i
+            while j < n and events[j].get("kind") == pipeline.KIND_BACKSPACE:
+                j += 1
+            dlen = j - i
+            actual = min(dlen, len(buf))
+            deleted = "".join(buf[-actual:]) if actual else ""
+            if actual:
+                del buf[-actual:]
+            if actual >= min_chars:
+                total += 1
+                # Compare deleted span against the net text produced right after
+                # the deletion (allowing brief 1-4 char local typo repairs).
+                added: list[str] = []
+                k = j
+                while k < n and len(added) < actual:
+                    nxt = events[k]
+                    if nxt.get("kind") == pipeline.KIND_BACKSPACE:
+                        if nxt.get("role") == ms.ROLE_REVISION_DELETE:
+                            break
+                        bs_run = 0
+                        while (
+                            k + bs_run < n
+                            and events[k + bs_run].get("kind") == pipeline.KIND_BACKSPACE
+                        ):
+                            bs_run += 1
+                        if bs_run >= min_chars or bs_run > len(added):
+                            break
+                        del added[-bs_run:]
+                        k += bs_run
+                        continue
+                    ch = nxt.get("char")
+                    if isinstance(ch, str):
+                        added.append(ch)
+                    k += 1
+                if "".join(added) == deleted:
+                    verbatim += 1
+            i = j
+        else:
+            ch = ev.get("char")
+            if isinstance(ch, str):
+                buf.append(ch)
+            i += 1
+    return verbatim, total
+
+
+def verbatim_revision_rate(events: Sequence[dict], *, min_chars: int = 6) -> float:
+    """Fraction of `>= min_chars` delete->retype spans where deleted == retyped."""
+    verbatim, total = _revision_verbatim_counts(events, min_chars=min_chars)
+    return float(verbatim / total) if total > 0 else 0.0
+
+
+def _collect_pause_hierarchy_samples(
+    events: Sequence[dict],
+) -> dict[str, list[float]]:
+    """Collect boundary latency samples (ms) by syntactic location."""
+    buckets: dict[str, list[float]] = {
+        "within_word": [],
+        "between_word": [],
+        "clause": [],
+        "sentence": [],
+        "paragraph": [],
+    }
+    buf: list[str] = []
+    n = len(events)
+    i = 0
+    while i < n:
+        ev = events[i]
+        kind = ev.get("kind")
+        if kind == pipeline.KIND_BACKSPACE:
+            if buf:
+                buf.pop()
+            i += 1
+            continue
+        ch = ev.get("char")
+        if not isinstance(ch, str) or len(ch) != 1:
+            i += 1
+            continue
+
+        # Detect whitespace runs bridging two clean forward text characters.
+        if ch.isspace():
+            ws_start = i
+            ws_chars: list[str] = []
+            ws_has_gap = False
+            while (
+                i < n
+                and events[i].get("kind") == pipeline.KIND_KEY
+                and isinstance(events[i].get("char"), str)
+                and events[i]["char"].isspace()
+            ):
+                w_ev = events[i]
+                w_motor = float(w_ev.get("motor_iki_ms", 0.0))
+                if not math.isfinite(w_motor) or (i > 0 and w_motor == 0.0):
+                    ws_has_gap = True
+                ws_chars.append(w_ev["char"])
+                buf.append(w_ev["char"])
+                i += 1
+
+            ws_str = "".join(ws_chars)
+            if (
+                not ws_has_gap
+                and ws_start > 0
+                and i < n
+                and events[ws_start - 1].get("kind") == pipeline.KIND_KEY
+                and events[ws_start - 1].get("role")
+                in (ms.ROLE_TEXT, ms.ROLE_CORRECTION, ms.ROLE_REVISION_RETYPE)
+                and events[ws_start].get("role") == ms.ROLE_TEXT
+                and events[i].get("kind") == pipeline.KIND_KEY
+                and events[i].get("role") == ms.ROLE_TEXT
+            ):
+                next_motor = float(events[i].get("motor_iki_ms", 0.0))
+                next_iki = float(events[i].get("iki_ms", 0.0))
+                ws_iki = float(events[ws_start].get("iki_ms", 0.0))
+                if (
+                    math.isfinite(next_motor)
+                    and next_motor > 0.0
+                    and math.isfinite(next_iki)
+                    and math.isfinite(ws_iki)
+                ):
+                    norm_ws = ws_str.replace("\r\n", "\n").replace("\r", "\n")
+                    if "\n\n" in norm_ws or "\u2029" in norm_ws:
+                        buckets["paragraph"].append(next_iki)
+                    elif ws_str == " ":
+                        pre_text = "".join(buf[:-len(ws_chars)])
+                        parts = pre_text.rsplit(None, 1)
+                        prev_word = parts[-1] if parts else ""
+                        ctx = ms.MacroScripter._context_after(prev_word)
+                        boundary_iki = max(ws_iki, next_iki)
+                        if ctx == "sentence":
+                            buckets["sentence"].append(boundary_iki)
+                        elif ctx == "clause":
+                            buckets["clause"].append(boundary_iki)
+                        else:
+                            buckets["between_word"].append(boundary_iki)
+            continue
+
+        # Within-word clean forward letter-to-letter transition.
+        if (
+            i > 0
+            and ev.get("role") == ms.ROLE_TEXT
+            and events[i - 1].get("kind") == pipeline.KIND_KEY
+            and events[i - 1].get("role") == ms.ROLE_TEXT
+            and isinstance(events[i - 1].get("char"), str)
+            and events[i - 1]["char"].isalpha()
+            and ch.isalpha()
+        ):
+            motor = float(ev.get("motor_iki_ms", 0.0))
+            iki = float(ev.get("iki_ms", 0.0))
+            if math.isfinite(motor) and motor > 0.0 and math.isfinite(iki):
+                buckets["within_word"].append(iki)
+
+        buf.append(ch)
+        i += 1
+    return buckets
+
+
+def _summarize_pause_buckets(
+    buckets: dict[str, list[float]],
+) -> dict[str, dict[str, float]]:
+    medians: dict[str, float] = {}
+    pct_over_2s: dict[str, float] = {}
+    for key in ("within_word", "between_word", "clause", "sentence", "paragraph"):
+        vals = buckets.get(key, [])
+        medians[key] = _round_finite(_quantile(sorted(vals), 0.5), 3) if vals else 0.0
+        if key != "within_word":
+            pct_over_2s[key] = (
+                _round_finite(
+                    100.0 * sum(1 for v in vals if v >= 2000.0) / len(vals), 2
+                )
+                if vals
+                else 0.0
+            )
+    return {"medians_ms": medians, "pct_over_2s": pct_over_2s}
+
+
+def measure_pause_hierarchy(events: Sequence[dict]) -> dict[str, dict[str, float]]:
+    """Compute boundary median latencies (ms) and `% >= 2000 ms` by location."""
+    return _summarize_pause_buckets(_collect_pause_hierarchy_samples(events))
+
+
+def _extract_p_burst_word_lengths(events: Sequence[dict]) -> list[int]:
+    """Extract word lengths of pause-terminated cognitive P-bursts."""
+    bursts: list[int] = []
+    words = 0
+    in_word = False
+    for idx, ev in enumerate(events):
+        kind = ev.get("kind")
+        role = ev.get("role")
+        if kind == pipeline.KIND_BACKSPACE:
+            if role == ms.ROLE_REVISION_DELETE:
+                # Revision terminates an R-burst rather than a P-burst.
+                words = 0
+                in_word = False
+            continue
+        if role in (ms.ROLE_TYPO, ms.ROLE_CORRECTION):
+            continue
+        ch = ev.get("char")
+        if not isinstance(ch, str) or len(ch) != 1:
+            continue
+
+        iki = float(ev.get("iki_ms", 0.0))
+        motor = float(ev.get("motor_iki_ms", 0.0))
+        silence = (
+            (iki - motor)
+            if math.isfinite(iki) and math.isfinite(motor) and motor > 0.0
+            else 0.0
+        )
+        is_gap = idx > 0 and math.isfinite(iki) and iki > 0.0 and motor == 0.0
+        is_thinking_pause = (
+            idx > 0
+            and role == ms.ROLE_TEXT
+            and (silence >= 350.0 or iki >= 2000.0 or is_gap)
+        )
+        if is_thinking_pause and words > 0:
+            bursts.append(words)
+            words = 0
+            in_word = False
+
+        if ch.isspace():
+            in_word = False
+        elif not in_word:
+            words += 1
+            in_word = True
+
+    if words > 0:
+        bursts.append(words)
+    return bursts
+
+
+def measure_p_burst_shape(events: Sequence[dict]) -> tuple[float, float]:
+    """Return `(p_burst_cv, p_burst_skew)` of P-burst word lengths."""
+    lengths = [float(x) for x in _extract_p_burst_word_lengths(events)]
+    if len(lengths) < 3:
+        return 0.0, 0.0
+    m = _mean(lengths)
+    if m <= 0.0:
+        return 0.0, 0.0
+    return float(_std(lengths) / m), _skewness(lengths)
+
+
+def split_half_key_dwell_r(
+    events: Sequence[dict], *, min_per_half: int = 5
+) -> float:
+    """Pearson r of per-letter mean dwell between 1st and 2nd half of document."""
+    alpha_events = [
+        (ev["char"].lower(), float(ev["dwell_ms"]))
+        for ev in events
+        if (
+            ev.get("kind") == pipeline.KIND_KEY
+            and isinstance(ev.get("char"), str)
+            and len(ev["char"]) == 1
+            and ev["char"].isalpha()
+            and math.isfinite(ev.get("dwell_ms", float("nan")))
+        )
+    ]
+    mid = len(alpha_events) // 2
+    if mid < min_per_half:
+        return 0.0
+    first_half: dict[str, list[float]] = {}
+    second_half: dict[str, list[float]] = {}
+    for ch, dwell in alpha_events[:mid]:
+        first_half.setdefault(ch, []).append(dwell)
+    for ch, dwell in alpha_events[mid:]:
+        second_half.setdefault(ch, []).append(dwell)
+
+    common = sorted(
+        ch
+        for ch in first_half
+        if len(first_half[ch]) >= min_per_half
+        and len(second_half.get(ch, ())) >= min_per_half
+    )
+    if len(common) < 3:
+        return 0.0
+    xs = [_mean(first_half[ch]) for ch in common]
+    ys = [_mean(second_half[ch]) for ch in common]
+    return _pearson_correlation(xs, ys)
+
+
+def _post_error_samples(events: Sequence[dict]) -> tuple[list[float], list[float]]:
+    """Collect `(correction_char_1_to_3_motor_ikis, baseline_motor_ikis)`."""
+    corr_ikis: list[float] = []
+    base_ikis: list[float] = []
+    corr_run_pos = 0
+    prev_kind = ""
+    prev_role = ""
+    for ev in events:
+        kind = ev.get("kind", "")
+        role = ev.get("role", "")
+        motor = float(ev.get("motor_iki_ms", 0.0))
+        valid_motor = math.isfinite(motor) and motor > 0.0
+        if kind == pipeline.KIND_KEY and role == ms.ROLE_CORRECTION:
+            corr_run_pos += 1
+            if corr_run_pos <= 3 and valid_motor:
+                corr_ikis.append(motor)
+        else:
+            corr_run_pos = 0
+            if (
+                kind == pipeline.KIND_KEY
+                and role == ms.ROLE_TEXT
+                and prev_kind == pipeline.KIND_KEY
+                and prev_role == ms.ROLE_TEXT
+                and valid_motor
+            ):
+                base_ikis.append(motor)
+        prev_kind = kind
+        prev_role = role
+    return corr_ikis, base_ikis
+
+
+def post_error_slowing_ms(events: Sequence[dict]) -> float:
+    """`mean(motor_iki on correction chars 1..3) - mean(baseline motor_iki)`."""
+    corr_ikis, base_ikis = _post_error_samples(events)
+    if not corr_ikis or not base_ikis:
+        return 0.0
+    return float(_mean(corr_ikis) - _mean(base_ikis))
+
+
+def _lexical_onset_samples(events: Sequence[dict]) -> tuple[list[float], list[float]]:
+    """Collect `(content_word_onset_ikis, function_word_onset_ikis)` (ms)."""
+    content_ikis: list[float] = []
+    function_ikis: list[float] = []
+    n = len(events)
+    prev_non_space = ""
+    after_plain_space = False
+    for i, ev in enumerate(events):
+        kind = ev.get("kind")
+        if kind == pipeline.KIND_BACKSPACE:
+            after_plain_space = False
+            prev_non_space = ""
+            continue
+        ch = ev.get("char")
+        if not isinstance(ch, str) or len(ch) != 1:
+            after_plain_space = False
+            continue
+        if ch == " ":
+            after_plain_space = (
+                ev.get("role") == ms.ROLE_TEXT
+                and prev_non_space not in (".", "!", "?", ",", ";", ":", "")
+                and prev_non_space.isalpha()
+            )
+            continue
+        if ch.isspace():
+            after_plain_space = False
+            prev_non_space = ""
+            continue
+
+        if (
+            after_plain_space
+            and ev.get("role") == ms.ROLE_TEXT
+            and ch.isalpha()
+        ):
+            motor = float(ev.get("motor_iki_ms", 0.0))
+            iki = float(ev.get("iki_ms", 0.0))
+            if (
+                math.isfinite(motor)
+                and motor > 0.0
+                and math.isfinite(iki)
+                and 0.0 < iki < 2000.0
+            ):
+                # Look ahead over contiguous forward letters to identify the word.
+                letters = [ch]
+                j = i + 1
+                while (
+                    j < n
+                    and events[j].get("kind") == pipeline.KIND_KEY
+                    and events[j].get("role") == ms.ROLE_TEXT
+                    and isinstance(events[j].get("char"), str)
+                    and (
+                        events[j]["char"].isalpha()
+                        or events[j]["char"] in ("'", "\u2019")
+                    )
+                ):
+                    letters.append(events[j]["char"])
+                    j += 1
+                word = "".join(letters).lower().replace("\u2019", "'")
+                if word in ms.FUNCTION_WORDS:
+                    function_ikis.append(iki)
+                elif len(word) >= 4 and word.isalpha():
+                    content_ikis.append(iki)
+
+        after_plain_space = False
+        prev_non_space = ch
+    return content_ikis, function_ikis
+
+
+def lexical_onset_contrast_ms(events: Sequence[dict]) -> float:
+    """`mean(IKI_content_word_onset) - mean(IKI_function_word_onset)` (ms)."""
+    content_ikis, function_ikis = _lexical_onset_samples(events)
+    if not content_ikis or not function_ikis:
+        return 0.0
+    return float(_mean(content_ikis) - _mean(function_ikis))
+
+
+def autorepeat_delay_valid(events: Sequence[dict]) -> bool:
+    """True if every backspace run entering < 45 ms repeat cadence had >= 250 ms delay."""
+    n = len(events)
+    i = 0
+    while i < n:
+        if events[i].get("kind") != pipeline.KIND_BACKSPACE:
+            i += 1
+            continue
+        j = i
+        while j < n and events[j].get("kind") == pipeline.KIND_BACKSPACE:
+            j += 1
+        run = events[i:j]
+        for k in range(1, len(run)):
+            motor = float(run[k].get("motor_iki_ms", 0.0))
+            if math.isfinite(motor) and 0.0 < motor < 45.0:
+                had_delay = any(
+                    math.isfinite(float(run[m].get("iki_ms", 0.0)))
+                    and float(run[m].get("iki_ms", 0.0)) >= 250.0
+                    for m in range(1, k + 1)
+                )
+                if not had_delay:
+                    return False
+                break
+        i = j
+    return True
+
+
+def _collect_shift_samples(
+    record: dict,
+) -> tuple[list[str], list[str], list[float]]:
+    """Extract `(left_key_shift_sides, right_key_shift_sides, shift_leads_ms)`."""
+    left_sides: list[str] = []
+    right_sides: list[str] = []
+    leads_ms: list[float] = []
+    keystrokes = record.get("keystrokes")
+    if not isinstance(keystrokes, list) or not keystrokes:
+        return left_sides, right_sides, leads_ms
+    try:
+        timeline = list(
+            emit_common.iter_execution_timeline(
+                record, speed=1.0, realistic_shift=True
+            )
+        )
+    except ValueError:
+        return left_sides, right_sides, leads_ms
+
+    active_shift_t: float | None = None
+    active_shift_side: str = ""
+    waiting_first_key = False
+    for offset_s, ev_type, payload in timeline:
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("kind") == "modifier" and payload.get("modifier") == "shift":
+            if ev_type == "down":
+                active_shift_t = offset_s * 1000.0
+                active_shift_side = str(payload.get("side", "left"))
+                waiting_first_key = True
+            elif ev_type == "up":
+                active_shift_t = None
+                waiting_first_key = False
+        elif ev_type == "down" and payload.get("kind") == "key" and waiting_first_key:
+            ch = payload.get("char", "")
+            if isinstance(ch, str) and len(ch) == 1 and emit_common._needs_shift(payload):
+                if active_shift_t is not None:
+                    lead = offset_s * 1000.0 - active_shift_t
+                    if math.isfinite(lead) and lead >= 0.0:
+                        leads_ms.append(lead)
+                base = emit_common.physical_key(ch)
+                if base in emit_common._LEFT_HAND_BASE:
+                    left_sides.append(active_shift_side)
+                elif base in emit_common._RIGHT_HAND_BASE:
+                    right_sides.append(active_shift_side)
+                waiting_first_key = False
+    return left_sides, right_sides, leads_ms
+
+
+def _shift_consistency_from_sides(
+    left_sides: Sequence[str], right_sides: Sequence[str]
+) -> float:
+    total = len(left_sides) + len(right_sides)
+    if total == 0:
+        return 0.0
+    aligned = 0
+    for bucket in (left_sides, right_sides):
+        if bucket:
+            n_left = sum(1 for s in bucket if s == "left")
+            n_right = len(bucket) - n_left
+            aligned += max(n_left, n_right)
+    return float(aligned / total)
+
+
+def measure_shift_kinematics(record: dict) -> tuple[float, float]:
+    """Return `(shift_side_consistency, shift_lead_skew)` via iter_execution_timeline()."""
+    left_sides, right_sides, leads_ms = _collect_shift_samples(record)
+    return _shift_consistency_from_sides(left_sides, right_sides), _skewness(leads_ms)
+
+
+def _prose_motor_segments(events: Sequence[dict]) -> list[list[float]]:
+    """Split prose character-to-character motor IKIs into continuous segments."""
+    segments: list[list[float]] = []
+    current: list[float] = []
+    for prev, curr in pairwise(events):
+        motor = float(curr.get("motor_iki_ms", 0.0))
+        if (
+            prev.get("kind") == pipeline.KIND_KEY
+            and curr.get("kind") == pipeline.KIND_KEY
+            and math.isfinite(motor)
+            and motor > 0.0
+        ):
+            current.append(motor)
+        elif current:
+            segments.append(current)
+            current = []
+    if current:
+        segments.append(current)
+    return segments
+
+
+def measure_forensic_realism(record: dict) -> dict[str, Any]:
+    """Compute all 12 forensic realism metrics for a single generated record."""
+    events = record.get("keystrokes", [])
+    prose_segments = _prose_motor_segments(events)
+    prose_motor = [v for seg in prose_segments for v in seg]
+
+    pause_hier = measure_pause_hierarchy(events)
+    p_burst_cv, p_burst_skew = measure_p_burst_shape(events)
+    shift_cons, shift_skew = measure_shift_kinematics(record)
+
+    return {
+        "dfa_alpha": _round_finite(dfa_alpha(prose_motor), 4),
+        "lag20_acf": _round_finite(lag_autocorrelation_segments(prose_segments, 20), 4),
+        "lag50_acf": _round_finite(lag_autocorrelation_segments(prose_segments, 50), 4),
+        "flight_cliff_ratio_40ms": _round_finite(flight_cliff_ratio_40ms(events), 4),
+        "same_hand_diff_finger_rollover_rate": _round_finite(
+            same_hand_diff_finger_rollover_rate(events), 4
+        ),
+        "verbatim_revision_rate": _round_finite(verbatim_revision_rate(events), 4),
+        "pause_hierarchy_medians_ms": pause_hier["medians_ms"],
+        "pause_pct_over_2s": pause_hier["pct_over_2s"],
+        "p_burst_cv": _round_finite(p_burst_cv, 4),
+        "p_burst_skew": _round_finite(p_burst_skew, 4),
+        "split_half_key_dwell_r": _round_finite(split_half_key_dwell_r(events), 4),
+        "post_error_slowing_ms": _round_finite(post_error_slowing_ms(events), 3),
+        "lexical_onset_contrast_ms": _round_finite(
+            lexical_onset_contrast_ms(events), 3
+        ),
+        "autorepeat_delay_valid": bool(autorepeat_delay_valid(events)),
+        "shift_side_consistency": _round_finite(shift_cons, 4),
+        "shift_lead_skew": _round_finite(shift_skew, 4),
+    }
 
 
 def keystroke_wpm(text: str, profile: str, seed: int) -> float:
@@ -207,7 +926,7 @@ def keystroke_wpm(text: str, profile: str, seed: int) -> float:
 
 
 def measure_record_realism(record: dict) -> dict[str, float]:
-    """Compute per-record statistical realism diagnostics as finite floats."""
+    """Compute per-record statistical and forensic realism diagnostics as finite floats."""
     stats = record["statistics"]
     events = record["keystrokes"]
 
@@ -284,6 +1003,10 @@ def measure_record_realism(record: dict) -> dict[str, float]:
     mean_motor = _mean(prose_motor)
     motor_cv = _std(prose_motor) / mean_motor if mean_motor > 0.0 else 0.0
 
+    forensic = measure_forensic_realism(record)
+    p_meds = forensic["pause_hierarchy_medians_ms"]
+    p_2s = forensic["pause_pct_over_2s"]
+
     return {
         "wpm_active": _round_finite(float(stats["wpm_active"])),
         "mean_dwell_ms": _round_finite(float(stats["mean_dwell_ms"])),
@@ -300,6 +1023,9 @@ def measure_record_realism(record: dict) -> dict[str, float]:
         "lag1_autocorrelation": _round_finite(float(stats["lag1_autocorrelation"])),
         "lag2_autocorrelation": lag_autocorrelation_segments(prose_segments, 2),
         "lag5_autocorrelation": lag_autocorrelation_segments(prose_segments, 5),
+        "lag20_acf": forensic["lag20_acf"],
+        "lag50_acf": forensic["lag50_acf"],
+        "dfa_alpha": forensic["dfa_alpha"],
         "dwell_iki_correlation": _pearson_correlation(dwell_pairs_d, dwell_pairs_m),
         "rollover_rate": _round_finite(float(stats["rollover_rate"])),
         "deletion_ratio": _round_finite(float(stats["deletion_ratio"])),
@@ -309,7 +1035,43 @@ def measure_record_realism(record: dict) -> dict[str, float]:
             if same_finger_transitions
             else 0.0
         ),
+        "flight_cliff_ratio_40ms": forensic["flight_cliff_ratio_40ms"],
+        "same_hand_diff_finger_rollover_rate": forensic[
+            "same_hand_diff_finger_rollover_rate"
+        ],
+        "verbatim_revision_rate": forensic["verbatim_revision_rate"],
+        "pause_median_between_word_ms": p_meds["between_word"],
+        "pause_median_clause_ms": p_meds["clause"],
+        "pause_median_sentence_ms": p_meds["sentence"],
+        "pause_median_paragraph_ms": p_meds["paragraph"],
+        "pause_pct_over_2s_between_word": p_2s["between_word"],
+        "pause_pct_over_2s_clause": p_2s["clause"],
+        "pause_pct_over_2s_sentence": p_2s["sentence"],
+        "pause_pct_over_2s_paragraph": p_2s["paragraph"],
+        "p_burst_cv": forensic["p_burst_cv"],
+        "p_burst_skew": forensic["p_burst_skew"],
+        "split_half_key_dwell_r": forensic["split_half_key_dwell_r"],
+        "post_error_slowing_ms": forensic["post_error_slowing_ms"],
+        "lexical_onset_contrast_ms": forensic["lexical_onset_contrast_ms"],
+        "autorepeat_delay_valid": 1.0 if forensic["autorepeat_delay_valid"] else 0.0,
+        "shift_side_consistency": forensic["shift_side_consistency"],
+        "shift_lead_skew": forensic["shift_lead_skew"],
     }
+
+
+def _pause_hierarchy_is_monotonic(
+    medians: dict[str, float], *, has_paragraphs: bool
+) -> bool:
+    """True if observed pause medians follow between_word < clause < sentence (< paragraph)."""
+    bw = medians.get("between_word", 0.0)
+    cl = medians.get("clause", 0.0)
+    se = medians.get("sentence", 0.0)
+    pa = medians.get("paragraph", 0.0)
+    if not (bw > 0.0 and cl > bw and se > cl):
+        return False
+    if has_paragraphs and pa > 0.0:
+        return pa > se
+    return True
 
 
 def collect_achieved(
@@ -318,7 +1080,7 @@ def collect_achieved(
     *,
     typo_model: str = ms.TYPO_MODEL_DEFAULT,
 ) -> dict:
-    """Collect 5-profile benchmark statistics and realism diagnostics."""
+    """Collect 5-profile benchmark statistics and forensic realism diagnostics."""
     if not text:
         raise ValueError("benchmark text must not be empty")
     if isinstance(seeds, bool) or not isinstance(seeds, int) or seeds < 1:
@@ -341,6 +1103,9 @@ def collect_achieved(
         "lag1_autocorrelation",
         "lag2_autocorrelation",
         "lag5_autocorrelation",
+        "lag20_acf",
+        "lag50_acf",
+        "dfa_alpha",
         "dwell_iki_correlation",
         "rollover_rate",
         "deletion_ratio",
@@ -359,15 +1124,77 @@ def collect_achieved(
     profiles_summary: dict[str, dict] = {}
     for profile in te.PROFILE_NAMES:
         rows: dict[str, list[float]] = {name: [] for name in metric_names}
+        # Pooled forensic accumulators per profile so ratios, medians, and
+        # burst shapes are unbiased across seeds.
+        pooled_cliff_lo = 0
+        pooled_cliff_hi = 0
+        pooled_shdf_ro = 0
+        pooled_shdf_tr = 0
+        pooled_rev_verb = 0
+        pooled_rev_tot = 0
+        pooled_p_bursts: list[float] = []
+        pooled_pause_buckets: dict[str, list[float]] = {
+            "within_word": [],
+            "between_word": [],
+            "clause": [],
+            "sentence": [],
+            "paragraph": [],
+        }
+        pooled_dwell_r: list[float] = []
+        pooled_corr_ikis: list[float] = []
+        pooled_base_ikis: list[float] = []
+        pooled_content_ikis: list[float] = []
+        pooled_func_ikis: list[float] = []
+        pooled_autorepeat_valid = True
+        pooled_shift_cons: list[float] = []
+        pooled_shift_leads: list[float] = []
+
         for seed in range(seeds):
             record = pipeline.generate(
                 text, profile=profile, seed=seed, typo_model=typo_model
             )
+            events = record["keystrokes"]
             diag = measure_record_realism(record)
             rows["keystroke_wpm"].append(keystroke_wpm(text, profile, seed))
             for name in metric_names:
                 if name != "keystroke_wpm":
                     rows[name].append(diag[name])
+
+            lo_c, hi_c = _flight_cliff_counts(events)
+            pooled_cliff_lo += lo_c
+            pooled_cliff_hi += hi_c
+
+            s_ro, s_tr = _shdf_rollover_counts(events)
+            pooled_shdf_ro += s_ro
+            pooled_shdf_tr += s_tr
+
+            rv, rt = _revision_verbatim_counts(events)
+            pooled_rev_verb += rv
+            pooled_rev_tot += rt
+
+            pooled_p_bursts.extend(float(x) for x in _extract_p_burst_word_lengths(events))
+
+            p_samples = _collect_pause_hierarchy_samples(events)
+            for b_key, vals in p_samples.items():
+                pooled_pause_buckets[b_key].extend(vals)
+
+            pooled_dwell_r.append(diag["split_half_key_dwell_r"])
+
+            c_ikis, b_ikis = _post_error_samples(events)
+            pooled_corr_ikis.extend(c_ikis)
+            pooled_base_ikis.extend(b_ikis)
+
+            cnt_ikis, fnc_ikis = _lexical_onset_samples(events)
+            pooled_content_ikis.extend(cnt_ikis)
+            pooled_func_ikis.extend(fnc_ikis)
+
+            if not autorepeat_delay_valid(events):
+                pooled_autorepeat_valid = False
+
+            l_sides, r_sides, s_leads = _collect_shift_samples(record)
+            if l_sides or r_sides:
+                pooled_shift_cons.append(_shift_consistency_from_sides(l_sides, r_sides))
+            pooled_shift_leads.extend(s_leads)
 
         entry: dict[str, object] = {
             "target_wpm": float(te.PROFILES[profile].target_wpm),
@@ -380,6 +1207,49 @@ def collect_achieved(
                     _round_finite(min(rows[name]), digits),
                     _round_finite(max(rows[name]), digits),
                 ]
+
+        pause_summary = _summarize_pause_buckets(pooled_pause_buckets)
+        p_burst_mean = _mean(pooled_p_bursts)
+        p_burst_cv_val = (
+            _std(pooled_p_bursts) / p_burst_mean if p_burst_mean > 0.0 else 0.0
+        )
+        p_burst_skew_val = _skewness(pooled_p_bursts)
+        forensic_entry: dict[str, Any] = {
+            "dfa_alpha": _round_finite(_mean(rows["dfa_alpha"]), 4),
+            "lag20_acf": _round_finite(_mean(rows["lag20_acf"]), 4),
+            "lag50_acf": _round_finite(_mean(rows["lag50_acf"]), 4),
+            "flight_cliff_ratio_40ms": _round_finite(
+                pooled_cliff_lo / pooled_cliff_hi if pooled_cliff_hi > 0 else 0.0, 4
+            ),
+            "same_hand_diff_finger_rollover_rate": _round_finite(
+                pooled_shdf_ro / pooled_shdf_tr if pooled_shdf_tr > 0 else 0.0, 4
+            ),
+            "verbatim_revision_rate": _round_finite(
+                pooled_rev_verb / pooled_rev_tot if pooled_rev_tot > 0 else 0.0, 4
+            ),
+            "verbatim_revision_samples": int(pooled_rev_tot),
+            "pause_hierarchy_medians_ms": pause_summary["medians_ms"],
+            "pause_pct_over_2s": pause_summary["pct_over_2s"],
+            "p_burst_cv": _round_finite(p_burst_cv_val, 4),
+            "p_burst_skew": _round_finite(p_burst_skew_val, 4),
+            "split_half_key_dwell_r": _round_finite(_mean(pooled_dwell_r), 4),
+            "post_error_slowing_ms": _round_finite(
+                (_mean(pooled_corr_ikis) - _mean(pooled_base_ikis))
+                if pooled_corr_ikis and pooled_base_ikis
+                else 0.0,
+                3,
+            ),
+            "lexical_onset_contrast_ms": _round_finite(
+                (_mean(pooled_content_ikis) - _mean(pooled_func_ikis))
+                if pooled_content_ikis and pooled_func_ikis
+                else 0.0,
+                3,
+            ),
+            "autorepeat_delay_valid": bool(pooled_autorepeat_valid),
+            "shift_side_consistency": _round_finite(_mean(pooled_shift_cons), 4),
+            "shift_lead_skew": _round_finite(_skewness(pooled_shift_leads), 4),
+        }
+        entry["forensic"] = forensic_entry
         profiles_summary[profile] = entry
 
     ks_wpms = [profiles_summary[p]["keystroke_wpm"] for p in te.PROFILE_NAMES]
@@ -398,12 +1268,29 @@ def collect_achieved(
     wpm_ratio = ks_wpms[-1] / ks_wpms[0] if ks_wpms[0] > 0.0 else 0.0
 
     avg = profiles_summary["average"]
+    avg_forensic = avg["forensic"]
     max_floor = max(
         profiles_summary[p]["floor_bin_density"] for p in te.PROFILE_NAMES
     )
     max_sf_ro = max(
         profiles_summary[p]["same_finger_rollover_rate"]
         for p in te.PROFILE_NAMES
+    )
+
+    has_paragraphs = "\n\n" in text.replace("\r\n", "\n").replace("\r", "\n") or "\u2029" in text
+    pause_hier_ok = _pause_hierarchy_is_monotonic(
+        avg_forensic["pause_hierarchy_medians_ms"],
+        has_paragraphs=has_paragraphs,
+    )
+    sent_2s_pct = avg_forensic["pause_pct_over_2s"]["sentence"]
+    sent_2s_ok = 6.0 <= sent_2s_pct <= 28.0
+    verbatim_ok = (
+        avg_forensic["verbatim_revision_rate"] < 0.15
+        if typo_model == "rich"
+        else True
+    )
+    p_burst_ok = (
+        avg_forensic["p_burst_cv"] >= 0.40 and avg_forensic["p_burst_skew"] > 0.40
     )
 
     diagnostics = {
@@ -427,6 +1314,33 @@ def collect_achieved(
         "floor_bin_density_ok": bool(max_floor < 0.02),
         "max_same_finger_rollover_rate": _round_finite(max_sf_ro, 4),
         "same_finger_rollover_ok": bool(max_sf_ro == 0.0),
+        # Cognitive forensic checks (Branch 5)
+        "verbatim_revision_rate_ok": bool(verbatim_ok),
+        "p_burst_shape_ok": bool(p_burst_ok),
+        "pause_hierarchy_ok": bool(pause_hier_ok),
+        "sentence_pause_over_2s_ok": bool(sent_2s_ok),
+        # Motor/spectral/biometric/Shift forensic checks (PASS/INFO target bands)
+        "dfa_alpha_in_band": bool(0.65 <= avg_forensic["dfa_alpha"] <= 1.05),
+        "flight_cliff_ratio_ok": bool(
+            0.65 <= avg_forensic["flight_cliff_ratio_40ms"] <= 1.45
+        ),
+        "same_hand_diff_finger_rollover_ok": bool(
+            avg_forensic["same_hand_diff_finger_rollover_rate"] >= 0.02
+        ),
+        "split_half_key_dwell_r_ok": bool(
+            avg_forensic["split_half_key_dwell_r"] >= 0.60
+        ),
+        "post_error_slowing_ok": bool(
+            avg_forensic["post_error_slowing_ms"] >= 15.0
+        ),
+        "lexical_onset_contrast_ok": bool(
+            avg_forensic["lexical_onset_contrast_ms"] > 5.0
+        ),
+        "autorepeat_delay_valid": bool(avg_forensic["autorepeat_delay_valid"]),
+        "shift_side_consistency_ok": bool(
+            avg_forensic["shift_side_consistency"] >= 0.85
+        ),
+        "shift_lead_skew_ok": bool(avg_forensic["shift_lead_skew"] > 0.35),
     }
 
     return {
@@ -434,6 +1348,7 @@ def collect_achieved(
         "chars": len(text),
         "typo_model": typo_model,
         "profiles": profiles_summary,
+        "forensic": avg_forensic,
         "diagnostics": diagnostics,
     }
 
@@ -455,6 +1370,7 @@ def achieved(
     data = collect_achieved(seeds, text, typo_model=typo_model)
     profiles = data["profiles"]
     avg = profiles["average"]
+    f = data["forensic"]
     diag = data["diagnostics"]
 
     print(
@@ -539,6 +1455,9 @@ def achieved(
     def _status(ok: bool) -> str:
         return "PASS" if ok else "WARN"
 
+    def _info_status(ok: bool) -> str:
+        return "PASS" if ok else "INFO"
+
     print("Realism Diagnostics")
     print(f"{'-' * 76}")
     print(
@@ -578,6 +1497,78 @@ def achieved(
         f"Floor & biomechanical guards "
         f"(max 5ms floor bin={100.0 * diag['max_floor_bin_density']:.2f}%, "
         f"same-finger rollover={100.0 * diag['max_same_finger_rollover_rate']:.2f}%)"
+    )
+    print()
+
+    pm = f["pause_hierarchy_medians_ms"]
+    p2 = f["pause_pct_over_2s"]
+    print("Forensic Realism Telemetry (average profile)")
+    print(f"{'-' * 98}")
+    rev_tag = (
+        _status(diag["verbatim_revision_rate_ok"])
+        if typo_model == "rich"
+        else "INFO"
+    )
+    print(
+        f"  [{rev_tag}] Verbatim revision rate (>=6ch)   "
+        f"{100.0 * f['verbatim_revision_rate']:5.1f}%  "
+        f"(n={f['verbatim_revision_samples']}; target <15% in rich)"
+    )
+    print(
+        f"  [{_status(diag['p_burst_shape_ok'])}] P-burst word-length shape        "
+        f"CV={f['p_burst_cv']:.2f}, skew={f['p_burst_skew']:.2f}  "
+        f"(target CV>=0.40, skew>0.40)"
+    )
+    para_str = (
+        f" < para {pm['paragraph']:.0f}ms ({p2['paragraph']:.1f}% >=2s)"
+        if pm["paragraph"] > 0.0
+        else ""
+    )
+    print(
+        f"  [{_status(diag['pause_hierarchy_ok'] and diag['sentence_pause_over_2s_ok'])}] "
+        f"Pause-location hierarchy         "
+        f"word {pm['between_word']:.0f}ms < clause {pm['clause']:.0f}ms "
+        f"< sent {pm['sentence']:.0f}ms ({p2['sentence']:.1f}% >=2s){para_str}"
+    )
+    print(
+        f"  [{_info_status(diag['dfa_alpha_in_band'])}] Long-range temporal scaling      "
+        f"DFA-1 alpha={f['dfa_alpha']:.3f}, lag20={f['lag20_acf']:.3f}, "
+        f"lag50={f['lag50_acf']:.3f}  (target alpha 0.65-1.05)"
+    )
+    print(
+        f"  [{_info_status(diag['flight_cliff_ratio_ok'])}] Opposite-hand 40ms flight ratio  "
+        f"{f['flight_cliff_ratio_40ms']:.2f}x  "
+        f"(target 0.65-1.45x; smooth rollover)"
+    )
+    print(
+        f"  [{_info_status(diag['same_hand_diff_finger_rollover_ok'])}] "
+        f"Same-hand diff-finger rollover   "
+        f"{100.0 * f['same_hand_diff_finger_rollover_rate']:5.1f}%  "
+        f"(target >=2.0%)"
+    )
+    print(
+        f"  [{_info_status(diag['split_half_key_dwell_r_ok'])}] Split-half key dwell r           "
+        f"r={f['split_half_key_dwell_r']:.3f}  (target >=0.60)"
+    )
+    print(
+        f"  [{_info_status(diag['post_error_slowing_ok'])}] Post-error slowing (chars 1..3)  "
+        f"{f['post_error_slowing_ms']:+.1f} ms  (target >=+15 ms)"
+    )
+    print(
+        f"  [{_info_status(diag['lexical_onset_contrast_ok'])}] Lexical onset contrast           "
+        f"{f['lexical_onset_contrast_ms']:+.1f} ms  (content - function >+5 ms)"
+    )
+    print(
+        f"  [{_info_status(diag['autorepeat_delay_valid'])}] Auto-repeat >=250ms delay guard  "
+        f"{'valid' if f['autorepeat_delay_valid'] else 'missing'}  "
+        f"(target valid typematic delay)"
+    )
+    print(
+        f"  [{_info_status(diag['shift_side_consistency_ok'] and diag['shift_lead_skew_ok'])}] "
+        f"Shift side & lead kinematics     "
+        f"consistency={100.0 * f['shift_side_consistency']:.1f}%, "
+        f"lead_skew={f['shift_lead_skew']:.2f}  "
+        f"(target >=85%, skew>0.35)"
     )
     print()
     return data
@@ -674,7 +1665,11 @@ def main(argv=None) -> int:
     if args.repeat < 1:
         parser.error("--repeat must be at least 1")
 
-    text = PROSE * args.repeat
+    text = (
+        "\n\n".join(PROSE.strip() for _ in range(args.repeat))
+        if args.repeat > 1
+        else PROSE
+    )
     tracking_seeds = _tracking_seed_count(args.seeds)
 
     if args.json_output:

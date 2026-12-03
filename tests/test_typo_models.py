@@ -247,7 +247,7 @@ def test_a_rich_error_is_typed_noticed_deleted_and_retyped():
                 retyped += 1
                 index += 1
             if retyped == 0:
-                # Only instant single-delete stutter omits retyping.
+                # Only instant single-delete stutter or instant insertion omits retyping.
                 assert deleted_count == 1 and spillover == 0
                 instant_stutters += 1
             runs += 1
@@ -296,6 +296,27 @@ def test_all_eleven_rich_error_kinds_occur_across_seeded_sweep():
                 seen[kind] = seen.get(kind, 0) + count
     for kind in ALL_ELEVEN_RICH_KINDS:
         assert seen.get(kind, 0) > 0, f"{kind} never fired under rich mode"
+
+
+def test_all_sixteen_rich_error_kinds_occur_across_seeded_sweep():
+    rich_prose = (
+        "Their professor asked whether 128 students in room 405 know where to "
+        "write the letter, book, and committee conclusions; most of them did so "
+        "with quiet care? Here it is clear (version 2026-09) that its effect "
+        "will break the loose pattern: Dr. Smith noted 379 samples. "
+    ) * 3
+    seen: dict[str, int] = {}
+    for profile in ("novice", "average", "expert"):
+        for seed in range(15):
+            scripter = MacroScripter(
+                seed=seed, typo_model="rich", typo_rate=0.10, profile=profile
+            )
+            script = scripter.generate_script(rich_prose)
+            assert ms.replay(script) == rich_prose
+            for kind, count in scripter.error_kinds.items():
+                seen[kind] = seen.get(kind, 0) + count
+    for kind in em.RICH_ERROR_KINDS:
+        assert seen.get(kind, 0) > 0, f"{kind} never fired across rich sweep"
 
 
 def test_rich_respects_grapheme_safety_on_combining_zwj_vs_and_flags():
@@ -411,9 +432,13 @@ def test_rich_false_start_and_word_boundary_r_bursts():
                 if after is not None and after.role == ms.ROLE_REVISION_RETYPE:
                     r_burst_retypes += 1
                     cut = len(buffer) - event.count
-                    # Word-boundary snapping: deleted span starts at buffer
-                    # start or immediately after whitespace.
-                    assert cut == 0 or buffer[cut - 1].isspace()
+                    # Word-boundary snapping (with optional 1-char backspace overshoot
+                    # into the preceding space).
+                    assert (
+                        cut == 0
+                        or buffer[cut - 1].isspace()
+                        or buffer[cut].isspace()
+                    )
                 else:
                     false_starts += 1
                 del buffer[-event.count:]
@@ -442,7 +467,7 @@ def test_rich_word_load_pauses_fire_on_long_tokens_after_space():
     for idx in word_loads:
         assert script[idx].op == ms.OP_PAUSE
         assert script[idx].role == ms.ROLE_TEXT
-        # Emitted after the space, right before the long word.
+        # Emitted after the space, right before the upcoming word.
         assert script[idx - 1].op == ms.OP_TYPE and script[idx - 1].char == " "
         assert script[idx + 1].op == ms.OP_TYPE and script[idx + 1].char.isalpha()
 
@@ -451,12 +476,29 @@ def test_rich_word_load_pauses_fire_on_long_tokens_after_space():
     for space_idx in spaces:
         assert script[space_idx - 1].op != ms.OP_PAUSE
 
-    # Short-word text never triggers word_load pauses.
-    short_script = MacroScripter(
-        seed=5, typo_model="rich", typo_rate=0.0, r_burst_probability=0.0,
-        structural_revision_rate=0.0,
-    ).generate_script("one two three four five six seven eight nine ten")
-    assert not [e for e in short_script if e.tag == "word_load"]
+    # Continuous lexical load: short function words pause far less often than
+    # long novel content words (smooth transition rather than a hard cliff).
+    function_text = "the of and in to for on with as by at from this that is are " * 6
+    content_text = (
+        "epistemology phenomenology historiography conceptualization "
+        "operationalization institutionalization contextualization "
+    ) * 3
+    func_loads = 0
+    content_loads = 0
+    for seed in range(10):
+        f_script = MacroScripter(
+            seed=seed, typo_model="rich", typo_rate=0.0, r_burst_probability=0.0,
+            structural_revision_rate=0.0,
+        ).generate_script(function_text)
+        c_script = MacroScripter(
+            seed=seed, typo_model="rich", typo_rate=0.0, r_burst_probability=0.0,
+            structural_revision_rate=0.0,
+        ).generate_script(content_text)
+        func_loads += sum(1 for e in f_script if e.tag == "word_load")
+        content_loads += sum(1 for e in c_script if e.tag == "word_load")
+    func_rate = func_loads / (len(function_text.split()) * 10)
+    content_rate = content_loads / (len(content_text.split()) * 10)
+    assert content_rate > 3.0 * max(func_rate, 0.005)
 
 
 def test_rich_session_fatigue_inflates_rate_and_resets_across_gaps():
@@ -504,18 +546,20 @@ GOLDEN_TEXT = (
 )
 
 GOLDEN_SCRIPTS = (
-    # Rebaselined: paragraph pause fires after consecutive Enter-Enter rather
-    # than between Enter #1 and Enter #2, and R-burst burst_start advances
-    # across paragraph breaks so burst revisions cannot cross paragraphs.
-    ("plain", 1, {}, "ecf9f78397372aee403328764382e6c584f05793ef6d5a0a9b66885705bc41de"),
-    ("plain", 42, {}, "dea1450e1cce5935fc03cd08b18d85fb16d8effcf303363486f2061c22577919"),
+    # Rebaselined for cognitive writing-process realism upgrades:
+    # shifted discrete-lognormal P-bursts, Medimorec & Risko / Almond et al.
+    # two-component lognormal boundary pause mixtures, asymmetric lognormal
+    # revision pauses, right-skewed lognormal neighbor typo reaction pauses,
+    # and profile-scaled session budgets.
+    ("plain", 1, {}, "a3615e0860c666772a2f5978df3b468215e87ac50744d9f441ae18aa1b377dfc"),
+    ("plain", 42, {}, "92a57e1d53f36080e11132b0c532f6b74f20621ff5cbed1f69faff073db3489e"),
     ("typo_heavy", 7, {"typo_rate": 0.25},
-     "fb899ec21867f980ad4b1e515c5a437b9b0c6ca351c2ea849050621b90026e7f"),
+     "9884972dc5a06d042f6370f9bbf905184da2b0e9b7225c69bf1b823322b347ab"),
     ("revisions", 11,
      {"r_burst_probability": 1.0, "structural_revision_rate": 1.0},
-     "23637520d1f659f9e63670fca8af5b60a10704f992b8b8af89b58affbec2cc8a"),
+     "caa90f72b910b5cdb57c95a2952e8b31356a171220dcef2e41c88d1ab351230b"),
     ("sessions", 3, {"session_chars": 60},
-     "d622d1074ca94b4b656319ca87e11234d1bd4d5a138bbe63001fa1bdc0071bd5"),
+     "f2001d392801eb51d57bb44b10052db6251cc4d88b9846a462bd6764c3bfd24a"),
 )
 
 
