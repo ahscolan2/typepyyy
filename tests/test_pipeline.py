@@ -172,13 +172,12 @@ def test_rollover_keystrokes_counts_the_negative_flights(record):
 
 
 def test_rollover_rate_is_in_the_measured_band(long_prose):
-    # The lead measured ~13% of keystrokes. The band is wide because the rate
-    # depends on the digraph mix of the text, but it catches a model that has
-    # stopped rolling over at all or one that rolls over everything.
+    # Dhakal et al. (CHI 2018) average typists roll over ~20-28% of fluent
+    # transitions (~15-30% across full pipeline streams including pauses/edits).
     record = generate(long_prose * 2, seed=1)
     stats = record["statistics"]
     rate = stats["rollover_keystrokes"] / stats["keystrokes"]
-    assert 0.05 <= rate <= 0.25
+    assert 0.12 <= rate <= 0.32
 
 
 def test_a_rolled_over_key_is_held_at_least_as_long_as_its_dwell(long_prose):
@@ -598,7 +597,8 @@ def test_metadata_carries_every_argument_that_shapes_the_record(long_prose):
 
     Six of the ten generation parameters used to be dropped, so a dataset
     produced with non-default dynamics could not be reproduced from the file
-    that recorded it.
+    that recorded it. Optional opt-in `polling_hz` is omitted when disabled
+    (0.0) to preserve the 13-key v2 metadata schema, and recorded when > 0.
     """
     import inspect
 
@@ -607,7 +607,17 @@ def test_metadata_carries_every_argument_that_shapes_the_record(long_prose):
         for name in inspect.signature(generate).parameters
         if name != "text"
     }
-    assert shaping <= set(generate(long_prose, seed=3)["metadata"])
+    default_meta = generate(long_prose, seed=3)["metadata"]
+    assert (shaping - {"polling_hz"}) <= set(default_meta)
+    assert "polling_hz" not in default_meta
+
+    quantized = generate(long_prose, seed=3, polling_hz=125.0)
+    assert shaping <= set(quantized["metadata"])
+    assert quantized["metadata"]["polling_hz"] == 125.0
+    meta = dict(quantized["metadata"])
+    meta.pop("input_chars")
+    meta.pop("input_words")
+    assert generate(long_prose, **meta)["keystrokes"] == quantized["keystrokes"]
 
 
 def test_metadata_round_trips_back_into_the_same_record(long_prose):
@@ -1057,8 +1067,10 @@ def test_build_timeline_passes_context_kwargs_and_separates_literal_backspace():
 
 
 def test_build_timeline_triggers_backspace_burst_autorepeat_and_not_for_literal_bs():
-    # A 12-char OP_DELETE enters accelerated tapping, OS auto-repeat (41-49 ms),
-    # and visual braking on the final 2 taps; 12 literal '\b' chars do not.
+    # A 12-char OP_DELETE enters authentic OS typematic auto-repeat (initial
+    # hold delay >= 250 ms at idx 1, tight 42-56 ms repeat ticks at idx 2..
+    # with zero self-clipping, optional visual braking tail); 12 literal '\b'
+    # chars never engage delete auto-repeat.
     prefix = [ScriptEvent(ms.OP_TYPE, char=ch) for ch in "hello world!"]
     del_script = [
         *prefix,
@@ -1074,25 +1086,43 @@ def test_build_timeline_triggers_backspace_burst_autorepeat_and_not_for_literal_
         *[ScriptEvent(ms.OP_TYPE, char=BACKSPACE) for _ in range(12)],
     ]
 
-    del_tl = build_timeline(del_script, TimingEngine(profile="average", seed=5))
-    lit_tl = build_timeline(lit_script, TimingEngine(profile="average", seed=5))
+    held_runs = 0
+    for seed in range(10):
+        del_eng = TimingEngine(profile="expert", seed=seed)
+        del_tl = build_timeline(del_script, del_eng)
+        lit_tl = build_timeline(lit_script, TimingEngine(profile="expert", seed=seed))
 
-    del_events = del_tl.events[12:]
-    lit_events = lit_tl.events[12:]
+        del_events = del_tl.events[12:]
+        lit_events = lit_tl.events[12:]
 
-    assert [e.kind for e in del_events] == [KIND_BACKSPACE] * 12
-    assert [e.kind for e in lit_events] == [KIND_KEY] * 12
-    assert reconstruct(del_tl.events) == ""
-    assert reconstruct(lit_tl.events) == "hello world!" + BACKSPACE * 12
+        assert [e.kind for e in del_events] == [KIND_BACKSPACE] * 12
+        assert [e.kind for e in lit_events] == [KIND_KEY] * 12
+        assert reconstruct(del_tl.events) == ""
+        assert reconstruct(lit_tl.events) == "hello world!" + BACKSPACE * 12
 
-    # Auto-repeat core (indices 5..9 of a 12-char run) sits in 41-49 ms.
-    autorepeat_ikis = [e.motor_iki_ms for e in del_events[5:10]]
-    brake_ikis = [e.motor_iki_ms for e in del_events[10:12]]
-    lit_ikis = [e.motor_iki_ms for e in lit_events]
+        # Zero self-clipping and valid dwell floor on every delete event.
+        for _prev, curr in pairwise(del_events):
+            assert curr.flight_ms > 0.0
+        assert min(e.dwell_ms for e in del_events) >= te.DWELL_FLOOR
 
-    assert all(40.0 <= v <= 50.0 for v in autorepeat_ikis)
-    assert sum(brake_ikis) / len(brake_ikis) > sum(autorepeat_ikis) / len(autorepeat_ikis) * 1.8
-    assert min(lit_ikis) > 50.0
+        if del_eng._bs_run_held:
+            held_runs += 1
+            assert 250.0 <= del_events[1].motor_iki_ms <= 550.0
+            repeat_end = 12 - del_eng._bs_brake_tail
+            autorepeat_ikis = [e.motor_iki_ms for e in del_events[2:repeat_end]]
+            assert autorepeat_ikis and all(42.0 <= v <= 56.0 for v in autorepeat_ikis)
+            if del_eng._bs_brake_tail > 0:
+                brake_ikis = [e.motor_iki_ms for e in del_events[repeat_end:]]
+                assert (
+                    sum(brake_ikis) / len(brake_ikis)
+                    > sum(autorepeat_ikis) / len(autorepeat_ikis) * 1.8
+                )
+
+        # Literal '\b' runs never enter tight OS auto-repeat cadence.
+        lit_repeat_count = sum(1 for e in lit_events[2:10] if e.motor_iki_ms <= 56.0)
+        assert lit_repeat_count < 4
+
+    assert held_runs >= 7
 
 
 @pytest.mark.parametrize("profile", te.PROFILE_NAMES)

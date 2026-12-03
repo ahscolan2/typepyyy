@@ -17,6 +17,8 @@ import math
 import secrets
 from typing import Optional
 
+import numpy as np
+
 from typepyyy import macro_scripter as ms
 from typepyyy import timing_engine as te
 from typepyyy.emit_common import physical_key
@@ -57,6 +59,194 @@ def _supports_keystroke_context(next_keystroke) -> bool:
         )
     }
     return _NEXT_KEYSTROKE_CONTEXT_KWARGS <= kw_names
+
+
+def _accepts_kwarg(fn, name: str) -> bool:
+    """True if callable `fn` accepts keyword argument `name` (or `**kwargs`)."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    for p in params:
+        if p.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if p.name == name and p.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _validate_polling_hz(polling_hz: object) -> float:
+    """Validate optional USB HID polling frequency in Hz (0.0 disables)."""
+    if isinstance(polling_hz, bool) or not isinstance(polling_hz, (int, float)):
+        raise ValueError(
+            f"polling_hz must be a finite number >= 0, got {polling_hz!r}"
+        )
+    if not math.isfinite(polling_hz) or polling_hz < 0.0:
+        raise ValueError(
+            f"polling_hz must be a finite number >= 0, got {polling_hz!r}"
+        )
+    return float(polling_hz)
+
+
+def _extract_script_word_contexts(
+    script: list[ScriptEvent],
+) -> list[tuple[Optional[str], Optional[int]]]:
+    """Pre-scan `script` to attach `(word_context, word_pos)` to each OP_TYPE event."""
+    n = len(script)
+    contexts: list[tuple[Optional[str], Optional[int]]] = [(None, None)] * n
+    i = 0
+    while i < n:
+        ev = script[i]
+        if (
+            ev.op != ms.OP_TYPE
+            or ev.char is None
+            or ev.char == BACKSPACE
+            or ev.char.isspace()
+        ):
+            i += 1
+            continue
+        start = i
+        chars: list[str] = []
+        while i < n:
+            cur = script[i]
+            if (
+                cur.op != ms.OP_TYPE
+                or cur.char is None
+                or cur.char == BACKSPACE
+                or cur.char.isspace()
+            ):
+                break
+            chars.append(cur.char)
+            i += 1
+        word = "".join(chars)
+        for pos in range(i - start):
+            contexts[start + pos] = (word, pos)
+    return contexts
+
+
+def _quantize_timeline_hid(
+    timeline: "Timeline", engine: TimingEngine, polling_hz: float
+) -> None:
+    """Apply deterministic USB HID scan-clock quantization to timeline events."""
+    events = timeline.events
+    if not events or polling_hz <= 0.0:
+        return
+    period = 1000.0 / polling_hz
+    raw_seed = getattr(engine, "_persona_seed", 0)
+    hid_seed = (
+        int(raw_seed)
+        if isinstance(raw_seed, int)
+        and not isinstance(raw_seed, bool)
+        and raw_seed >= 0
+        else 0
+    )
+    rng = np.random.Generator(np.random.PCG64(hid_seed ^ 0x48494450))
+    phase = float(rng.uniform(0.0, period))
+    engine_floor = getattr(engine, "_dwell_floor", te.DWELL_FLOOR)
+    if not isinstance(engine_floor, (int, float)) or not math.isfinite(engine_floor):
+        engine_floor = te.DWELL_FLOOR
+    jitter_cap = 0.45 * period
+
+    finger_of = getattr(engine, "finger_of", None) or getattr(
+        engine, "_finger", None
+    )
+    if not callable(finger_of):
+        finger_of = None
+
+    def _snap(t_ms: float) -> float:
+        tick = round((t_ms - phase) / period) * period + phase
+        jitter = float(rng.normal(0.0, 0.35))
+        jitter = max(-jitter_cap, min(jitter_cap, jitter))
+        return _round_ms(max(0.0, tick + jitter))
+
+    def _next_tick_at_or_after(min_ms: float) -> float:
+        n_ticks = math.ceil((min_ms - phase) / period)
+        tick = n_ticks * period + phase
+        jitter = float(rng.normal(0.0, 0.35))
+        jitter = max(-jitter_cap, min(jitter_cap, jitter))
+        candidate = _round_ms(tick + jitter)
+        if candidate < min_ms:
+            candidate = _round_ms(tick + period + abs(jitter) * 0.25)
+        return max(_round_ms(min_ms), candidate)
+
+    last_keyup_by_key: dict[tuple[str, str], float] = {}
+    last_keyup_by_finger: dict[int, float] = {}
+    prev_keydown = 0.0
+    prev_keyup = 0.0
+
+    for idx, ev in enumerate(events):
+        orig_iki = ev.iki_ms
+        orig_motor = ev.motor_iki_ms
+        orig_dwell = ev.dwell_ms
+        eff_floor = min(float(engine_floor), orig_dwell) if orig_dwell > 0.0 else 0.0
+
+        identity = (
+            ("backspace", "")
+            if ev.kind == KIND_BACKSPACE
+            else ("key", physical_key(ev.char))
+        )
+        if ev.kind == KIND_KEY and ev.char == BACKSPACE:
+            finger = 0
+        elif ev.kind == KIND_BACKSPACE:
+            finger = (
+                finger_of(BACKSPACE)
+                if finger_of is not None
+                else te.BACKSPACE_FINGER
+            )
+        else:
+            finger = finger_of(ev.char) if finger_of is not None else 0
+
+        min_kd = prev_keydown if idx > 0 else 0.0
+        if idx > 0 and (orig_motor == 0.0 or orig_iki - orig_motor > 1.0):
+            min_kd = max(min_kd, prev_keyup)
+        prev_k_up = last_keyup_by_key.get(identity)
+        if prev_k_up is not None and prev_k_up > min_kd:
+            min_kd = prev_k_up
+        if finger != 0:
+            prev_f_up = last_keyup_by_finger.get(finger)
+            if prev_f_up is not None and prev_f_up > min_kd:
+                min_kd = prev_f_up
+
+        new_kd = _snap(ev.keydown_ms)
+        if new_kd < min_kd:
+            new_kd = _next_tick_at_or_after(min_kd)
+
+        min_ku = _round_ms(new_kd + eff_floor)
+        new_ku = _snap(ev.keyup_ms)
+        if new_ku < min_ku:
+            new_ku = _next_tick_at_or_after(min_ku)
+
+        ev.keydown_ms = _round_ms(new_kd)
+        ev.keyup_ms = _round_ms(new_ku)
+        ev.dwell_ms = _round_ms(ev.keyup_ms - ev.keydown_ms)
+
+        if idx == 0:
+            ev.iki_ms = 0.0
+            ev.motor_iki_ms = 0.0
+        else:
+            ev.iki_ms = _round_ms(max(0.0, ev.keydown_ms - prev_keydown))
+            if orig_motor == 0.0:
+                ev.motor_iki_ms = 0.0
+            elif abs(orig_iki - orig_motor) <= 1e-6:
+                ev.motor_iki_ms = ev.iki_ms
+            else:
+                ev.motor_iki_ms = min(orig_motor, ev.iki_ms)
+
+        prev_keydown = ev.keydown_ms
+        prev_keyup = ev.keyup_ms
+        last_keyup_by_key[identity] = max(
+            last_keyup_by_key.get(identity, 0.0), ev.keyup_ms
+        )
+        if finger != 0:
+            last_keyup_by_finger[finger] = max(
+                last_keyup_by_finger.get(finger, 0.0), ev.keyup_ms
+            )
+
+    for previous, current in pairwise(events):
+        current.flight_ms = _round_ms(current.keydown_ms - previous.keyup_ms)
 
 
 def _quantile(sorted_values: Sequence[float], q: float) -> float:
@@ -202,9 +392,13 @@ def script_key_sequence(script: list[ScriptEvent]) -> list[str]:
 
 
 def build_timeline(
-    script: list[ScriptEvent], engine: TimingEngine
+    script: list[ScriptEvent],
+    engine: TimingEngine,
+    *,
+    polling_hz: float = 0.0,
 ) -> Timeline:
     """Place keys and silences on one clock, including leading/trailing waits."""
+    polling_hz = _validate_polling_hz(polling_hz)
     all_keys = script_key_sequence(script)
     typed_chars = [e.char for e in script if e.op == ms.OP_TYPE]
     # Calibrate on the typed character stream when long enough to form at least
@@ -212,7 +406,24 @@ def build_timeline(
     # execute in a separate burst/auto-repeat regime) do not distort the prose
     # digraph variance/autocorrelation estimate.
     min_typed_chars = te.MIN_CALIBRATION_DIGRAPHS + 1
-    engine.calibrate(typed_chars if len(typed_chars) >= min_typed_chars else all_keys)
+    cal_seq = typed_chars if len(typed_chars) >= min_typed_chars else all_keys
+    pass_context = _supports_keystroke_context(engine.next_keystroke)
+    pass_word_context = (
+        pass_context
+        and _accepts_kwarg(engine.next_keystroke, "word_context")
+        and _accepts_kwarg(engine.next_keystroke, "word_pos")
+    )
+    if pass_word_context and _accepts_kwarg(engine.calibrate, "with_word_context"):
+        engine.calibrate(cal_seq, with_word_context=True)
+    else:
+        engine.calibrate(cal_seq)
+
+    word_contexts = (
+        _extract_script_word_contexts(script) if pass_word_context else None
+    )
+    pass_pause_ms = _accepts_kwarg(engine.reset_context, "pause_ms")
+    pass_gap_ms = _accepts_kwarg(engine.reset_speed, "gap_ms")
+
     timeline = Timeline()
     last_keydown: Optional[float] = None
     last_release_ms = 0.0
@@ -225,9 +436,8 @@ def build_timeline(
     )
     if not callable(finger_of):
         finger_of = None
-    pass_context = _supports_keystroke_context(engine.next_keystroke)
 
-    for event in script:
+    for script_idx, event in enumerate(script):
         if event.op in (ms.OP_PAUSE, ms.OP_SESSION_GAP):
             duration_ms = _round_ms(event.duration_ms)
             if duration_ms > 0.0:
@@ -242,9 +452,15 @@ def build_timeline(
                 )
                 pending_delay_ms = _round_ms(pending_delay_ms + duration_ms)
                 # Both pauses and session gaps break physical digraph continuity.
-                engine.reset_context()
+                if event.op == ms.OP_PAUSE and pass_pause_ms:
+                    engine.reset_context(pause_ms=duration_ms)
+                else:
+                    engine.reset_context()
                 if event.op == ms.OP_SESSION_GAP:
-                    engine.reset_speed()
+                    if pass_gap_ms:
+                        engine.reset_speed(gap_ms=duration_ms)
+                    else:
+                        engine.reset_speed()
                     resuming_after_gap = True
             continue
 
@@ -256,6 +472,12 @@ def build_timeline(
                 for run_index in range(event.count)
             ]
 
+        word_ctx, word_pos = (
+            word_contexts[script_idx]
+            if word_contexts is not None
+            else (None, None)
+        )
+
         for char, kind, run_index, run_length in actions:
             if pass_context:
                 if kind == KIND_BACKSPACE:
@@ -266,6 +488,15 @@ def build_timeline(
                         tag=event.tag,
                         run_index=run_index,
                         run_length=run_length,
+                    )
+                elif pass_word_context:
+                    timing = engine.next_keystroke(
+                        char,
+                        is_backspace=False,
+                        role=event.role,
+                        tag=event.tag,
+                        word_context=word_ctx,
+                        word_pos=word_pos,
                     )
                 else:
                     timing = engine.next_keystroke(
@@ -393,6 +624,8 @@ def build_timeline(
     # after its immediate successor was added. Derive flights from final releases.
     for previous, current in pairwise(timeline.events):
         current.flight_ms = _round_ms(current.keydown_ms - previous.keyup_ms)
+    if polling_hz > 0.0:
+        _quantize_timeline_hid(timeline, engine, polling_hz)
     return timeline
 
 
@@ -650,11 +883,13 @@ def generate(
     warmup_strength: float = te.WARMUP_STRENGTH,
     familiarity_boost: float = te.FAMILIARITY_BOOST,
     typo_model: str = ms.TYPO_MODEL_DEFAULT,
+    polling_hz: float = 0.0,
 ) -> dict:
     """Generate the full synthetic record for `text`."""
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
 
+    polling_hz = _validate_polling_hz(polling_hz)
     seed = validate_seed(seed)
     if seed is None:
         seed = secrets.randbelow(2**32)
@@ -688,7 +923,7 @@ def generate(
             f"({len(replayed)} chars produced vs {len(text)} expected)"
         )
 
-    timeline = build_timeline(script, engine)
+    timeline = build_timeline(script, engine, polling_hz=polling_hz)
 
     produced = reconstruct(timeline.events)
     if produced != text:
@@ -700,22 +935,26 @@ def generate(
     raw_error_kinds = getattr(scripter, "error_kinds", {})
     error_kinds = {str(k): int(v) for k, v in raw_error_kinds.items()}
 
+    metadata: dict[str, object] = {
+        "profile": profile,
+        "seed": seed,
+        "typo_rate": scripter.typo_rate,
+        "typo_model": typo_model,
+        "r_burst_probability": scripter.r_burst_probability,
+        "structural_revision_rate": scripter.structural_revision_rate,
+        "session_chars": session_chars,
+        "target_autocorrelation": engine.target_autocorrelation,
+        "fatigue_rate": engine.fatigue_rate,
+        "warmup_strength": engine.warmup_strength,
+        "familiarity_boost": engine.familiarity_boost,
+        "input_chars": len(text),
+        "input_words": len(text.split()),
+    }
+    if polling_hz > 0.0:
+        metadata["polling_hz"] = polling_hz
+
     return {
-        "metadata": {
-            "profile": profile,
-            "seed": seed,
-            "typo_rate": scripter.typo_rate,
-            "typo_model": typo_model,
-            "r_burst_probability": scripter.r_burst_probability,
-            "structural_revision_rate": scripter.structural_revision_rate,
-            "session_chars": session_chars,
-            "target_autocorrelation": engine.target_autocorrelation,
-            "fatigue_rate": engine.fatigue_rate,
-            "warmup_strength": engine.warmup_strength,
-            "familiarity_boost": engine.familiarity_boost,
-            "input_chars": len(text),
-            "input_words": len(text.split()),
-        },
+        "metadata": metadata,
         "statistics": summarize(text, timeline, script),
         "error_kinds": error_kinds,
         "macro_script": [e.to_dict() for e in script],
