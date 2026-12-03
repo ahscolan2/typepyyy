@@ -1054,7 +1054,16 @@ def test_replay_in_page_sets_shift_modifier_on_unshifted_keyup_while_shift_held(
 
 
 def test_is_doc_saved_rejects_offline_unable_to_save_and_error_badges():
-    for bad_fragment in ("Offline", "Unable to save", "Reconnecting", "offline", "error"):
+    for bad_fragment in (
+        "Offline",
+        "Unable to save",
+        "Reconnecting",
+        "not saved",
+        "not be saved",
+        "unsaved",
+        "offline",
+        "error",
+    ):
         page = MagicMock()
 
         def make_locator(frag):
@@ -1069,11 +1078,128 @@ def test_is_doc_saved_rejects_offline_unable_to_save_and_error_badges():
         assert docs_emitter._is_doc_saved(page, save_response_seen=True) is False
         assert docs_emitter._is_doc_saved(page, save_response_seen=False) is False
 
-    # Overly broad unlabelled badge selector must not be present.
+    # _SAVED_SELECTORS[0] must explicitly exclude negative "not saved"/"not be saved"/"unsaved"
+    # labels and the overly broad unlabelled selector must not exist.
+    primary_sel = docs_emitter._SAVED_SELECTORS[0]
+    for excl in ('not saved', 'not be saved', 'unsaved'):
+        assert f':not([aria-label*="{excl}" i])' in primary_sel
     assert (
         ".docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label]:visible"
         not in docs_emitter._SAVED_SELECTORS
     )
+
+
+def test_is_matching_save_url_does_not_fall_through_to_query_when_path_has_other_doc_id():
+    assert docs_emitter._is_matching_save_url(
+        "https://docs.google.com/document/d/MyDoc123/save", "MyDoc123"
+    ) is True
+    assert docs_emitter._is_matching_save_url(
+        "https://docs.google.com/document/save?id=MyDoc123&rev=5", "MyDoc123"
+    ) is True
+    # Path targets OtherDoc999: query ?id=MyDoc123 must NOT spoof a match!
+    assert docs_emitter._is_matching_save_url(
+        "https://docs.google.com/document/d/OtherDoc999/save?id=MyDoc123", "MyDoc123"
+    ) is False
+
+
+@pytest.mark.parametrize("failure_mode", ["http_500", "request_failed"])
+def test_docs_emitter_failed_post_typing_save_blocks_stale_badge_until_recovery(
+    monkeypatch, tmp_path, failure_mode
+):
+    handlers = {"request": [], "response": [], "requestfailed": []}
+
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = "https://docs.google.com/document/d/MyDoc123/edit"
+    editor = page.frame_locator.return_value.locator.return_value
+    editor.is_editable.return_value = True
+    page.on.side_effect = lambda ev, fn: handlers.get(ev, []).append(fn)
+
+    # Stale "Saved to Drive" badge stays visible throughout (no saving indicator).
+    badge_state = {"saving": False, "saved": True}
+
+    def locator_side_effect(selector):
+        loc = MagicMock()
+        if "Saving" in selector or "saving" in selector:
+            loc.count.return_value = 1 if (badge_state["saving"] and "Saving" in selector) else 0
+        else:
+            loc.count.return_value = 1 if badge_state["saved"] else 0
+        return loc
+
+    page.locator.side_effect = locator_side_effect
+    _install_browser(monkeypatch, page)
+    monkeypatch.setattr(
+        docs_emitter,
+        "replay_in_page",
+        lambda *_a, **_kw: {"dispatched": 2, "aborted": False, "duration_s": 0.1},
+    )
+
+    fake_monotonic = [100.0]
+    monkeypatch.setattr(docs_emitter.time, "monotonic", lambda: fake_monotonic[0])
+
+    # 1. Failed post-typing save with only a stale badge -> must NOT confirm saved!
+    fired = [False]
+    failed_req = types.SimpleNamespace(
+        url="https://docs.google.com/document/d/MyDoc123/save"
+    )
+
+    def fail_then_timeout(ms):
+        if not fired[0]:
+            fired[0] = True
+            for fn in handlers["request"]:
+                fn(failed_req)
+            if failure_mode == "http_500":
+                for fn in handlers["response"]:
+                    fn(types.SimpleNamespace(url=failed_req.url, status=500, request=failed_req))
+            else:
+                for fn in handlers["requestfailed"]:
+                    fn(failed_req)
+        fake_monotonic[0] += ms / 1000.0 + 10.0
+
+    page.wait_for_timeout.side_effect = fail_then_timeout
+    rec = _make_record("a", [_make_keystroke(0, "a", 0, 10)])
+    with pytest.raises(RuntimeError, match="did not confirm saving"):
+        docs_emitter.emit_to_google_docs(
+            rec, doc_id="MyDoc123", profile_dir=str(tmp_path / f"prof_fail_{failure_mode}")
+        )
+
+    # 2. Failed post-typing save followed by a saving -> saved UI transition -> recovers!
+    page.is_closed.return_value = False
+    for lst in handlers.values():
+        lst.clear()
+    fake_monotonic[0] = 200.0
+    step = [0]
+    badge_state["saving"] = False
+    badge_state["saved"] = True
+
+    def fail_then_saving_transition(ms):
+        step[0] += 1
+        if step[0] == 1:
+            req = types.SimpleNamespace(
+                url="https://docs.google.com/document/d/MyDoc123/save"
+            )
+            for fn in handlers["request"]:
+                fn(req)
+            if failure_mode == "http_500":
+                for fn in handlers["response"]:
+                    fn(types.SimpleNamespace(url=req.url, status=503, request=req))
+            else:
+                for fn in handlers["requestfailed"]:
+                    fn(req)
+        elif step[0] == 2:
+            badge_state["saving"] = True
+            badge_state["saved"] = False
+        elif step[0] >= 3:
+            badge_state["saving"] = False
+            badge_state["saved"] = True
+        fake_monotonic[0] += ms / 1000.0 + 0.5
+
+    page.wait_for_timeout.side_effect = fail_then_saving_transition
+    res = docs_emitter.emit_to_google_docs(
+        rec, doc_id="MyDoc123", profile_dir=str(tmp_path / f"prof_rec_{failure_mode}")
+    )
+    assert res["saved"] is True
+    assert res["aborted"] is False
 
 
 def test_docs_emitter_rejects_late_response_for_pre_typing_save_request_and_wrong_doc_id(

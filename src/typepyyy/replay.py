@@ -52,6 +52,9 @@ def format_timestamp(ms: float) -> str:
         whole += 1
         milliseconds = 0
 
+    if whole == 0 and milliseconds == 0:
+        sign = ""
+
     days, remainder = divmod(whole, 86400)
     hours, remainder = divmod(remainder, 3600)
     minutes, seconds = divmod(remainder, 60)
@@ -69,6 +72,8 @@ def format_duration(ms: float) -> str:
         return "0 ms"
     val = float(ms)
     if not math.isfinite(val):
+        return "0 ms"
+    if round(abs(val)) == 0:
         return "0 ms"
     if val < 0.0:
         return f"-{format_duration(-val)}"

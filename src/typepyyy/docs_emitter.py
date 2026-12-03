@@ -131,7 +131,16 @@ _TRANSIENT_NAV_FRAGMENTS = (
 # Save-status selectors: require a positive saved state and exclude active
 # saving, offline, reconnecting, or error indicators.
 _SAVED_SELECTORS = (
-    '.docs-save-indicator-badge:not(.docs-save-indicator-saving):not(.docs-save-indicator-offline):not(.docs-save-indicator-error)[aria-label*="Saved" i]:visible',
+    (
+        '.docs-save-indicator-badge'
+        ':not(.docs-save-indicator-saving)'
+        ':not(.docs-save-indicator-offline)'
+        ':not(.docs-save-indicator-error)'
+        '[aria-label*="Saved" i]'
+        ':not([aria-label*="not saved" i])'
+        ':not([aria-label*="not be saved" i])'
+        ':not([aria-label*="unsaved" i]):visible'
+    ),
     '[aria-label*="Saved to Drive"]:visible',
     '[aria-label*="All changes saved"]:visible',
     '[data-tooltip*="Saved to Drive"]:visible',
@@ -144,6 +153,9 @@ _SAVING_SELECTORS = (
     '.docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label*="Offline" i]:visible',
     '.docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label*="Unable to save" i]:visible',
     '.docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label*="Reconnecting" i]:visible',
+    '.docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label*="not saved" i]:visible',
+    '.docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label*="not be saved" i]:visible',
+    '.docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label*="unsaved" i]:visible',
     '.docs-save-indicator-offline:not(.docs-save-indicator-saving):visible',
     '.docs-save-indicator-error:not(.docs-save-indicator-saving):visible',
 )
@@ -626,8 +638,8 @@ def _is_matching_save_url(url_str: str, doc_id: str) -> bool:
         and parsed.path.rstrip("/").endswith("/save")
     ):
         return False
-    if f"/d/{doc_id}/" in parsed.path:
-        return True
+    if "/d/" in parsed.path:
+        return f"/d/{doc_id}/" in parsed.path
     query_ids = parse_qs(parsed.query).get("id", [])
     return doc_id in query_ids
 
@@ -833,6 +845,8 @@ def emit_to_google_docs(
                         pending_post_typing_saves: set[int] = set()
                         saw_request_events = False
                         saw_stale_post_typing_response = False
+                        post_typing_save_failed = False
+                        saw_saving_after_typing = False
                         last_save_request_at: Optional[float] = None
                         fresh_save_response_at: Optional[float] = None
                         typing_finished_at: Optional[float] = None
@@ -858,13 +872,30 @@ def emit_to_google_docs(
                                         pending_post_typing_saves.add(req_id)
 
                         def _on_request_failed(request) -> None:
+                            nonlocal post_typing_save_failed, saw_saving_after_typing
                             with contextlib.suppress(Exception):
                                 req_id = id(request)
-                                save_request_started_at.pop(req_id, None)
+                                req_started = save_request_started_at.pop(req_id, None)
+                                was_post_typing = req_id in pending_post_typing_saves
                                 pending_post_typing_saves.discard(req_id)
+                                req_url = str(getattr(request, "url", ""))
+                                if typing_finished_at is not None and (
+                                    was_post_typing
+                                    or (
+                                        req_started is not None
+                                        and req_started >= typing_finished_at
+                                    )
+                                    or (
+                                        req_started is None
+                                        and _is_matching_save_url(req_url, doc_id)
+                                    )
+                                ):
+                                    post_typing_save_failed = True
+                                    saw_saving_after_typing = False
 
                         def _on_response(response) -> None:
                             nonlocal fresh_save_response_at, saw_stale_post_typing_response
+                            nonlocal post_typing_save_failed, saw_saving_after_typing
                             with contextlib.suppress(Exception):
                                 resp_url = str(getattr(response, "url", ""))
                                 req = getattr(response, "request", None)
@@ -874,19 +905,45 @@ def emit_to_google_docs(
                                     if req_id is not None
                                     else None
                                 )
+                                was_post_typing = (
+                                    req_id is not None
+                                    and req_id in pending_post_typing_saves
+                                )
                                 if req_id is not None:
                                     pending_post_typing_saves.discard(req_id)
                                 if not _is_matching_save_url(resp_url, doc_id):
                                     return
                                 status_code = int(getattr(response, "status", 0))
-                                if not (200 <= status_code < 300):
-                                    return
                                 now = time.perf_counter()
                                 if typing_finished_at is None:
+                                    return
+                                if not (200 <= status_code < 300):
+                                    is_post_typing_failure = (
+                                        was_post_typing
+                                        or (
+                                            req_started is not None
+                                            and req_started >= typing_finished_at
+                                        )
+                                        or (
+                                            req_started is None
+                                            and (
+                                                not saw_request_events
+                                                or (
+                                                    last_save_request_at is not None
+                                                    and last_save_request_at
+                                                    >= typing_finished_at
+                                                )
+                                            )
+                                        )
+                                    )
+                                    if is_post_typing_failure:
+                                        post_typing_save_failed = True
+                                        saw_saving_after_typing = False
                                     return
                                 if req_started is not None:
                                     if req_started >= typing_finished_at:
                                         fresh_save_response_at = now
+                                        post_typing_save_failed = False
                                     else:
                                         saw_stale_post_typing_response = True
                                 elif saw_request_events:
@@ -896,11 +953,13 @@ def emit_to_google_docs(
                                         and req is None
                                     ):
                                         fresh_save_response_at = now
+                                        post_typing_save_failed = False
                                     else:
                                         saw_stale_post_typing_response = True
                                 else:
                                     if now >= typing_finished_at:
                                         fresh_save_response_at = now
+                                        post_typing_save_failed = False
 
                         on_fn = getattr(page, "on", None)
                         if callable(on_fn):
@@ -963,11 +1022,14 @@ def emit_to_google_docs(
                                     and fresh_save_response_at >= typing_finished_at
                                 )
                                 if not pending_post_typing_saves:
-                                    allow_badge = (
-                                        saw_saving_after_typing
-                                        or not saw_stale_post_typing_response
-                                        or time.monotonic() >= stale_badge_grace_until
-                                    )
+                                    if post_typing_save_failed:
+                                        allow_badge = saw_saving_after_typing
+                                    else:
+                                        allow_badge = (
+                                            saw_saving_after_typing
+                                            or not saw_stale_post_typing_response
+                                            or time.monotonic() >= stale_badge_grace_until
+                                        )
                                     if _is_doc_saved(
                                         page,
                                         fresh_save_response,

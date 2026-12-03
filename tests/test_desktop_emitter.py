@@ -739,7 +739,7 @@ def test_window_belongs_to_current_process_detects_win32_console_and_posix_paren
     assert desktop_emitter._window_belongs_to_current_process(0xCAFE) is True
     assert desktop_emitter._window_belongs_to_current_process(0xBEEF) is False
 
-    # macOS/POSIX: catches own PID and parent process PID (terminal), ignores PID 1 & others.
+    # macOS: catches own PID and parent process PID (terminal), ignores PID 1 & others.
     monkeypatch.setattr(desktop_emitter.sys, "platform", "darwin")
     monkeypatch.setattr(desktop_emitter.os, "getpid", lambda: 5000)
     monkeypatch.setattr(desktop_emitter.os, "getppid", lambda: 4000)
@@ -749,6 +749,67 @@ def test_window_belongs_to_current_process_detects_win32_console_and_posix_paren
     assert desktop_emitter._window_belongs_to_current_process((9999, 3)) is False
     monkeypatch.setattr(desktop_emitter.os, "getppid", lambda: 1)
     assert desktop_emitter._window_belongs_to_current_process((1, 5)) is False
+
+    # Linux: X11 XIDs are unrelated to PIDs, so Darwin PID/PPID matching must NOT fire.
+    monkeypatch.setattr(desktop_emitter.sys, "platform", "linux")
+    monkeypatch.setattr(desktop_emitter.os, "getpid", lambda: 5000)
+    monkeypatch.setattr(desktop_emitter.os, "getppid", lambda: 4000)
+    assert desktop_emitter._window_belongs_to_current_process(5000) is False
+    assert desktop_emitter._window_belongs_to_current_process(4000) is False
+    assert desktop_emitter._window_belongs_to_current_process((5000, 1)) is False
+
+
+def test_desktop_post_pause_shifted_key_with_short_lead_forces_focus_check_before_shift(
+    fake_pynput, monkeypatch
+):
+    import typepyyy.emit_common as emit_common
+
+    # Construct an explicit post-pause shifted keystroke with a 15ms Shift lead
+    # (< 25ms _FOCUS_POLL_INTERVAL_S). Focus changes right before Shift down
+    # (within < 25ms of the previous abort poll) so ONLY a forced focus check on
+    # Shift down can prevent Shift and 'A' from leaking into the new window!
+    clock = [10.0]
+    fg = [(9000, 1)]
+
+    def fake_sleep(dt):
+        clock[0] += dt
+        # Switch focus once clock approaches Shift down (10.085), well within
+        # 25ms of the prior 10.070 poll!
+        if clock[0] >= 10.080:
+            fg[0] = (9000, 2)
+
+    monkeypatch.setattr(desktop_emitter.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(desktop_emitter.time, "sleep", fake_sleep)
+    monkeypatch.setattr(emit_common.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(emit_common.time, "sleep", fake_sleep)
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: fg[0])
+    monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda _h: False)
+
+    ks_a = _keystroke(0, "a", 0, 10)
+    ks_cap = _keystroke(1, "A", 100, 140)
+    shift_mod = {"kind": "modifier", "modifier": "shift", "side": "left"}
+    custom_events = [
+        (0.000, "down", ks_a),
+        (0.010, "up", ks_a),
+        (0.085, "down", shift_mod),  # 75ms pause (>= 25ms), 15ms Shift lead (< 25ms)
+        (0.100, "down", ks_cap),
+        (0.140, "up", ks_cap),
+        (0.155, "up", shift_mod),
+    ]
+    monkeypatch.setattr(
+        desktop_emitter,
+        "iter_execution_timeline",
+        lambda *_a, **_kw: iter(custom_events),
+    )
+
+    rec = {"keystrokes": [ks_a, ks_cap]}
+    res = desktop_emitter.emit_to_desktop(rec, speed=1.0, initial_delay_s=0.0)
+    kb = fake_pynput.instances[-1]
+    assert res["aborted"] is True
+    assert res["reason"] == "focus_changed"
+    assert kb.text == "a"
+    assert ("press", "shift") not in [(a, _typed_name(k)) for a, k in kb.events]
+    assert kb.shift_level == 0
 
 
 @pytest.mark.parametrize("profile", ["novice", "slow", "average", "fast", "expert"])

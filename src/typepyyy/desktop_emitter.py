@@ -282,7 +282,7 @@ def _window_belongs_to_current_process(window_handle) -> bool:
             if console_hwnd and int(console_hwnd) == int(window_handle):
                 return True
         return False
-    if sys.platform == "darwin" or os.name == "posix":
+    if sys.platform == "darwin":
         if isinstance(window_handle, tuple) and window_handle:
             handle_pid = window_handle[0]
         elif isinstance(window_handle, int) and not isinstance(window_handle, bool):
@@ -415,7 +415,6 @@ def emit_to_desktop(
         now = time.perf_counter()
         after_pause = (
             event == "down"
-            and keystroke.get("kind") != "modifier"
             and last_dispatch_at > 0.0
             and (now - last_dispatch_at) >= _FOCUS_POLL_INTERVAL_S
         )

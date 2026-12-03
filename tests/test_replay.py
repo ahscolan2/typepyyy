@@ -281,6 +281,15 @@ def test_format_duration_and_timestamp_handle_non_finite_values_safely(bad):
     assert format_timestamp(bad) == "00:00.000"
 
 
+def test_format_duration_and_timestamp_never_emit_negative_zero():
+    assert format_duration(-0.1) == "0 ms"
+    assert format_duration(-0.4) == "0 ms"
+    assert format_duration(-0.0) == "0 ms"
+    assert format_duration(-0.6) == "-1 ms"
+    assert format_duration(-1500.0) == "-1.5 s"
+    assert format_timestamp(-0.1) == "00:00.000"
+
+
 # --- display_char ------------------------------------------------------------
 
 

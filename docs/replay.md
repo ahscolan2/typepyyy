@@ -174,8 +174,9 @@ Platform-specific safety guards and notes:
   `NSWorkspace` state in CLI processes without an `NSRunLoop`), falling back to
   AppKit `NSWorkspace` inside an Objective-C autorelease pool when available.
   Focus polling is throttled to ~25 ms (`_FOCUS_POLL_INTERVAL_S`) during rapid
-  keystrokes while re-verifying focus on keydowns after pauses, and checks
-  parent process PID on macOS/POSIX to catch leaving focus on the CLI terminal.
+  keystrokes while re-verifying focus on keydowns (including Shift) after
+  pauses, and checks parent process PID on macOS to catch leaving focus on the
+  CLI terminal.
   Requires macOS Accessibility / Input Monitoring permissions; Typepyyy warns
   if the `Esc` listener fails to start.
 - **Linux (Wayland note):** When `WAYLAND_DISPLAY` is set, Typepyyy prints a
