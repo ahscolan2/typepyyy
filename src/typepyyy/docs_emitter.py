@@ -21,7 +21,7 @@ import stat
 import sys
 import time
 from typing import Any, Callable, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from typepyyy.emit_common import (
     SHIFTED_TO_BASE,
@@ -61,12 +61,15 @@ _SYMBOL_KEYS = {
 }
 
 _SHIFTED_CHARS = SHIFTED_TO_BASE
+_BASE_TO_SHIFTED: dict[str, str] = {
+    base: shifted for shifted, base in SHIFTED_TO_BASE.items()
+}
 
 _SHIFT_DESCRIPTOR = {
     "code": "ShiftLeft",
     "key": "Shift",
     "windowsVirtualKeyCode": 16,
-    "nativeVirtualKeyCode": 16,
+    "nativeVirtualKeyCode": 160,
     "shift": False,
     "text": None,
 }
@@ -75,7 +78,7 @@ _SHIFT_RIGHT_DESCRIPTOR = {
     "code": "ShiftRight",
     "key": "Shift",
     "windowsVirtualKeyCode": 16,
-    "nativeVirtualKeyCode": 16,
+    "nativeVirtualKeyCode": 161,
     "shift": False,
     "text": None,
 }
@@ -98,17 +101,22 @@ _NAMED_KEYS = {
           "nativeVirtualKeyCode": 32, "shift": False, "text": " "},
 }
 
+_WORKSPACE_PREFIX = r"(?:/a/[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?"
 _DOC_PATH_RE = re.compile(
-    r"/document/(?:u/([0-9]+)/)?d/([A-Za-z0-9_-]+)(?:/.*)?",
+    rf"{_WORKSPACE_PREFIX}/document/(?:u/([0-9]+)/)?d/([A-Za-z0-9_-]+)(?:/(.*))?",
     re.ASCII,
 )
 _PUBLISHED_DOC_RE = re.compile(
-    r"/document/(?:u/[0-9]+/)?d/e/.*",
+    rf"{_WORKSPACE_PREFIX}/document/(?:u/[0-9]+/)?d/e/.*",
     re.ASCII,
 )
 _EDIT_DOC_PATH_RE = re.compile(
-    r"/document/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]+)(?:/(?:edit)?)?",
+    rf"{_WORKSPACE_PREFIX}/document/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]+)(?:/(?:edit/?)?)?",
     re.ASCII,
+)
+_NON_EDIT_SUFFIX_RE = re.compile(
+    r"(?:preview|export|pub)(?:/.*)?",
+    re.ASCII | re.IGNORECASE,
 )
 
 # Transient navigation errors raised by Playwright while the user completes
@@ -120,10 +128,10 @@ _TRANSIENT_NAV_FRAGMENTS = (
     "navigation",
 )
 
-# Save-status selectors: includes locale-independent Docs cloud status icons as
-# well as English aria/tooltip fallbacks.
+# Save-status selectors: require a positive saved state and exclude active
+# saving, offline, reconnecting, or error indicators.
 _SAVED_SELECTORS = (
-    '.docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label]:visible',
+    '.docs-save-indicator-badge:not(.docs-save-indicator-saving):not(.docs-save-indicator-offline):not(.docs-save-indicator-error)[aria-label*="Saved" i]:visible',
     '[aria-label*="Saved to Drive"]:visible',
     '[aria-label*="All changes saved"]:visible',
     '[data-tooltip*="Saved to Drive"]:visible',
@@ -133,7 +141,16 @@ _SAVING_SELECTORS = (
     '[aria-label*="Saving"]:visible',
     '[data-tooltip*="Saving"]:visible',
     '.docs-save-indicator-saving:visible',
+    '.docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label*="Offline" i]:visible',
+    '.docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label*="Unable to save" i]:visible',
+    '.docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label*="Reconnecting" i]:visible',
+    '.docs-save-indicator-offline:not(.docs-save-indicator-saving):visible',
+    '.docs-save-indicator-error:not(.docs-save-indicator-saving):visible',
 )
+
+# Playwright event-loop pumping intervals during live replay.
+_PUMP_IDLE_INTERVAL_S = 0.150
+_PUMP_PRE_DISPATCH_GAP_S = 0.050
 
 _safe_stderr_print = safe_stderr_print
 
@@ -227,6 +244,7 @@ def payloads_for(
         if desc["text"] is not None:
             char_event = _key_event("char", desc, modifiers=modifiers)
             char_event["text"] = desc["text"]
+            char_event["unmodifiedText"] = desc["text"]
             payloads.append(char_event)
         return payloads
 
@@ -263,11 +281,24 @@ def _unshifted_keyup_payload(key: dict[str, Any]) -> dict[str, Any]:
     return _key_event("keyUp", base_desc, modifiers=0)
 
 
+def _shifted_keyup_payload(key: dict[str, Any]) -> dict[str, Any]:
+    """Build a DOM-consistent shifted keyUp payload while Shift is actively held."""
+    if key["kind"] == "backspace":
+        return _key_event("keyUp", _BACKSPACE_DESCRIPTOR, modifiers=_SHIFT_MODIFIER)
+    char = key["char"]
+    if "a" <= char <= "z":
+        shifted_char = char.upper()
+    else:
+        shifted_char = _BASE_TO_SHIFTED.get(char, char)
+    desc = descriptor_for(shifted_char)
+    return _key_event("keyUp", desc, modifiers=_SHIFT_MODIFIER)
+
+
 def parse_doc_target(value: str) -> tuple[str, Optional[str]]:
     """Parse a Google Docs ID or URL into `(doc_id, optional_account_index)`."""
     if not isinstance(value, str):
         raise ValueError("doc_id must be a Google Docs URL or document ID")
-    raw_stripped = value.strip(" ")
+    raw_stripped = value.strip()
     if any(ord(c) < 0x20 or c == "\x7f" or c.isspace() for c in raw_stripped):
         raise ValueError(
             "doc_id must be a Google Docs URL or document ID "
@@ -297,6 +328,12 @@ def parse_doc_target(value: str) -> tuple[str, Optional[str]]:
         match = _DOC_PATH_RE.fullmatch(parsed.path)
         if not match:
             raise ValueError("expected an https://docs.google.com/document/d/... URL")
+        suffix = match.group(3)
+        if suffix and _NON_EDIT_SUFFIX_RE.fullmatch(suffix):
+            raise ValueError(
+                "non-edit Google Docs URLs (/preview, /export, /pub) are read-only; "
+                "pass an editing URL (/document/d/<id>/edit)"
+            )
         return match.group(2), match.group(1)
     if not re.fullmatch(r"[A-Za-z0-9_-]+", raw_stripped, re.ASCII):
         raise ValueError("doc_id must be a Google Docs URL or document ID")
@@ -314,6 +351,8 @@ def is_expected_doc_url(current_url: str, expected_doc_id: str) -> bool:
     if not isinstance(current_url, str) or not current_url:
         return False
     stripped = current_url.strip(" ")
+    if any(ord(c) < 0x20 or c == "\x7f" or c.isspace() for c in stripped):
+        return False
     if not stripped.lower().startswith("https://"):
         return False
     try:
@@ -341,11 +380,12 @@ def _prepare_profile_dir(profile_dir: Optional[str]) -> Path:
             raise ValueError("profile_dir must not contain NUL bytes")
         candidate = Path(raw_profile).expanduser()
 
-    if candidate.is_symlink():
-        raise ValueError(f"profile_dir must not be a symlink: {candidate}")
+    isjunction = getattr(os.path, "isjunction", None)
+    if candidate.is_symlink() or (callable(isjunction) and isjunction(candidate)):
+        raise ValueError(f"profile_dir must not be a symlink or junction: {candidate}")
     candidate = Path(os.path.abspath(candidate))
-    if candidate.is_symlink():
-        raise ValueError(f"profile_dir must not be a symlink: {candidate}")
+    if candidate.is_symlink() or (callable(isjunction) and isjunction(candidate)):
+        raise ValueError(f"profile_dir must not be a symlink or junction: {candidate}")
     if candidate.exists() and not candidate.is_dir():
         raise ValueError(f"profile_dir must be a directory, not a file: {candidate}")
 
@@ -391,9 +431,10 @@ def replay_in_page(
     events: Optional[list] = None,
 ) -> dict[str, Any]:
     """Replay into an already focused Chromium editor, releasing keys on exit."""
+    if record is not None:
+        validate_live_text(record, target="docs")
     if events is None:
         events = list(iter_execution_timeline(record, speed=speed, max_gap_s=max_gap_s))
-        validate_live_text(record)
     else:
         events = list(events)
 
@@ -402,13 +443,31 @@ def replay_in_page(
         for _offset, _ev, payload in events
     )
 
+    url_changed = False
+    last_pump_at = time.perf_counter()
+
+    def _pump_page(*, min_interval_s: float = _PUMP_IDLE_INTERVAL_S) -> None:
+        nonlocal last_pump_at
+        now = time.perf_counter()
+        if (now - last_pump_at) < min_interval_s:
+            return
+        last_pump_at = now
+        wait_fn = getattr(page, "wait_for_timeout", None)
+        if callable(wait_fn) and not page.is_closed():
+            with contextlib.suppress(Exception):
+                wait_fn(0)
+
     def url_mismatch() -> bool:
+        nonlocal url_changed
         if expected_doc_id is None:
             return False
         current = getattr(page, "url", None)
         if not isinstance(current, str):
             return False
-        return not is_expected_doc_url(current, expected_doc_id)
+        if not is_expected_doc_url(current, expected_doc_id):
+            url_changed = True
+            return True
+        return False
 
     def cancelled() -> bool:
         return (
@@ -418,14 +477,18 @@ def replay_in_page(
         )
 
     if cancelled():
-        return {"dispatched": 0, "aborted": True, "duration_s": 0.0}
+        early: dict[str, Any] = {"dispatched": 0, "aborted": True, "duration_s": 0.0}
+        if url_changed:
+            early["reason"] = "url_changed"
+        return early
     cdp = page.context.new_cdp_session(page)
     held: dict[tuple[str, str], dict[str, Any]] = {}
     held_shifts: set[str] = set()
     shift_refcount = 0
 
     def dispatch(event: str, key: dict[str, Any]) -> None:
-        nonlocal shift_refcount
+        nonlocal shift_refcount, last_pump_at
+        _pump_page(min_interval_s=_PUMP_PRE_DISPATCH_GAP_S)
         if key.get("kind") == "modifier" and key.get("modifier") == "shift":
             side = key.get("side", "left")
             if side not in ("left", "right"):
@@ -433,15 +496,16 @@ def replay_in_page(
             if cancelled():
                 raise ReplayCancelled()
             payload = _shift_payload(event, side)
+            if event == "down":
+                held_shifts.add(side)
             try:
                 cdp.send("Input.dispatchKeyEvent", payload)
+                last_pump_at = time.perf_counter()
             except Exception as exc:
                 if cancelled():
                     raise ReplayCancelled() from exc
                 raise
-            if event == "down":
-                held_shifts.add(side)
-            else:
+            if event == "up":
                 held_shifts.discard(side)
             return
 
@@ -452,7 +516,9 @@ def replay_in_page(
         if has_explicit_modifiers:
             if event == "down":
                 payloads = payloads_for(key, "down", include_shift_key=False)
-            elif needs_shift and not held_shifts:
+            elif held_shifts:
+                payloads = [_shifted_keyup_payload(key)]
+            elif needs_shift:
                 payloads = [_unshifted_keyup_payload(key)]
             else:
                 payloads = payloads_for(key, "up", include_shift_key=False)
@@ -461,6 +527,9 @@ def replay_in_page(
             if event == "down":
                 include_shift = needs_shift and shift_refcount == 0
                 payloads = payloads_for(key, "down", include_shift_key=include_shift)
+            elif not needs_shift and held_shifts:
+                include_shift = False
+                payloads = [_shifted_keyup_payload(key)]
             else:
                 include_shift = needs_shift and shift_refcount <= 1
                 payloads = payloads_for(key, "up", include_shift_key=include_shift)
@@ -469,7 +538,6 @@ def replay_in_page(
             for payload in payloads:
                 if cancelled():
                     raise ReplayCancelled()
-                cdp.send("Input.dispatchKeyEvent", payload)
                 ev_type = payload["type"]
                 code = payload["code"]
                 if ev_type == "rawKeyDown":
@@ -483,7 +551,9 @@ def replay_in_page(
                         held[slot] = key
                         if not has_explicit_modifiers and needs_shift and not include_shift:
                             shift_refcount += 1
-                elif ev_type == "keyUp":
+                cdp.send("Input.dispatchKeyEvent", payload)
+                last_pump_at = time.perf_counter()
+                if ev_type == "keyUp":
                     if code == "ShiftLeft":
                         held_shifts.discard("left")
                         shift_refcount = max(0, shift_refcount - 1)
@@ -500,13 +570,23 @@ def replay_in_page(
             raise
 
     try:
-        return run_timeline(events, dispatch, should_abort=cancelled)
+        result = run_timeline(
+            events,
+            dispatch,
+            should_abort=cancelled,
+            pump_fn=_pump_page,
+        )
+        if url_changed and result.get("aborted"):
+            result["reason"] = "url_changed"
+        return result
     finally:
         for key in list(held.values()):
             needs_shift = (
                 key["kind"] != "backspace" and descriptor_for(key["char"])["shift"]
             )
-            if needs_shift and not held_shifts:
+            if held_shifts:
+                cleanup_payloads = [_shifted_keyup_payload(key)]
+            elif needs_shift:
                 cleanup_payloads = [_unshifted_keyup_payload(key)]
             else:
                 cleanup_payloads = payloads_for(key, "up", include_shift_key=False)
@@ -525,15 +605,59 @@ def _is_transient_nav_error(exc: Exception) -> bool:
     return any(fragment in detail for fragment in _TRANSIENT_NAV_FRAGMENTS)
 
 
-def _is_doc_saved(page, save_response_seen: bool) -> bool:
+def _is_matching_save_url(url_str: str, doc_id: str) -> bool:
+    """True if `url_str` is an HTTPS docs.google.com `/save` endpoint for `doc_id`."""
+    if not isinstance(url_str, str) or not url_str:
+        return False
+    if any(ord(c) < 0x20 or c == "\x7f" or c.isspace() for c in url_str):
+        return False
+    parsed = urlparse(url_str)
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if not (
+        parsed.scheme.lower() == "https"
+        and (parsed.hostname or "").lower() == "docs.google.com"
+        and port in (None, 443)
+        and parsed.username is None
+        and parsed.password is None
+        and "/document/" in parsed.path
+        and parsed.path.rstrip("/").endswith("/save")
+    ):
+        return False
+    if f"/d/{doc_id}/" in parsed.path:
+        return True
+    query_ids = parse_qs(parsed.query).get("id", [])
+    return doc_id in query_ids
+
+
+def _is_doc_saving(page) -> bool:
+    """True when Google Docs shows an active saving, offline, or error indicator."""
+    try:
+        for selector in _SAVING_SELECTORS:
+            if page.locator(selector).count():
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _is_doc_saved(
+    page,
+    save_response_seen: bool,
+    *,
+    allow_badge: bool = True,
+) -> bool:
     """Check whether Google Docs shows a visible saved state and is not saving."""
     try:
         for selector in _SAVING_SELECTORS:
             if page.locator(selector).count():
                 return False
-        for selector in _SAVED_SELECTORS:
-            if page.locator(selector).count():
-                return True
+        if allow_badge:
+            for selector in _SAVED_SELECTORS:
+                if page.locator(selector).count():
+                    return True
         if save_response_seen:
             return True
     except Exception:
@@ -567,8 +691,8 @@ def emit_to_google_docs(
     editor_timeout_s = finite_number(editor_timeout_s, "editor_timeout_s", positive=True)
     if browser_channel not in ("chromium", "chrome", "msedge"):
         raise ValueError("browser_channel must be chromium, chrome or msedge")
+    validate_live_text(record, target="docs")
     events = list(iter_execution_timeline(record, speed=speed, max_gap_s=max_gap_s))
-    validate_live_text(record)
     keystrokes = record.get("keystrokes", [])
     url = (
         DOCS_ACCOUNT_EDIT_URL.format(account=account_index, doc_id=doc_id)
@@ -642,7 +766,7 @@ def emit_to_google_docs(
                     page = context.pages[0] if context.pages else context.new_page()
                     if cancelled():
                         raise ReplayCancelled()
-                    goto_timeout_ms = min(60_000, max(1_000, int(editor_timeout_s * 1000)))
+                    goto_timeout_ms = int(min(60.0, max(1.0, editor_timeout_s)) * 1000)
                     page.goto(url, wait_until="domcontentloaded", timeout=goto_timeout_ms)
                     deadline = time.monotonic() + editor_timeout_s
                     while not cancelled():
@@ -705,35 +829,98 @@ def emit_to_google_docs(
                                 "Google Docs browser navigated away from the requested document "
                                 "before typing began."
                             )
-                        last_save_response_at: Optional[float] = None
+                        save_request_started_at: dict[int, float] = {}
+                        pending_post_typing_saves: set[int] = set()
+                        saw_request_events = False
+                        saw_stale_post_typing_response = False
+                        last_save_request_at: Optional[float] = None
+                        fresh_save_response_at: Optional[float] = None
+                        typing_finished_at: Optional[float] = None
+
+                        def _on_request(request) -> None:
+                            nonlocal saw_request_events, last_save_request_at
+                            with contextlib.suppress(Exception):
+                                saw_request_events = True
+                                req_url = str(getattr(request, "url", ""))
+                                if _is_matching_save_url(req_url, doc_id):
+                                    now = time.perf_counter()
+                                    req_id = id(request)
+                                    if len(save_request_started_at) >= 128:
+                                        oldest = next(iter(save_request_started_at))
+                                        save_request_started_at.pop(oldest, None)
+                                        pending_post_typing_saves.discard(oldest)
+                                    save_request_started_at[req_id] = now
+                                    last_save_request_at = now
+                                    if (
+                                        typing_finished_at is not None
+                                        and now >= typing_finished_at
+                                    ):
+                                        pending_post_typing_saves.add(req_id)
+
+                        def _on_request_failed(request) -> None:
+                            with contextlib.suppress(Exception):
+                                req_id = id(request)
+                                save_request_started_at.pop(req_id, None)
+                                pending_post_typing_saves.discard(req_id)
 
                         def _on_response(response) -> None:
-                            nonlocal last_save_response_at
+                            nonlocal fresh_save_response_at, saw_stale_post_typing_response
                             with contextlib.suppress(Exception):
                                 resp_url = str(getattr(response, "url", ""))
-                                if any(
-                                    ord(c) < 0x20 or c == "\x7f" or c.isspace()
-                                    for c in resp_url
-                                ):
+                                req = getattr(response, "request", None)
+                                req_id = id(req) if req is not None else None
+                                req_started = (
+                                    save_request_started_at.pop(req_id, None)
+                                    if req_id is not None
+                                    else None
+                                )
+                                if req_id is not None:
+                                    pending_post_typing_saves.discard(req_id)
+                                if not _is_matching_save_url(resp_url, doc_id):
                                     return
-                                parsed_resp = urlparse(resp_url)
-                                status_code = getattr(response, "status", 0)
-                                if (
-                                    parsed_resp.scheme.lower() == "https"
-                                    and (parsed_resp.hostname or "").lower() == "docs.google.com"
-                                    and parsed_resp.port in (None, 443)
-                                    and parsed_resp.username is None
-                                    and parsed_resp.password is None
-                                    and "/document/" in parsed_resp.path
-                                    and "/save" in parsed_resp.path
-                                    and 200 <= int(status_code) < 300
-                                ):
-                                    last_save_response_at = time.perf_counter()
+                                status_code = int(getattr(response, "status", 0))
+                                if not (200 <= status_code < 300):
+                                    return
+                                now = time.perf_counter()
+                                if typing_finished_at is None:
+                                    return
+                                if req_started is not None:
+                                    if req_started >= typing_finished_at:
+                                        fresh_save_response_at = now
+                                    else:
+                                        saw_stale_post_typing_response = True
+                                elif saw_request_events:
+                                    if (
+                                        last_save_request_at is not None
+                                        and last_save_request_at >= typing_finished_at
+                                        and req is None
+                                    ):
+                                        fresh_save_response_at = now
+                                    else:
+                                        saw_stale_post_typing_response = True
+                                else:
+                                    if now >= typing_finished_at:
+                                        fresh_save_response_at = now
 
                         on_fn = getattr(page, "on", None)
                         if callable(on_fn):
                             with contextlib.suppress(Exception):
+                                on_fn("request", _on_request)
+                            with contextlib.suppress(Exception):
+                                on_fn("requestfailed", _on_request_failed)
+                            with contextlib.suppress(Exception):
                                 on_fn("response", _on_response)
+
+                        # Re-verify URL right before dispatching cursor jump to
+                        # close any TOCTOU window after listener setup.
+                        current_url = getattr(page, "url", None)
+                        if isinstance(current_url, str) and not is_expected_doc_url(
+                            current_url, doc_id
+                        ):
+                            raise RuntimeError(
+                                "Google Docs browser navigated away from the requested document "
+                                "before typing began."
+                            )
 
                         typing_started = True
                         page.keyboard.press(
@@ -755,18 +942,39 @@ def emit_to_google_docs(
                         typing_finished_at = time.perf_counter()
                         if not clock["aborted"]:
                             status("Typing finished. Waiting for Google Docs to save...")
+                            saw_saving_after_typing = False
                             # Allow Docs' client debounce to trigger a save before
-                            # checking visible save indicators or /save responses.
-                            page.wait_for_timeout(1200)
-                            save_deadline = time.monotonic() + 30
-                            while not cancelled() and time.monotonic() < save_deadline:
-                                fresh_save_response = (
-                                    last_save_response_at is not None
-                                    and last_save_response_at >= typing_finished_at
-                                )
-                                if _is_doc_saved(page, fresh_save_response):
-                                    saved = True
+                            # checking visible save indicators or /save responses,
+                            # chunked so stop/cancel responds promptly.
+                            debounce_deadline = time.monotonic() + 1.2
+                            for _ in range(12):
+                                if cancelled() or time.monotonic() >= debounce_deadline:
                                     break
+                                if _is_doc_saving(page):
+                                    saw_saving_after_typing = True
+                                page.wait_for_timeout(100)
+                            save_deadline = time.monotonic() + 30
+                            stale_badge_grace_until = time.monotonic() + 2.0
+                            while not cancelled() and time.monotonic() < save_deadline:
+                                if _is_doc_saving(page):
+                                    saw_saving_after_typing = True
+                                fresh_save_response = (
+                                    fresh_save_response_at is not None
+                                    and fresh_save_response_at >= typing_finished_at
+                                )
+                                if not pending_post_typing_saves:
+                                    allow_badge = (
+                                        saw_saving_after_typing
+                                        or not saw_stale_post_typing_response
+                                        or time.monotonic() >= stale_badge_grace_until
+                                    )
+                                    if _is_doc_saved(
+                                        page,
+                                        fresh_save_response,
+                                        allow_badge=allow_badge,
+                                    ):
+                                        saved = True
+                                        break
                                 page.wait_for_timeout(250)
                             if cancelled():
                                 clock["aborted"] = True
@@ -802,7 +1010,7 @@ def emit_to_google_docs(
     state = "aborted" if aborted else "finished"
     status(f"{state}: {clock['dispatched']} key events in {clock['duration_s']:.1f}s")
 
-    return {
+    summary: dict[str, Any] = {
         "emitter": "docs",
         "doc_id": doc_id,
         "url": url,
@@ -812,3 +1020,6 @@ def emit_to_google_docs(
         "duration_s": clock["duration_s"],
         "saved": saved,
     }
+    if clock.get("reason"):
+        summary["reason"] = clock["reason"]
+    return summary
