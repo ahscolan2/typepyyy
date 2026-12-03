@@ -42,6 +42,14 @@ WATERMARK = {
 # memory exhaustion during record expansion.
 MAX_INPUT_BYTES = 10 * 1024 * 1024
 
+# Safe numeric bounds for live-replay timing options (preventing float overflow
+# or underflow when scaling timelines or converting timeouts to milliseconds).
+MIN_EMIT_SPEED = 1e-4
+MAX_EMIT_SPEED = 1e4
+MAX_EMIT_MAX_GAP_S = 86_400.0
+MIN_EDITOR_TIMEOUT_S = 1.0
+MAX_EDITOR_TIMEOUT_S = 86_400.0
+
 _ESCAPED_AT_RE = re.compile(r"\\+@")
 
 
@@ -196,10 +204,14 @@ def _write_exclusive_posix(path: Path, payload: str) -> None:
         raise FileExistsError(
             f"{path} already exists; pass --force to overwrite"
         ) from None
+    handle = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        with handle:
             handle.write(payload)
     except BaseException:
+        if handle is None:
+            os.close(fd)
         path.unlink(missing_ok=True)
         raise
 
@@ -220,14 +232,18 @@ def write_output(path: Path, payload: str, *, overwrite: bool = False) -> None:
             stream.write(payload)
         if overwrite:
             os.replace(temporary, path)
+            temporary = None
         else:
             # Windows rename refuses an existing destination and works on
             # FAT/exFAT. On POSIX try os.link first for atomic publish, and
             # fall back to O_CREAT|O_EXCL when the filesystem does not support
             # hard links (e.g. FAT32, exFAT, SMB/CIFS, FUSE).
             try:
-                publish = os.rename if os.name == "nt" else os.link
-                publish(temporary, path)
+                if os.name == "nt":
+                    os.rename(temporary, path)
+                    temporary = None
+                else:
+                    os.link(temporary, path)
             except FileExistsError:
                 raise FileExistsError(
                     f"{path} already exists; pass --force to overwrite"
@@ -257,7 +273,7 @@ def _positive_float(value: str) -> float:
         raise argparse.ArgumentTypeError(
             f"must be finite and greater than 0, got {value}"
         )
-    return number
+    return number + 0.0
 
 
 def _non_negative_float(value: str) -> float:
@@ -269,7 +285,38 @@ def _non_negative_float(value: str) -> float:
         raise argparse.ArgumentTypeError(
             f"must be finite and 0 or greater, got {value}"
         )
-    return number
+    return number + 0.0
+
+
+def _bounded_float(
+    *,
+    low: float,
+    high: float,
+    low_inclusive: bool = True,
+    high_inclusive: bool = True,
+) -> Callable[[str], float]:
+    """Build an argparse validator for finite floats within a safe numeric range."""
+    lo_sym = "[" if low_inclusive else "("
+    hi_sym = "]" if high_inclusive else ")"
+
+    def _validate(value: str) -> float:
+        try:
+            number = float(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"expected a number, got {value!r}"
+            ) from None
+        if not math.isfinite(number):
+            raise argparse.ArgumentTypeError(f"must be finite, got {value}")
+        too_low = number < low if low_inclusive else number <= low
+        too_high = number > high if high_inclusive else number >= high
+        if too_low or too_high:
+            raise argparse.ArgumentTypeError(
+                f"must be finite and in {lo_sym}{low:g}, {high:g}{hi_sym}, got {value}"
+            )
+        return number + 0.0
+
+    return _validate
 
 
 def _non_negative_int(value: str) -> int:
@@ -280,6 +327,18 @@ def _non_negative_int(value: str) -> int:
     if number < 0:
         raise argparse.ArgumentTypeError(
             f"must be 0 or greater, got {value}"
+        )
+    return number
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected an integer, got {value!r}") from None
+    if number <= 0:
+        raise argparse.ArgumentTypeError(
+            f"must be greater than 0, got {value}"
         )
     return number
 
@@ -318,7 +377,7 @@ def format_preset_list() -> str:
 
 
 def apply_preset_to_args(args: argparse.Namespace) -> None:
-    """Apply a named preset's generator defaults for flags not explicitly passed."""
+    """Apply a named preset's generator and replay-timing defaults for unset flags."""
     preset_name = getattr(args, "preset", None)
     if preset_name is None:
         return
@@ -334,6 +393,10 @@ def apply_preset_to_args(args: argparse.Namespace) -> None:
     for key, value in preset_kwargs.items():
         if key not in explicit:
             setattr(args, key, value)
+    if "emit_speed" not in explicit:
+        args.emit_speed = preset.emit_speed
+    if "emit_max_gap_s" not in explicit:
+        args.emit_max_gap_s = preset.emit_max_gap_s
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -367,8 +430,9 @@ Examples:
     parser.add_argument(
         "--preset", default=None,
         help=(
-            "Load generator parameter defaults from a named preset "
-            "(see --list-presets); explicit CLI flags take precedence"
+            "Load generator and replay-timing defaults (--emit-speed, "
+            "--emit-max-gap-s) from a named preset (see --list-presets) "
+            "without auto-enabling --emit; explicit CLI flags take precedence"
         ),
     )
     parser.add_argument(
@@ -412,7 +476,7 @@ Examples:
     parser.add_argument(
         "--typo-rate",
         action=_TrackingStoreAction,
-        type=float,
+        type=_bounded_float(low=0.0, high=1.0),
         default=ms.TYPO_RATE,
         help=f"Per-character typo probability (default: {ms.TYPO_RATE})",
     )
@@ -423,15 +487,17 @@ Examples:
         default=ms.TYPO_MODEL_DEFAULT,
         help=(
             "Error repertoire the typo budget is spent on: 'neighbor' is the "
-            "single-character neighbour-key slip, 'rich' adds exchanges, "
-            "stutters, anticipations and perseverations from error_models "
-            f"(default: {ms.TYPO_MODEL_DEFAULT})"
+            "single-character neighbour-key slip; 'rich' enables all 11 error "
+            "kinds (neighbor, omission, insertion, exchange, stutter, "
+            "hand_mirror, anticipation, perseveration, shift_miss, "
+            "shift_sticky, lexical_slip) plus delayed spillover, false starts, "
+            f"and word-boundary revisions (default: {ms.TYPO_MODEL_DEFAULT})"
         ),
     )
     parser.add_argument(
         "--r-burst-probability",
         action=_TrackingStoreAction,
-        type=float,
+        type=_bounded_float(low=0.0, high=1.0),
         default=ms.R_BURST_PROBABILITY,
         help=(
             "Probability a burst ends in a revision "
@@ -441,7 +507,7 @@ Examples:
     parser.add_argument(
         "--structural-revision-rate",
         action=_TrackingStoreAction,
-        type=float,
+        type=_bounded_float(low=0.0, high=1.0),
         default=ms.STRUCTURAL_REVISION_RATE,
         help=(
             "Probability at each completed sentence of deleting the whole "
@@ -452,7 +518,7 @@ Examples:
     parser.add_argument(
         "--session-chars",
         action=_TrackingStoreAction,
-        type=int,
+        type=_positive_int,
         default=None,
         help=(
             "Force a writing session to end after this many characters. "
@@ -463,7 +529,7 @@ Examples:
     parser.add_argument(
         "--target-autocorrelation",
         action=_TrackingStoreAction,
-        type=float,
+        type=_bounded_float(low=0.0, high=te.AR1_PHI, high_inclusive=False),
         default=None,
         help=(
             "Target lag-1 autocorrelation of the motor inter-key intervals "
@@ -474,7 +540,7 @@ Examples:
     parser.add_argument(
         "--fatigue-rate",
         action=_TrackingStoreAction,
-        type=float,
+        type=_bounded_float(low=0.0, high=te.MAX_FATIGUE_RATE),
         default=te.FATIGUE_RATE,
         help=(
             "Fraction per ten minutes of active typing by which motor "
@@ -485,7 +551,7 @@ Examples:
     parser.add_argument(
         "--warmup-strength",
         action=_TrackingStoreAction,
-        type=float,
+        type=_bounded_float(low=0.0, high=1.0, high_inclusive=False),
         default=te.WARMUP_STRENGTH,
         help=(
             "Initial fractional slowness of motor intervals, decaying over "
@@ -496,7 +562,7 @@ Examples:
     parser.add_argument(
         "--familiarity-boost",
         action=_TrackingStoreAction,
-        type=float,
+        type=_bounded_float(low=0.0, high=1.0, high_inclusive=False),
         default=te.FAMILIARITY_BOOST,
         help=(
             "Speedup on digraphs already typed in this document "
@@ -526,11 +592,20 @@ Examples:
         help="Google Docs document URL or ID; required with --emit docs",
     )
     parser.add_argument(
-        "--emit-speed", type=_positive_float, default=1.0,
-        help="Playback speed multiplier for --emit (default: 1.0)",
+        "--emit-speed",
+        action=_TrackingStoreAction,
+        type=_bounded_float(low=MIN_EMIT_SPEED, high=MAX_EMIT_SPEED),
+        default=1.0,
+        help=(
+            "Playback speed multiplier for --emit "
+            f"(default: 1.0; range {MIN_EMIT_SPEED:g}-{MAX_EMIT_SPEED:g})"
+        ),
     )
     parser.add_argument(
-        "--emit-max-gap-s", type=_non_negative_float, default=None,
+        "--emit-max-gap-s",
+        action=_TrackingStoreAction,
+        type=_bounded_float(low=0.0, high=MAX_EMIT_MAX_GAP_S),
+        default=None,
         help=(
             "Shorten silences longer than this to exactly this many seconds "
             "during --emit (default: keep the record's faithful timing)"
@@ -557,8 +632,13 @@ Examples:
         help="Browser for --emit docs (default: Playwright's chromium)",
     )
     parser.add_argument(
-        "--editor-timeout-s", type=_positive_float, default=300.0,
-        help="Seconds to allow for sign-in and editor readiness (default: 300)",
+        "--editor-timeout-s",
+        type=_bounded_float(low=MIN_EDITOR_TIMEOUT_S, high=MAX_EDITOR_TIMEOUT_S),
+        default=300.0,
+        help=(
+            "Seconds to allow for sign-in and editor readiness "
+            f"(default: 300; range {MIN_EDITOR_TIMEOUT_S:g}-{MAX_EDITOR_TIMEOUT_S:g})"
+        ),
     )
     return parser
 
@@ -608,6 +688,29 @@ def emit_record(
     )
 
 
+def _write_stderr(message: str) -> None:
+    """Write a line to stderr safely even when stderr is None or non-UTF-8."""
+    stream = sys.stderr
+    if stream is None:
+        return
+    text = f"{message}\n"
+    try:
+        stream.write(text)
+        stream.flush()
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="replace").decode(
+            encoding, errors="replace"
+        )
+        try:
+            stream.write(safe)
+            stream.flush()
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
 def main(argv: Optional[list] = None) -> int:
     reconfigure_stdout = getattr(sys.stdout, "reconfigure", None)
     if reconfigure_stdout is not None:
@@ -615,9 +718,18 @@ def main(argv: Optional[list] = None) -> int:
             reconfigure_stdout(encoding="utf-8")
         except (ValueError, OSError):
             pass
+    reconfigure_stderr = getattr(sys.stderr, "reconfigure", None)
+    if reconfigure_stderr is not None:
+        try:
+            reconfigure_stderr(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
     args = build_parser().parse_args(argv)
 
     if args.list_presets:
+        if sys.stdout is None:
+            _write_stderr("error: stdout is not available")
+            return 1
         sys.stdout.write(format_preset_list())
         sys.stdout.flush()
         return 0
@@ -646,6 +758,10 @@ def main(argv: Optional[list] = None) -> int:
                 raise FileExistsError(
                     f"{args.output} already exists; pass --force to overwrite"
                 )
+        elif sys.stdout is None:
+            raise OSError(
+                "stdout is not available; pass --output to write to a file"
+            )
 
         text = load_text(args.text)
 
@@ -681,28 +797,31 @@ def main(argv: Optional[list] = None) -> int:
 
         if out_path is not None:
             write_output(out_path, payload, overwrite=args.force)
-            print(f"Wrote {out_path}", file=sys.stderr)
+            _write_stderr(f"Wrote {out_path}")
         else:
+            if sys.stdout is None:
+                raise OSError(
+                    "stdout is not available; pass --output to write to a file"
+                )
             sys.stdout.write(payload)
             sys.stdout.flush()
 
         if args.verbose:
-            print(summary_line(record), file=sys.stderr)
+            _write_stderr(summary_line(record))
 
         if args.stats:
-            print(
+            _write_stderr(
                 diagnostics.format_realism_report(
                     record,
                     emit_speed=args.emit_speed,
                     emit_max_gap_s=args.emit_max_gap_s,
                     emit_target=args.emit,
-                ),
-                file=sys.stderr,
+                )
             )
 
         if args.emit:
             summary = emit_record(record, args)
-            print(f"emission: {summary}", file=sys.stderr)
+            _write_stderr(f"emission: {summary}")
             if summary.get("aborted"):
                 return 130
 
@@ -710,7 +829,7 @@ def main(argv: Optional[list] = None) -> int:
         FileNotFoundError, FileExistsError, ValueError, TypeError, OSError,
         ImportError, RuntimeError, OverflowError,
     ) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        _write_stderr(f"error: {exc}")
         return 1
     except KeyboardInterrupt:
         return 130

@@ -1,11 +1,14 @@
 """Built-in writing setups and per-user storage paths for Typepyyy."""
 
+from collections.abc import Mapping
 import contextlib
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 import stat
 import sys
+from types import MappingProxyType
 from typing import Any
 
 from typepyyy import __version__
@@ -13,6 +16,7 @@ from typepyyy import macro_scripter as ms
 from typepyyy import timing_engine as te
 
 APP_NAME = "Typepyyy"
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 
 # Default browser channel for the desktop GUI (uses installed Chrome so the
 # packaged Windows EXE does not require bundled Playwright Chromium binaries).
@@ -36,14 +40,35 @@ CHECK_TEXT = (
 )
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True if `path` is a symlink or Windows NTFS junction/reparse point."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        with contextlib.suppress(OSError):
+            if is_junction():
+                return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    if file_attrs and (file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
+        return True
+    return False
+
+
 def _ensure_private_dir(path: Path) -> Path:
     """Create `path` and restrict permissions to owner-only on POSIX.
 
-    Refuses symlinks before creating or tightening permissions so a symlinked
-    directory target is never modified.
+    Refuses symlinks and Windows NTFS junctions before creating or tightening
+    permissions so a linked directory target is never modified.
     """
-    if path.is_symlink():
-        raise OSError(f"Refusing symlink directory: {path}")
+    if _is_link_or_junction(path):
+        raise OSError(f"Refusing symlink or junction directory: {path}")
     if os.name == "posix":
         if not path.parent.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -74,8 +99,8 @@ def _ensure_private_dir(path: Path) -> Path:
         return path
 
     path.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink() or not path.is_dir():
-        raise OSError(f"Refusing non-directory or symlink path: {path}")
+    if _is_link_or_junction(path) or not path.is_dir():
+        raise OSError(f"Refusing non-directory, symlink, or junction path: {path}")
     return path
 
 
@@ -86,8 +111,9 @@ def _resolve_base_data_dir() -> Path:
         if "\x00" in override:
             raise ValueError("TYPEPYYY_DATA_DIR must not contain NUL bytes")
         override_path = Path(override)
-        if override_path.is_absolute():
-            return override_path
+        if not override_path.is_absolute():
+            raise ValueError("TYPEPYYY_DATA_DIR must be an absolute path")
+        return override_path
 
     if sys.platform == "win32":
         local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
@@ -167,7 +193,70 @@ def default_emit_options() -> dict[str, Any]:
     }
 
 
-def _validate_preset_parameters(slug: str, parameters: dict[str, Any]) -> None:
+def _parse_preset_int(slug: str, key: str, value: Any, *, min_value: int) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"Preset {slug!r} parameter {key!r} must be an integer, got {value!r}")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        try:
+            parsed = int(text)
+        except ValueError:
+            raise ValueError(
+                f"Preset {slug!r} parameter {key!r} must be an integer, got {value!r}"
+            ) from None
+    else:
+        raise ValueError(
+            f"Preset {slug!r} parameter {key!r} must be an integer, got {value!r}"
+        )
+    if parsed < min_value:
+        raise ValueError(
+            f"Preset {slug!r} parameter {key!r} must be >= {min_value}, got {parsed}"
+        )
+    return parsed
+
+
+def _parse_preset_float(
+    slug: str,
+    key: str,
+    value: Any,
+    *,
+    low: float,
+    high: float,
+    high_inclusive: bool = True,
+) -> float:
+    if isinstance(value, bool):
+        raise ValueError(
+            f"Preset {slug!r} parameter {key!r} must be a finite number, got {value!r}"
+        )
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+    elif isinstance(value, str):
+        try:
+            parsed = float(value.strip())
+        except ValueError:
+            raise ValueError(
+                f"Preset {slug!r} parameter {key!r} must be a finite number, got {value!r}"
+            ) from None
+    else:
+        raise ValueError(
+            f"Preset {slug!r} parameter {key!r} must be a finite number, got {value!r}"
+        )
+    if not math.isfinite(parsed):
+        raise ValueError(
+            f"Preset {slug!r} parameter {key!r} must be finite, got {value!r}"
+        )
+    too_high = parsed > high if high_inclusive else parsed >= high
+    if parsed < low or too_high:
+        bracket = "]" if high_inclusive else ")"
+        raise ValueError(
+            f"Preset {slug!r} parameter {key!r} must be in [{low}, {high}{bracket}, got {parsed}"
+        )
+    return parsed + 0.0
+
+
+def _validate_preset_parameters(slug: str, parameters: Mapping[str, Any]) -> None:
     valid_keys = frozenset(default_parameter_strings())
     unknown = sorted(set(parameters) - valid_keys)
     if unknown:
@@ -176,6 +265,88 @@ def _validate_preset_parameters(slug: str, parameters: dict[str, Any]) -> None:
         )
     if "profile" in parameters:
         te.get_profile(str(parameters["profile"]))
+    if "typo_model" in parameters:
+        raw_model = parameters["typo_model"]
+        if not isinstance(raw_model, str):
+            raise ValueError(
+                f"Preset {slug!r} parameter 'typo_model' must be a string, got {raw_model!r}"
+            )
+        normalized_model = raw_model.strip().lower()
+        if normalized_model not in ms.TYPO_MODELS:
+            options = " or ".join(repr(name) for name in ms.TYPO_MODELS)
+            raise ValueError(
+                f"Preset {slug!r} parameter 'typo_model' must be {options}, got {raw_model!r}"
+            )
+    if "seed" in parameters and parameters["seed"] not in (None, ""):
+        _parse_preset_int(slug, "seed", parameters["seed"], min_value=0)
+    if "session_chars" in parameters and parameters["session_chars"] not in (None, ""):
+        _parse_preset_int(slug, "session_chars", parameters["session_chars"], min_value=1)
+    for key in ("typo_rate", "r_burst_probability", "structural_revision_rate"):
+        if key in parameters and parameters[key] not in (None, ""):
+            _parse_preset_float(slug, key, parameters[key], low=0.0, high=1.0)
+    if (
+        "target_autocorrelation" in parameters
+        and parameters["target_autocorrelation"] not in (None, "")
+    ):
+        _parse_preset_float(
+            slug,
+            "target_autocorrelation",
+            parameters["target_autocorrelation"],
+            low=0.0,
+            high=te.AR1_PHI,
+            high_inclusive=False,
+        )
+    if "fatigue_rate" in parameters and parameters["fatigue_rate"] not in (None, ""):
+        _parse_preset_float(
+            slug,
+            "fatigue_rate",
+            parameters["fatigue_rate"],
+            low=0.0,
+            high=te.MAX_FATIGUE_RATE,
+        )
+    for key in ("warmup_strength", "familiarity_boost"):
+        if key in parameters and parameters[key] not in (None, ""):
+            _parse_preset_float(
+                slug,
+                key,
+                parameters[key],
+                low=0.0,
+                high=1.0,
+                high_inclusive=False,
+            )
+
+
+def _validate_preset_emit_timing(
+    slug: str, emit_speed: float, emit_max_gap_s: float | None
+) -> tuple[float, float | None]:
+    if isinstance(emit_speed, bool) or not isinstance(emit_speed, (int, float)):
+        raise ValueError(
+            f"Preset {slug!r} emit_speed must be a finite positive number, got {emit_speed!r}"
+        )
+    speed = float(emit_speed)
+    if not math.isfinite(speed) or speed <= 0.0:
+        raise ValueError(
+            f"Preset {slug!r} emit_speed must be finite and > 0, got {emit_speed!r}"
+        )
+
+    gap: float | None = None
+    if emit_max_gap_s is not None:
+        if isinstance(emit_max_gap_s, bool) or not isinstance(
+            emit_max_gap_s, (int, float)
+        ):
+            raise ValueError(
+                f"Preset {slug!r} emit_max_gap_s must be a finite non-negative number, "
+                f"got {emit_max_gap_s!r}"
+            )
+        gap = float(emit_max_gap_s)
+        if not math.isfinite(gap) or gap < 0.0:
+            raise ValueError(
+                f"Preset {slug!r} emit_max_gap_s must be finite and >= 0, "
+                f"got {emit_max_gap_s!r}"
+            )
+        gap += 0.0
+
+    return speed + 0.0, gap
 
 
 @dataclass(frozen=True)
@@ -184,13 +355,19 @@ class Preset:
     name: str
     description: str
     sample_text: str = PARAGRAPH
-    parameters: dict[str, Any] = field(default_factory=dict)
+    parameters: Mapping[str, Any] = field(default_factory=dict)
     emit_enabled: bool = False
     emit_speed: float = 1.0
     emit_max_gap_s: float | None = None
 
     def __post_init__(self) -> None:
         _validate_preset_parameters(self.slug, self.parameters)
+        speed, max_gap = _validate_preset_emit_timing(
+            self.slug, self.emit_speed, self.emit_max_gap_s
+        )
+        object.__setattr__(self, "parameters", MappingProxyType(dict(self.parameters)))
+        object.__setattr__(self, "emit_speed", speed)
+        object.__setattr__(self, "emit_max_gap_s", max_gap)
 
     def to_gui_parameters(self) -> dict[str, str]:
         _validate_preset_parameters(self.slug, self.parameters)
@@ -264,11 +441,11 @@ BUILTIN_PRESETS = (
         "Beginner or careful draft (~26 WPM): rich errors, frequent revisions, and noticeable fatigue.",
         parameters={
             "profile": "novice",
-            "typo_rate": "0.05",
+            "typo_rate": 0.05,
             "typo_model": "rich",
-            "r_burst_probability": "0.30",
-            "structural_revision_rate": "0.10",
-            "fatigue_rate": "0.05",
+            "r_burst_probability": 0.30,
+            "structural_revision_rate": 0.10,
+            "fatigue_rate": 0.05,
         },
         emit_enabled=False,
     ),
@@ -278,10 +455,10 @@ BUILTIN_PRESETS = (
         "Everyday adult essay drafting (~52 WPM): balanced rhythm with rich errors and natural revisions.",
         parameters={
             "profile": "average",
-            "typo_rate": "0.035",
+            "typo_rate": 0.035,
             "typo_model": "rich",
-            "r_burst_probability": "0.22",
-            "structural_revision_rate": "0.08",
+            "r_burst_probability": 0.22,
+            "structural_revision_rate": 0.08,
         },
         emit_enabled=False,
     ),
@@ -291,11 +468,11 @@ BUILTIN_PRESETS = (
         "Proficient touch typist (~74 WPM): rich errors, steady bursts, and stronger digraph familiarity.",
         parameters={
             "profile": "fast",
-            "typo_rate": "0.03",
+            "typo_rate": 0.03,
             "typo_model": "rich",
-            "r_burst_probability": "0.18",
-            "structural_revision_rate": "0.06",
-            "familiarity_boost": "0.10",
+            "r_burst_probability": 0.18,
+            "structural_revision_rate": 0.06,
+            "familiarity_boost": 0.10,
         },
         emit_enabled=False,
     ),
@@ -305,12 +482,12 @@ BUILTIN_PRESETS = (
         "High-speed touch typist (~100 WPM): rich errors, rapid flow, light warmup, and strong familiarity.",
         parameters={
             "profile": "expert",
-            "typo_rate": "0.025",
+            "typo_rate": 0.025,
             "typo_model": "rich",
-            "r_burst_probability": "0.12",
-            "structural_revision_rate": "0.04",
-            "warmup_strength": "0.06",
-            "familiarity_boost": "0.12",
+            "r_burst_probability": 0.12,
+            "structural_revision_rate": 0.04,
+            "warmup_strength": 0.06,
+            "familiarity_boost": 0.12,
         },
         emit_enabled=False,
     ),

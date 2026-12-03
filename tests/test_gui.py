@@ -9,14 +9,22 @@ enable/disable state of the emission controls), and every such test skips
 cleanly when tkinter or a display is unavailable.
 """
 
+import math
+import subprocess
+import sys
 import time
 
 import pytest
 
-tk = pytest.importorskip("tkinter")
+from typepyyy import gui_state
+from typepyyy import main
 
-from typepyyy import main  # noqa: E402
-from typepyyy import gui  # noqa: E402
+try:
+    import tkinter as tk
+    from typepyyy import gui
+except ImportError:
+    tk = None  # type: ignore[assignment]
+    gui = None  # type: ignore[assignment]
 
 TEXT = "Academic integrity matters.\nSecond line."
 
@@ -29,6 +37,8 @@ CLI_EMIT_KEYS = (
 @pytest.fixture
 def dialogs(monkeypatch):
     """Capture messagebox calls instead of popping a (blocking) dialog."""
+    if tk is None or gui is None:
+        pytest.skip("tkinter is not available")
     calls = []
     monkeypatch.setattr(
         gui.messagebox, "showerror",
@@ -57,6 +67,8 @@ def root():
     Windows intermittently fails with a TclError that looks like a missing
     display - so they all share this one.
     """
+    if tk is None or gui is None:
+        pytest.skip("tkinter is not available")
     try:
         root = tk.Tk()
     except tk.TclError:
@@ -89,9 +101,9 @@ def pump(app, timeout=15.0):
 
 def test_defaults_match_the_cli_parser():
     args = main.build_parser().parse_args(["-t", "x"])
-    raw = gui.default_parameter_strings()
+    raw = gui_state.default_parameter_strings()
     assert raw["profile"] == args.profile
-    kwargs = gui.collect_parameters(raw)
+    kwargs = gui_state.collect_parameters(raw)
     # Every default the window ships, interpreted as the CLI would.
     assert kwargs == {
         "profile": args.profile,
@@ -109,14 +121,14 @@ def test_defaults_match_the_cli_parser():
 
 
 def test_a_bogus_typo_model_is_rejected_with_a_message():
-    raw = gui.default_parameter_strings()
+    raw = gui_state.default_parameter_strings()
     raw["typo_model"] = "cognitive"
     with pytest.raises(ValueError, match="'neighbor' or 'rich'"):
-        gui.collect_parameters(raw)
+        gui_state.collect_parameters(raw)
 
 
 def test_collect_parameters_parses_every_field():
-    raw = gui.default_parameter_strings()
+    raw = gui_state.default_parameter_strings()
     raw.update({
         "profile": "fast",
         "seed": "42",
@@ -130,7 +142,7 @@ def test_collect_parameters_parses_every_field():
         "warmup_strength": "0.0",
         "familiarity_boost": "0.15",
     })
-    assert gui.collect_parameters(raw) == {
+    assert gui_state.collect_parameters(raw) == {
         "profile": "fast",
         "seed": 42,
         "typo_rate": 0.05,
@@ -172,10 +184,10 @@ def test_collect_parameters_parses_every_field():
     ],
 )
 def test_collect_parameters_rejects_out_of_range_values(key, bad, fragment):
-    raw = gui.default_parameter_strings()
+    raw = gui_state.default_parameter_strings()
     raw[key] = bad
     with pytest.raises(ValueError, match=fragment):
-        gui.collect_parameters(raw)
+        gui_state.collect_parameters(raw)
 
 
 # --- format mapping ------------------------------------------------------------
@@ -188,20 +200,20 @@ def record():
 
 def test_gui_default_format_matches_the_cli_default():
     args = main.build_parser().parse_args(["-t", "x"])
-    assert gui.DEFAULT_FORMAT == args.format
+    assert gui_state.DEFAULT_FORMAT == args.format
 
 
 @pytest.mark.parametrize("fmt", ["json", "replay", "replay-full"])
 def test_render_output_matches_the_cli_rendering(record, fmt):
-    assert gui.render_output(record, fmt) == main.render_record(record, fmt)
+    assert gui_state.render_output(record, fmt) == main.render_record(record, fmt)
 
 
 def test_every_format_choice_matches_a_cli_format():
     parser = main.build_parser()
     format_action = next(a for a in parser._actions if a.dest == "format")
-    for value, _label in gui.OUTPUT_FORMATS:
+    for value, _label in gui_state.OUTPUT_FORMATS:
         assert value in format_action.choices
-        assert value in gui.FORMAT_EXTENSIONS
+        assert value in gui_state.FORMAT_EXTENSIONS
 
 
 def test_summary_line_matches_the_cli_verbose_format(record):
@@ -214,16 +226,16 @@ def test_summary_line_matches_the_cli_verbose_format(record):
         f"{stats['wpm_active']:.1f} WPM active, "
         f"lag-1 autocorrelation {stats['lag1_autocorrelation']:.3f}"
     )
-    assert gui.summary_line(record) == expected
+    assert main.summary_line(record) == expected
 
 
 # --- determinism wiring --------------------------------------------------------
 
 
 def test_gui_code_path_reproduces_the_cli_record():
-    raw = gui.default_parameter_strings()
+    raw = gui_state.default_parameter_strings()
     raw["seed"] = "42"
-    kwargs = gui.collect_parameters(raw)
+    kwargs = gui_state.collect_parameters(raw)
     via_gui = main.generate_full_output(TEXT, **kwargs)
     via_cli = main.generate_full_output(
         TEXT,
@@ -236,7 +248,9 @@ def test_gui_code_path_reproduces_the_cli_record():
 
 
 def test_the_same_seed_gives_the_same_record_twice():
-    kwargs = gui.collect_parameters({**gui.default_parameter_strings(), "seed": "7"})
+    kwargs = gui_state.collect_parameters(
+        {**gui_state.default_parameter_strings(), "seed": "7"}
+    )
     assert main.generate_full_output(TEXT, **kwargs) == main.generate_full_output(
         TEXT, **kwargs
     )
@@ -246,11 +260,11 @@ def test_the_same_seed_gives_the_same_record_twice():
 
 
 def test_emission_off_by_default_like_the_cli():
-    assert gui.collect_emit_options(gui.default_emit_options()) is None
+    assert gui_state.collect_emit_options(gui_state.default_emit_options()) is None
 
 
 def test_emit_namespace_matches_the_cli_parser_shape():
-    raw = gui.default_emit_options()
+    raw = gui_state.default_emit_options()
     raw.update({
         "enabled": True,
         "target": "docs",
@@ -260,7 +274,7 @@ def test_emit_namespace_matches_the_cli_parser_shape():
         "headless": True,
         "browser_profile": "some-profile",
     })
-    ns = gui.collect_emit_options(raw)
+    ns = gui_state.collect_emit_options(raw)
     cli = main.build_parser().parse_args([
         "-t", "x", "--emit", "docs", "--doc-id", "abc123",
         "--emit-speed", "2.0", "--emit-max-gap-s", "0.5", "--headless",
@@ -271,9 +285,9 @@ def test_emit_namespace_matches_the_cli_parser_shape():
 
 
 def test_emit_desktop_needs_no_doc_id():
-    raw = gui.default_emit_options()
+    raw = gui_state.default_emit_options()
     raw.update({"enabled": True, "target": "desktop"})
-    ns = gui.collect_emit_options(raw)
+    ns = gui_state.collect_emit_options(raw)
     assert ns.emit == "desktop"
     assert ns.doc_id is None
 
@@ -290,17 +304,17 @@ def test_emit_desktop_needs_no_doc_id():
     ],
 )
 def test_collect_emit_options_rejects_bad_values(patch, fragment):
-    raw = gui.default_emit_options()
+    raw = gui_state.default_emit_options()
     raw.update({"enabled": True, "target": "docs", "doc_id": "abc123"})
     raw.update(patch)
     with pytest.raises(ValueError, match=fragment):
-        gui.collect_emit_options(raw)
+        gui_state.collect_emit_options(raw)
 
 
 def test_browser_profile_default_is_writable_user_storage():
     from typepyyy.presets import get_default_browser_profile_dir
 
-    assert gui.default_emit_options()["browser_profile"] == str(
+    assert gui_state.default_emit_options()["browser_profile"] == str(
         get_default_browser_profile_dir()
     )
 
@@ -314,15 +328,15 @@ def _fake_find_spec(available):
 
 def test_emit_support_reports_installed_extras(monkeypatch):
     monkeypatch.setattr(
-        gui.importlib.util, "find_spec", _fake_find_spec({"playwright", "pynput"})
+        gui_state.importlib.util, "find_spec", _fake_find_spec({"playwright", "pynput"})
     )
-    support = gui.emit_support()
+    support = gui_state.emit_support()
     assert support == {"docs": (True, ""), "desktop": (True, "")}
 
 
 def test_emit_support_points_at_the_pip_command_when_missing(monkeypatch):
-    monkeypatch.setattr(gui.importlib.util, "find_spec", _fake_find_spec(set()))
-    support = gui.emit_support()
+    monkeypatch.setattr(gui_state.importlib.util, "find_spec", _fake_find_spec(set()))
+    support = gui_state.emit_support()
     for target in ("docs", "desktop"):
         available, install = support[target]
         assert not available
@@ -477,6 +491,7 @@ def test_gui_replay_preserves_record_and_enables_save_on_abort(app, monkeypatch)
     assert len(app.output.get("1.0", "end").strip()) > 0
 
 
+@pytest.mark.gui
 def test_gui_replay_preserves_record_and_shows_dialog_on_emission_error(
     app, dialogs, monkeypatch
 ):
@@ -656,13 +671,9 @@ def test_gui_save_handles_directory_and_avoids_cli_force_wording(
 
 
 def test_gui_state_is_tk_and_emitter_free():
-    import subprocess
-    import sys
-
-    from typepyyy import gui_state
     from typepyyy import timing_engine as te
 
-    assert gui.PROFILES == te.PROFILE_NAMES
+    assert gui_state.PROFILES == te.PROFILE_NAMES
     assert gui_state.default_mono_font("win32") == ("Consolas", 10)
     assert gui_state.default_mono_font("darwin") == ("Menlo", 10)
     assert gui_state.default_mono_font("linux") == ("DejaVu Sans Mono", 10)
@@ -1029,3 +1040,381 @@ def test_gui_live_traces_invalidate_exact_footer_when_typo_controls_change(app):
 
     app.rows["typo_model"].variable.set("rich")
     assert "est. ~" in app.char_count.get()
+
+
+# --- desktop validation, 11-field stale detection, geometry & worker tests ---
+
+
+def test_desktop_mode_ignores_disabled_docs_only_fields():
+    raw = gui_state.default_emit_options()
+    raw.update({
+        "enabled": True,
+        "target": "desktop",
+        "doc_id": "   ",
+        "headless": True,
+        "browser_profile": "",
+        "browser_channel": "not-a-browser",
+        "editor_timeout_s": "-999",
+    })
+    ns = gui_state.collect_emit_options(raw)
+    assert ns is not None
+    assert ns.emit == "desktop"
+    assert ns.doc_id is None
+    assert ns.headless is False
+    assert ns.browser_channel == gui_state.DEFAULT_GUI_BROWSER_CHANNEL
+    assert ns.editor_timeout_s == 300.0
+
+
+def test_collect_emit_options_enforces_safe_bounds_and_normalizes_negative_zero():
+    for patch, fragment in (
+        ({"emit_speed": "1e-310"}, "Emission speed"),
+        ({"emit_speed": "1e306"}, "Emission speed"),
+        ({"emit_max_gap_s": "1e306"}, "Silence cap"),
+        ({"editor_timeout_s": "0.5"}, "Editor timeout"),
+        ({"editor_timeout_s": "1e306"}, "Editor timeout"),
+    ):
+        raw = gui_state.default_emit_options()
+        raw.update({"enabled": True, "target": "docs", "doc_id": "abc123"})
+        raw.update(patch)
+        with pytest.raises(ValueError, match=fragment):
+            gui_state.collect_emit_options(raw)
+
+    raw_zero = gui_state.default_emit_options()
+    raw_zero.update({"enabled": True, "target": "desktop", "emit_max_gap_s": "-0.0"})
+    ns = gui_state.collect_emit_options(raw_zero)
+    assert ns is not None
+    assert ns.emit_max_gap_s == 0.0
+    assert math.copysign(1.0, ns.emit_max_gap_s) > 0.0
+
+
+def test_record_matches_inputs_checks_text_and_all_eleven_generator_fields():
+    text = "Short sample paragraph for verifying all eleven model fields."
+    raw_params = gui_state.default_parameter_strings()
+    raw_params.update({"seed": "42", "session_chars": "200", "target_autocorrelation": "0.25"})
+    raw_emit = gui_state.default_emit_options()
+    rec = main.generate_full_output(text, **gui_state.collect_parameters(raw_params))
+
+    assert gui_state.record_matches_inputs(rec, text, raw_params) is True
+    assert gui_state.estimate_duration_for_gui(text, raw_params, raw_emit, record=rec)[1] is True
+
+    # Editing text invalidates match.
+    assert gui_state.record_matches_inputs(rec, text + "!", raw_params) is False
+
+    # Editing ANY of the 11 generator fields invalidates both record_matches_inputs and is_exact.
+    edits = (
+        ("profile", "fast"),
+        ("typo_model", "rich"),
+        ("typo_rate", "0.12"),
+        ("r_burst_probability", "0.50"),
+        ("structural_revision_rate", "0.30"),
+        ("seed", "99"),
+        ("session_chars", "300"),
+        ("session_chars", ""),
+        ("target_autocorrelation", "0.40"),
+        ("target_autocorrelation", ""),
+        ("fatigue_rate", "0.08"),
+        ("warmup_strength", "0.25"),
+        ("familiarity_boost", "0.20"),
+    )
+    for key, value in edits:
+        changed = dict(raw_params, **{key: value})
+        assert gui_state.record_matches_inputs(rec, text, changed) is False, (
+            f"{key}={value!r} should invalidate record match"
+        )
+        _dur, is_exact = gui_state.estimate_duration_for_gui(
+            text, changed, raw_emit, record=rec
+        )
+        assert is_exact is False, f"{key}={value!r} should invalidate exact duration"
+
+    # Unparseable field values also invalidate cleanly without raising.
+    assert gui_state.record_matches_inputs(
+        rec, text, dict(raw_params, fatigue_rate="invalid")
+    ) is False
+
+
+def test_format_char_count_status_and_emit_hint_wording_and_staleness():
+    text = "One two three four."
+    raw_params = gui_state.default_parameter_strings()
+    raw_params["seed"] = "7"
+    raw_emit = gui_state.default_emit_options()
+    raw_emit.update({"enabled": True, "target": "desktop"})
+    support = {"docs": (True, ""), "desktop": (True, "")}
+
+    # Exact word count must never carry a misleading "~" prefix.
+    pre_status = gui_state.format_char_count_status(text, raw_params, raw_emit)
+    assert "| 4 words |" in pre_status
+    assert "~4 words" not in pre_status
+    assert "est. ~" in pre_status
+
+    rec = main.generate_full_output(text, **gui_state.collect_parameters(raw_params))
+    exact_hint = gui_state.format_emit_hint(
+        raw_emit, support, text, raw_params, record=rec
+    )
+    assert "Exact replay duration:" in exact_hint
+    assert "out of date" not in exact_hint
+
+    # Changing a parameter or text marks the existing record out of date.
+    stale_hint = gui_state.format_emit_hint(
+        raw_emit, support, text + " Five.", raw_params, record=rec
+    )
+    assert "Estimated replay duration: ~" in stale_hint
+    assert "out of date" in stale_hint
+
+
+def test_compute_window_geometry_clamps_for_small_high_dpi_screens():
+    assert gui_state.compute_window_geometry(1920, 1080) == (760, 620, 1000, 780)
+    min_w, min_h, width, height = gui_state.compute_window_geometry(853, 480)
+    assert min_w == 760
+    assert min_h == 420
+    assert width <= 853 and height <= 480
+
+    min_w2, min_h2, width2, height2 = gui_state.compute_window_geometry(640, 480)
+    assert min_w2 == 640
+    assert min_h2 == 420
+    assert width2 <= 640 and height2 <= 480
+
+
+def test_gui_worker_and_tk_exception_handler_via_stubbed_tkinter():
+    """Exercise gui._run_worker and _install_tk_exception_handler without _tkinter."""
+    import os
+    from pathlib import Path
+
+    src_root = str(Path(__file__).resolve().parent.parent / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{src_root}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else src_root
+    )
+    script = r"""
+import argparse
+import io
+import queue
+import sys
+import threading
+import types
+
+# Install lightweight tkinter stub so typepyyy.gui imports headlessly.
+tk_mod = types.ModuleType("tkinter")
+tk_mod.TclError = type("TclError", (Exception,), {})
+tk_mod.Tk = type("Tk", (), {})
+tk_mod.Widget = type("Widget", (), {})
+tk_mod.Event = type("Event", (), {})
+tk_mod.Variable = type("Variable", (), {})
+ttk_mod = types.ModuleType("tkinter.ttk")
+ttk_mod.Frame = type("Frame", (), {})
+fd_mod = types.ModuleType("tkinter.filedialog")
+mb_mod = types.ModuleType("tkinter.messagebox")
+mb_calls = []
+mb_mod.showerror = lambda *a, **k: mb_calls.append((a, k))
+tk_mod.ttk = ttk_mod
+tk_mod.filedialog = fd_mod
+tk_mod.messagebox = mb_mod
+sys.modules["tkinter"] = tk_mod
+sys.modules["tkinter.ttk"] = ttk_mod
+sys.modules["tkinter.filedialog"] = fd_mod
+sys.modules["tkinter.messagebox"] = mb_mod
+
+from typepyyy import gui
+
+# 1. Preview generation emits record then done.
+q = queue.Queue()
+stop = threading.Event()
+gui._run_worker(q, stop, "Hello worker.", {"profile": "average", "seed": 1}, None, "json", run_id=10)
+items = [q.get_nowait(), q.get_nowait()]
+assert items[0][0] == 10 and items[0][1] == "record" and items[0][3] is False
+assert items[1] == (10, "done", None, None)
+record = items[0][2][0]
+
+# 2. Pre-aborted replay skips emit_record cleanly.
+q2 = queue.Queue()
+stop2 = threading.Event()
+stop2.set()
+emit_ns = argparse.Namespace(emit="desktop", emit_speed=1.0, emit_max_gap_s=None)
+gui._run_worker(q2, stop2, "Hello worker.", {}, emit_ns, "json", run_id=11, existing_record=record)
+item = q2.get_nowait()
+assert item[0] == 11 and item[1] == "done" and item[3]["aborted"] is True
+
+# 3. Emission error emits emission_error without crashing.
+q3 = queue.Queue()
+stop3 = threading.Event()
+gui.emit_record = lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("emit boom"))
+gui._run_worker(q3, stop3, "Hello worker.", {}, emit_ns, "json", run_id=12, existing_record=record)
+status_item = q3.get_nowait()
+err_item = q3.get_nowait()
+assert status_item[1] == "status"
+assert err_item[0] == 12 and err_item[1] == "emission_error" and "emit boom" in str(err_item[2])
+
+# 4. _install_tk_exception_handler logs UTC ISO-8601 timestamp + traceback.
+buf = io.StringIO()
+sys.stderr = buf
+root = types.SimpleNamespace()
+gui._install_tk_exception_handler(root)
+try:
+    raise ValueError("tk callback boom")
+except ValueError:
+    root.report_callback_exception(*sys.exc_info())
+stderr_out = buf.getvalue()
+assert "Unhandled Tk exception" in stderr_out
+assert "T" in stderr_out and "tk callback boom" in stderr_out
+assert mb_calls and "tk callback boom" in mb_calls[0][0][1]
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.gui
+def test_gui_stale_record_disables_replay_and_confirms_on_direct_call(app, dialogs, monkeypatch):
+    app.set_emit_support({"docs": (True, ""), "desktop": (True, "")})
+    app.rows["seed"].variable.set("21")
+    app._generate()
+    pump(app)
+
+    app.emit_enabled.set(True)
+    app.emit_target.set("desktop")
+    app._update_emit_state()
+    assert str(app.replay_button.cget("state")) == "normal"
+
+    # Editing any of the 11 fields (e.g., fatigue_rate) disables Replay record.
+    app.rows["fatigue_rate"].variable.set("0.09")
+    assert str(app.replay_button.cget("state")) == "disabled"
+    assert "out of date" in app._emit_hint_var.get()
+
+    # Invoking _replay_record directly asks confirmation and cancels if declined.
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: False)
+    app._replay_record()
+    assert app._busy is False
+    assert "cancelled" in app.status.get().lower()
+
+    # Clear text also disables Replay record and notes staleness.
+    app._clear_text()
+    assert str(app.replay_button.cget("state")) == "disabled"
+    assert "out of date" in app.status.get().lower()
+
+
+@pytest.mark.gui
+def test_gui_stop_button_stays_disabled_when_stop_requested_before_record(app):
+    rec = main.generate_full_output("Hello.", seed=1)
+    app._busy = True
+    app._run_id = 3
+    app._stop_requested.set()
+    app.stop_button.configure(state="disabled")
+    app._results.put((3, "record", (rec, "json", "{}"), True))
+    app._drain()
+    assert str(app.stop_button.cget("state")) == "disabled"
+
+
+@pytest.mark.gui
+def test_gui_close_withdraws_root_only_once_while_waiting_for_worker(app, monkeypatch):
+    import threading
+
+    withdraw_count = 0
+    orig_withdraw = app.winfo_toplevel().withdraw
+
+    def spy_withdraw():
+        nonlocal withdraw_count
+        withdraw_count += 1
+        return orig_withdraw()
+
+    monkeypatch.setattr(app.winfo_toplevel(), "withdraw", spy_withdraw)
+    monkeypatch.setattr(app.winfo_toplevel(), "destroy", lambda: None)
+
+    gate = threading.Event()
+    worker = threading.Thread(target=gate.wait, args=(5.0,), daemon=True)
+    worker.start()
+    try:
+        app._worker_thread = worker
+        app.close()
+        app.close()
+        assert withdraw_count == 1
+    finally:
+        gate.set()
+        worker.join(timeout=5.0)
+        app.close()
+
+
+@pytest.mark.gui
+def test_gui_caps_lock_save_shortcut_and_parent_file_save_error_and_log_cap(
+    app, dialogs, monkeypatch, tmp_path
+):
+    root = app.winfo_toplevel()
+    assert root.bind("<Control-S>")
+    if sys.platform == "darwin":
+        assert root.bind("<Command-S>")
+
+    # Parent path is a regular file -> FileExistsError must not suggest Overwrite existing files.
+    app._record = main.generate_full_output("Hello.", seed=1)
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("file", encoding="utf-8")
+    target = blocking_file / "record.json"
+    monkeypatch.setattr(gui.filedialog, "asksaveasfilename", lambda **_k: str(target))
+    app._save()
+    assert dialogs and dialogs[-1][0] == "showerror"
+    assert "Overwrite existing files" not in dialogs[-1][1][1]
+
+    # Log history is capped at MAX_LOG_LINES.
+    for idx in range(gui.MAX_LOG_LINES + 25):
+        app._log(f"entry-{idx}")
+    lines = [line for line in app.log.get("1.0", "end-1c").splitlines() if line]
+    assert len(lines) == gui.MAX_LOG_LINES
+    assert lines[-1] == f"entry-{gui.MAX_LOG_LINES + 24}"
+
+
+@pytest.mark.gui
+def test_gui_drain_keeps_busy_during_error_dialog_and_waits_for_live_worker_on_ui_error(
+    app, monkeypatch
+):
+    import threading
+
+    # 1. During messagebox.showerror for worker errors, _busy must remain True.
+    busy_inside_dialog: list[bool] = []
+    monkeypatch.setattr(
+        gui.messagebox,
+        "showerror",
+        lambda *_a, **_k: busy_inside_dialog.append(app._busy),
+    )
+    app._busy = True
+    app._run_id = 7
+    app._set_busy_controls(True)
+    app._results.put((7, "error", RuntimeError("gen fail"), None))
+    app._drain()
+    assert busy_inside_dialog == [True]
+    assert app._busy is False
+
+    # 2. On unexpected UI exception in _drain while worker is alive, controls stay
+    # locked until the worker exits, then unlock on the next _drain tick.
+    gate = threading.Event()
+    worker = threading.Thread(target=gate.wait, args=(5.0,), daemon=True)
+    worker.start()
+    try:
+        app._busy = True
+        app._run_id = 8
+        app._worker_thread = worker
+        app._set_busy_controls(True, emitting=True)
+        monkeypatch.setattr(
+            app.status,
+            "set",
+            lambda _v: (_ for _ in ()).throw(RuntimeError("ui glitch")),
+        )
+        app._results.put((8, "status", "trigger", None))
+        app._drain()
+        assert app._busy is True
+        assert app._recovering_from_ui_error is True
+        assert app._stop_requested.is_set() is True
+
+        gate.set()
+        worker.join(timeout=5.0)
+        monkeypatch.undo()
+        app._drain()
+        assert app._busy is False
+        assert app._recovering_from_ui_error is False
+        assert app._worker_thread is None
+    finally:
+        gate.set()
+        worker.join(timeout=5.0)

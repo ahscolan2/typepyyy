@@ -8,7 +8,7 @@ pauses.
 | Sample | Settings | Recorded result |
 | --- | --- | --- |
 | Short punctuation sample | average rhythm, seed 42, typo rate 0.06, replay speed 2.5 | 89 keystrokes, 5 backspaces, 178 dispatches; completed in 11.22 s |
-| Community workshop paragraph | average rhythm, seed 23, typo rate 0.06, replay speed 2.5 | 1,021 keystrokes, 133 backspaces, 2,042 dispatches; completed in 123.02 s |
+| Community workshop paragraph | average rhythm, seed 23, typo rate 0.06, replay speed 2.5 | 1,023 keystrokes, 134 backspaces, 2,046 dispatches; completed in 123.02 s |
 
 The **Confirmed Google Docs** setup preserves the paragraph settings. Its
 example begins with two blank lines because the original test appended below

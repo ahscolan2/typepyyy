@@ -102,7 +102,7 @@ Useful options:
 | Option | Use |
 | --- | --- |
 | `--profile novice`, `slow`, `average`, `fast`, or `expert` | Choose typing skill tier (~26 to ~100 WPM); default `average` |
-| `--preset SLUG_OR_NAME` | Load generator defaults from one of the 9 built-in setups; explicit CLI flags take precedence |
+| `--preset SLUG_OR_NAME` | Load generator and replay-timing defaults (`--emit-speed`, `--emit-max-gap-s`) from one of the 9 built-in setups without auto-enabling `--emit`; explicit CLI flags take precedence |
 | `--list-presets` | Print all 9 built-in presets with slug, name, profile, and description, then exit |
 | `--typo-model rich` | Enable 11 cognitive/motor error kinds, delayed spillover, false starts, and word-boundary revisions |
 | `--session-chars 500` | Insert session boundaries in a short sample |

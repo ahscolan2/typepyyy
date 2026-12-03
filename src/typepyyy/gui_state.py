@@ -44,6 +44,27 @@ MAX_PREVIEW_CHARS = 512_000
 # Confirm before inserting very large files into the Tk text editor widget.
 LARGE_FILE_CONFIRM_CHARS = 512_000
 
+# Cap log widget history so long-running GUI sessions stay responsive.
+MAX_LOG_LINES = 1000
+
+# Safe numeric bounds for live-replay timing options (aligned with main.py).
+MIN_EMIT_SPEED = 1e-4
+MAX_EMIT_SPEED = 1e4
+MAX_EMIT_MAX_GAP_S = 86_400.0
+MIN_EDITOR_TIMEOUT_S = 1.0
+MAX_EDITOR_TIMEOUT_S = 86_400.0
+
+
+def compute_window_geometry(
+    screen_w: int, screen_h: int
+) -> tuple[int, int, int, int]:
+    """Return `(min_w, min_h, width, height)` clamped to screen dimensions."""
+    min_w = min(760, screen_w)
+    min_h = min(620, max(400, screen_h - 60))
+    width = min(screen_w, max(min_w, min(1000, screen_w - 80)))
+    height = min(screen_h, max(min_h, min(780, screen_h - 100)))
+    return min_w, min_h, width, height
+
 
 def default_mono_font(platform: str = sys.platform) -> tuple[str, int]:
     """Return a clean cross-platform monospace font specification."""
@@ -116,7 +137,7 @@ def _number(raw: str) -> float:
         raise ValueError(f"{raw!r} is not a number") from None
     if not math.isfinite(value):
         raise ValueError("must be a finite number")
-    return value
+    return value + 0.0
 
 
 def _typo_model_name(raw: str) -> str:
@@ -339,9 +360,9 @@ def collect_emit_options(raw: dict[str, Any]) -> Optional[argparse.Namespace]:
             tab="replay",
             field_key="emit_speed",
         ) from None
-    if speed <= 0.0:
+    if speed < MIN_EMIT_SPEED or speed > MAX_EMIT_SPEED:
         raise ParameterValidationError(
-            f"Emission speed: must be above 0, got {speed}",
+            f"Emission speed: must be in [{MIN_EMIT_SPEED:g}, {MAX_EMIT_SPEED:g}], got {speed}",
             tab="replay",
             field_key="emit_speed",
         )
@@ -357,15 +378,15 @@ def collect_emit_options(raw: dict[str, Any]) -> Optional[argparse.Namespace]:
                 tab="replay",
                 field_key="emit_max_gap_s",
             ) from None
-        if max_gap_s < 0.0:
+        if max_gap_s < 0.0 or max_gap_s > MAX_EMIT_MAX_GAP_S:
             raise ParameterValidationError(
-                f"Silence cap: must be 0 or more, got {max_gap_s}",
+                f"Silence cap: must be in [0, {MAX_EMIT_MAX_GAP_S:g}], got {max_gap_s}",
                 tab="replay",
                 field_key="emit_max_gap_s",
             )
 
-    doc_id = raw["doc_id"].strip()
     if target == "docs":
+        doc_id = raw["doc_id"].strip()
         if not doc_id:
             raise ParameterValidationError(
                 "Doc ID: required for Google Docs emission",
@@ -382,35 +403,43 @@ def collect_emit_options(raw: dict[str, Any]) -> Optional[argparse.Namespace]:
                 field_key="doc_id",
             ) from None
 
-    browser_profile = raw["browser_profile"].strip() or _default_browser_profile()
-    browser_channel = raw.get("browser_channel", DEFAULT_GUI_BROWSER_CHANNEL)
-    if browser_channel not in ("chromium", "chrome", "msedge"):
-        raise ParameterValidationError(
-            "Browser: choose chromium, chrome, or msedge",
-            tab="replay",
-            field_key="browser_channel",
-        )
-    try:
-        timeout = _number(str(raw.get("editor_timeout_s", "300")).strip() or "300")
-    except ValueError as exc:
-        raise ParameterValidationError(
-            f"Editor timeout: {exc}",
-            tab="replay",
-            field_key="editor_timeout_s",
-        ) from None
-    if timeout <= 0:
-        raise ParameterValidationError(
-            "Editor timeout: must be above 0",
-            tab="replay",
-            field_key="editor_timeout_s",
-        )
+        browser_profile = raw["browser_profile"].strip() or _default_browser_profile()
+        browser_channel = raw.get("browser_channel", DEFAULT_GUI_BROWSER_CHANNEL)
+        if browser_channel not in ("chromium", "chrome", "msedge"):
+            raise ParameterValidationError(
+                "Browser: choose chromium, chrome, or msedge",
+                tab="replay",
+                field_key="browser_channel",
+            )
+        try:
+            timeout = _number(str(raw.get("editor_timeout_s", "300")).strip() or "300")
+        except ValueError as exc:
+            raise ParameterValidationError(
+                f"Editor timeout: {exc}",
+                tab="replay",
+                field_key="editor_timeout_s",
+            ) from None
+        if timeout < MIN_EDITOR_TIMEOUT_S or timeout > MAX_EDITOR_TIMEOUT_S:
+            raise ParameterValidationError(
+                f"Editor timeout: must be in [{MIN_EDITOR_TIMEOUT_S:g}, {MAX_EDITOR_TIMEOUT_S:g}], got {timeout}",
+                tab="replay",
+                field_key="editor_timeout_s",
+            )
+        headless = bool(raw.get("headless", False))
+    else:
+        # Desktop mode ignores Docs-only controls (which are disabled in the UI).
+        doc_id = ""
+        browser_profile = _default_browser_profile()
+        browser_channel = DEFAULT_GUI_BROWSER_CHANNEL
+        timeout = 300.0
+        headless = False
 
     return argparse.Namespace(
         emit=target,
         doc_id=doc_id or None,
         emit_speed=speed,
         emit_max_gap_s=max_gap_s,
-        headless=bool(raw["headless"]),
+        headless=headless,
         browser_profile=browser_profile,
         browser_channel=browser_channel,
         editor_timeout_s=timeout,
@@ -493,15 +522,105 @@ def safe_emit_timing_options(
 
 
 def _float_matches(meta_value: Any, current_value: float) -> bool:
-    """True when `meta_value` is absent or matches `current_value` within tolerance."""
-    if meta_value is None:
-        return True
+    """True when `meta_value` is a finite number matching `current_value`."""
     if isinstance(meta_value, bool) or not isinstance(meta_value, (int, float)):
         return False
     value = float(meta_value)
     if not math.isfinite(value):
         return False
     return math.isclose(value, current_value, rel_tol=1e-6, abs_tol=1e-9)
+
+
+def record_matches_inputs(
+    record: Optional[dict[str, Any]],
+    text: str,
+    raw_params: dict[str, str],
+) -> bool:
+    """True when `record` matches `text` and all 11 generator input fields."""
+    if not isinstance(record, dict):
+        return False
+    if record.get("target_text") != text:
+        return False
+    keystrokes = record.get("keystrokes")
+    if not isinstance(keystrokes, list) or not keystrokes:
+        return False
+    meta = record.get("metadata")
+    if not isinstance(meta, dict):
+        return False
+
+    merged = default_parameter_strings()
+    merged.update({key: str(val) for key, val in raw_params.items()})
+    try:
+        parsed = collect_parameters(merged)
+    except ValueError:
+        return False
+
+    expected_profile = parsed["profile"]
+    expected_typo_model = parsed.get("typo_model", ms.TYPO_MODEL_DEFAULT)
+    expected_typo_rate = float(parsed.get("typo_rate", ms.TYPO_RATE))
+    expected_r_burst = float(
+        parsed.get("r_burst_probability", ms.R_BURST_PROBABILITY)
+    )
+    expected_struct_rev = float(
+        parsed.get("structural_revision_rate", ms.STRUCTURAL_REVISION_RATE)
+    )
+    expected_seed = parsed.get("seed")
+    expected_session_chars = parsed.get("session_chars")
+    expected_acf = (
+        DEFAULT_TARGET_AUTOCORRELATION
+        if parsed.get("target_autocorrelation") is None
+        else float(parsed["target_autocorrelation"])
+    )
+    expected_fatigue = float(parsed.get("fatigue_rate", te.FATIGUE_RATE))
+    expected_warmup = float(parsed.get("warmup_strength", te.WARMUP_STRENGTH))
+    expected_familiarity = float(
+        parsed.get("familiarity_boost", te.FAMILIARITY_BOOST)
+    )
+
+    if meta.get("profile") != expected_profile:
+        return False
+
+    record_typo_model = meta.get("typo_model")
+    if (
+        not isinstance(record_typo_model, str)
+        or record_typo_model.strip().lower() != expected_typo_model
+    ):
+        return False
+
+    if expected_seed is not None:
+        record_seed = meta.get("seed")
+        if (
+            isinstance(record_seed, bool)
+            or not isinstance(record_seed, int)
+            or record_seed != expected_seed
+        ):
+            return False
+
+    record_session_chars = meta.get("session_chars")
+    if expected_session_chars is None:
+        if record_session_chars is not None:
+            return False
+    else:
+        if (
+            isinstance(record_session_chars, bool)
+            or not isinstance(record_session_chars, int)
+            or record_session_chars != expected_session_chars
+        ):
+            return False
+
+    for key, expected_val in (
+        ("typo_rate", expected_typo_rate),
+        ("r_burst_probability", expected_r_burst),
+        ("structural_revision_rate", expected_struct_rev),
+        ("target_autocorrelation", expected_acf),
+        ("fatigue_rate", expected_fatigue),
+        ("warmup_strength", expected_warmup),
+        ("familiarity_boost", expected_familiarity),
+    ):
+        if not _float_matches(meta.get(key), expected_val):
+            return False
+
+    return True
 
 
 def estimate_duration_for_gui(
@@ -514,10 +633,6 @@ def estimate_duration_for_gui(
     """Return `(duration_s, is_exact)` for live GUI display."""
     speed, max_gap_s, _target, initial_delay_s = safe_emit_timing_options(raw_emit)
     selected_profile = raw_params.get("profile", PROFILE_DEFAULT)
-    selected_typo_model = (
-        str(raw_params.get("typo_model", "")).strip().lower()
-        or ms.TYPO_MODEL_DEFAULT
-    )
     typo_rate = _safe_float(raw_params.get("typo_rate"), ms.TYPO_RATE, low=0.0, high=1.0)
     r_burst = _safe_float(
         raw_params.get("r_burst_probability"),
@@ -532,27 +647,7 @@ def estimate_duration_for_gui(
         high=1.0,
     )
 
-    meta = (
-        record.get("metadata")
-        if isinstance(record, dict) and isinstance(record.get("metadata"), dict)
-        else {}
-    )
-    record_profile = meta.get("profile")
-    record_typo_model = meta.get("typo_model")
-    if (
-        isinstance(record, dict)
-        and record.get("target_text") == text
-        and (record_profile is None or record_profile == selected_profile)
-        and (
-            record_typo_model is None
-            or str(record_typo_model).strip().lower() == selected_typo_model
-        )
-        and _float_matches(meta.get("typo_rate"), typo_rate)
-        and _float_matches(meta.get("r_burst_probability"), r_burst)
-        and _float_matches(meta.get("structural_revision_rate"), struct_rev)
-        and isinstance(record.get("keystrokes"), list)
-        and record["keystrokes"]
-    ):
+    if record is not None and record_matches_inputs(record, text, raw_params):
         try:
             exact = diagnostics.estimate_replay_duration_s(
                 record,
@@ -589,19 +684,22 @@ def format_char_count_status(
     raw_emit: dict[str, Any],
     *,
     record: Optional[dict[str, Any]] = None,
+    estimate: Optional[tuple[float, bool]] = None,
 ) -> str:
     """Format the Text-tab footer with char count, word count, and duration."""
     chars = len(text)
     words = len(text.split())
     if chars == 0:
         return "0 characters | 0 words"
-    dur_s, is_exact = estimate_duration_for_gui(
-        text, raw_params, raw_emit, record=record
+    dur_s, is_exact = (
+        estimate
+        if estimate is not None
+        else estimate_duration_for_gui(text, raw_params, raw_emit, record=record)
     )
     human = diagnostics.format_duration_human(dur_s)
     if is_exact:
         return f"{chars} characters | {words} words | replay {human}"
-    return f"{chars} characters | ~{words} words | est. ~{human}"
+    return f"{chars} characters | {words} words | est. ~{human}"
 
 
 def format_emit_hint(
@@ -611,8 +709,9 @@ def format_emit_hint(
     raw_params: dict[str, str],
     *,
     record: Optional[dict[str, Any]] = None,
+    estimate: Optional[tuple[float, bool]] = None,
 ) -> str:
-    """Format the Live-replay tab hint including availability and duration."""
+    """Format the Live-replay tab hint including availability, duration, and staleness."""
     if not raw_emit.get("enabled"):
         return ""
     target = raw_emit.get("target", "desktop")
@@ -620,8 +719,10 @@ def format_emit_hint(
     if not available:
         return f"'{target}' emission is not installed. Enable it with: {install}"
 
-    dur_s, is_exact = estimate_duration_for_gui(
-        text, raw_params, raw_emit, record=record
+    dur_s, is_exact = (
+        estimate
+        if estimate is not None
+        else estimate_duration_for_gui(text, raw_params, raw_emit, record=record)
     )
     human = diagnostics.format_duration_human(dur_s)
     if text:
@@ -633,14 +734,20 @@ def format_emit_hint(
     else:
         dur_text = ""
 
+    stale_notice = (
+        " Existing record is out of date; regenerate to replay current inputs."
+        if record is not None and not is_exact
+        else ""
+    )
+
     if target == "desktop":
         base = (
             "Focus the destination editor during the five-second countdown. "
             "Press Esc or Stop replay to cancel."
         )
         if dur_text:
-            return f"{base} {dur_text} (includes 5s countdown)."
-        return base
+            return f"{base} {dur_text} (includes 5s countdown).{stale_notice}"
+        return f"{base}{stale_notice}"
     if dur_text:
-        return f"{dur_text}."
-    return ""
+        return f"{dur_text}.{stale_notice}"
+    return stale_notice.strip()
