@@ -286,6 +286,42 @@ def _extract_word_core(token: str) -> tuple[str, int]:
     return token[start:end], start
 
 
+@lru_cache(maxsize=4096)
+def _analyze_word(
+    token: str,
+) -> tuple[str, int, str, frozenset[int], frozenset[int], float, bool]:
+    """Cached word analysis: `(core, core_start, low, morph_b, syll_b, base_lex, is_func)`."""
+    core, core_start = _extract_word_core(token)
+    if not core:
+        return "", core_start, "", frozenset(), frozenset(), 0.25, True
+    low = core.lower()
+    morph_b, syll_b = _word_boundaries(low)
+    len_score = 1.0 / (1.0 + math.exp(-0.55 * (len(core) - 6.0)))
+    is_func = low in _FUNCTION_WORDS
+    if is_func:
+        score = 0.05 + 0.12 * len_score
+    elif low in _HIGH_FREQ_WORDS:
+        score = 0.16 + 0.30 * len_score
+    else:
+        score = 0.34 + 0.48 * len_score
+
+    rarity = 0.0
+    if not core.isascii():
+        rarity += 0.12
+    if len(core) >= 2 and core.isupper():
+        rarity += 0.10
+    elif any(ch.isupper() for ch in core[1:]):
+        rarity += 0.08
+    if any(ch.isdigit() for ch in core):
+        rarity += 0.08
+    if any(ch in _RARE_LETTERS for ch in low):
+        rarity += 0.06
+    if any(cl in low for cl in _RARE_CLUSTERS):
+        rarity += 0.06
+    score += min(0.16, rarity)
+    return core, core_start, low, morph_b, syll_b, score, is_func
+
+
 # --- Skill Profiles ----------------------------------------------------------
 
 PROFILE_NAMES: tuple[str, ...] = ("novice", "slow", "average", "fast", "expert")
@@ -701,14 +737,51 @@ def validate_seed(seed: Optional[int]) -> Optional[int]:
 
 def _base_key_of(char: str) -> str:
     """Map a character to the physical key used to type it."""
-    if char in SHIFTED_CHARS:
-        return SHIFTED_CHARS[char]
+    mapped = _BASE_KEY_MAP.get(char)
+    if mapped is not None:
+        return mapped
     return char.lower()
 
 
 def finger_of(char: str) -> int:
     """Return the canonical 10-finger ID (1-4 left, 7-10 right, 11 thumb, 0 unmapped)."""
-    key = _base_key_of(char)
+    return _CANON_FINGER_MAP.get(char, 0)
+
+
+# Precomputed O(1) ASCII character lookup tables eliminating redundant per-key
+# helper calls on the hot path.
+_NEEDS_SHIFT_SET: frozenset[str] = frozenset(SHIFTED_CHARS) | frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+)
+_BASE_KEY_MAP: dict[str, str] = {
+    chr(code): (SHIFTED_CHARS[chr(code)] if chr(code) in SHIFTED_CHARS else chr(code).lower())
+    for code in range(128)
+}
+_PHYS_CHAR_MAP: dict[str, str] = {
+    chr(code): (
+        chr(code).lower()
+        if "A" <= chr(code) <= "Z"
+        else SHIFTED_CHARS.get(chr(code), chr(code))
+    )
+    for code in range(128)
+}
+
+
+def _compute_hand_for_key(key: str) -> str:
+    if key == ' ':
+        return "thumb"
+    if key == '\t':
+        return "left"
+    if key in ('\n', '\r', BACKSPACE):
+        return "right"
+    if key in LEFT_HAND_KEYS:
+        return "left"
+    if key in RIGHT_HAND_KEYS:
+        return "right"
+    return "unknown"
+
+
+def _compute_canon_finger_for_key(key: str) -> int:
     if key == '\t':
         return TAB_FINGER
     if key in ('\n', '\r'):
@@ -716,6 +789,73 @@ def finger_of(char: str) -> int:
     if key == BACKSPACE:
         return BACKSPACE_FINGER
     return FINGER_MAP.get(key, 0)
+
+
+_HAND_MAP: dict[str, str] = {
+    ch: _compute_hand_for_key(base_k) for ch, base_k in _BASE_KEY_MAP.items()
+}
+_CANON_FINGER_MAP: dict[str, int] = {
+    ch: _compute_canon_finger_for_key(base_k) for ch, base_k in _BASE_KEY_MAP.items()
+}
+_STRATEGY_CHAR_FINGER_MAPS: dict[str, dict[str, int]] = {
+    strat_name: {
+        ch: (coarsen.get(cf, cf) if cf != 0 else 0)
+        for ch, cf in _CANON_FINGER_MAP.items()
+    }
+    for strat_name, coarsen in _FINGER_STRATEGY_MAPS.items()
+}
+
+
+def _compute_row_reach_base(key: str) -> float:
+    pos = KEY_POSITIONS.get(key)
+    if pos is None:
+        return 0.0
+    row, col = pos
+    if row == 2:
+        if col >= 12:
+            return 0.10
+        if col in (5, 6):
+            return 0.02
+        return 0.0
+    if row == 1:
+        return 0.12 if (col == 0 or col >= 11) else 0.03
+    if row == 3:
+        return 0.06
+    if row == 0:
+        return 0.16 if key == BACKSPACE else 0.18
+    return 0.0
+
+
+_ROW_REACH_BASE_MAP: dict[str, float] = {
+    k: _compute_row_reach_base(k) for k in KEY_POSITIONS
+}
+
+
+def _compute_dwell_class_for_char(ch: str) -> float:
+    key = _BASE_KEY_MAP[ch]
+    if key == ' ':
+        return _DWELL_CLASS_MULTIPLIERS["space"]
+    if key in ('\n', '\r'):
+        return _DWELL_CLASS_MULTIPLIERS["enter"]
+    if key == BACKSPACE:
+        return _DWELL_CLASS_MULTIPLIERS["top_bottom"]
+    pos = KEY_POSITIONS.get(key)
+    if pos is None:
+        return _DWELL_CLASS_MULTIPLIERS["top_bottom"]
+    if pos[0] == 0 or ch in SHIFTED_CHARS:
+        return _DWELL_CLASS_MULTIPLIERS["number_sym"]
+    cf = _CANON_FINGER_MAP[ch]
+    if cf in _PINKY_FINGERS:
+        return _DWELL_CLASS_MULTIPLIERS["pinky"]
+    if key in _HOME_ROW_CENTER_KEYS:
+        return _DWELL_CLASS_MULTIPLIERS["home_row"]
+    return _DWELL_CLASS_MULTIPLIERS["top_bottom"]
+
+
+_DWELL_CLASS_MAP: dict[str, float] = {
+    chr(code): _compute_dwell_class_for_char(chr(code)) for code in range(128)
+}
+_DWELL_TOP_BOTTOM_DEFAULT = _DWELL_CLASS_MULTIPLIERS["top_bottom"]
 
 
 def _splitmix64(x: int) -> int:
@@ -921,6 +1061,13 @@ class TimingEngine:
         else:
             self.finger_strategy = "10-finger"
         self._finger_coarsen = _FINGER_STRATEGY_MAPS[self.finger_strategy]
+        self._finger_map = _STRATEGY_CHAR_FINGER_MAPS[self.finger_strategy]
+        self._std_normal = self._rng.standard_normal
+        self._last_w_par = 0.0
+        self._last_word_ctx: Optional[str] = None
+        self._last_word_info: Optional[
+            tuple[str, int, str, frozenset[int], frozenset[int], float, bool]
+        ] = None
 
         # Per-writer biometric persona: hand dominance, finger/key dwell biases,
         # and deterministic digraph idiosyncrasies.
@@ -1222,18 +1369,21 @@ class TimingEngine:
                 n += 1
 
                 if counts is not None:
-                    digraph = self._base_key(prev) + self._base_key(char)
+                    pk = _BASE_KEY_MAP.get(prev)
+                    ck = _BASE_KEY_MAP.get(char)
+                    digraph = (pk if pk is not None else prev.lower()) + (
+                        ck if ck is not None else char.lower()
+                    )
                     counts[digraph] = counts.get(digraph, 0) + 1
 
             if word_counts is not None and word_ctx is not None and word_pos == 0:
-                core, _ = _extract_word_core(word_ctx)
+                core, _start, low, _mb, _sb, _sc, _isf = self._get_word_info(word_ctx)
                 if core:
-                    low = core.lower()
                     word_counts[low] = word_counts.get(low, 0) + 1
 
             prev_prev = prev
             prev = char
-            prev_shifted = self._needs_shift(char)
+            prev_shifted = char in _NEEDS_SHIFT_SET
 
         if n < MIN_CALIBRATION_DIGRAPHS:
             return
@@ -1260,42 +1410,43 @@ class TimingEngine:
 
     # -- keyboard helpers ----------------------------------------------------
 
+    def _get_word_info(
+        self, word_context: str
+    ) -> tuple[str, int, str, frozenset[int], frozenset[int], float, bool]:
+        """O(1) identity-cached word analysis for consecutive chars in the same word."""
+        if word_context is self._last_word_ctx and self._last_word_info is not None:
+            return self._last_word_info
+        info = _analyze_word(word_context)
+        self._last_word_ctx = word_context
+        self._last_word_info = info
+        return info
+
     @staticmethod
     def _base_key(char: str) -> str:
         """Map a character to the physical key used to type it."""
-        return _base_key_of(char)
+        mapped = _BASE_KEY_MAP.get(char)
+        if mapped is not None:
+            return mapped
+        return char.lower()
 
     @staticmethod
     def _needs_shift(char: str) -> bool:
-        return char in SHIFTED_CHARS or (len(char) == 1 and "A" <= char <= "Z")
+        return char in _NEEDS_SHIFT_SET
 
     def _hand(self, char: str) -> str:
-        key = self._base_key(char)
-        if key == ' ':
-            return "thumb"
-        if key == '\t':
-            return "left"
-        if key in ('\n', '\r', BACKSPACE):
-            return "right"
-        if key in LEFT_HAND_KEYS:
-            return "left"
-        if key in RIGHT_HAND_KEYS:
-            return "right"
-        return "unknown"
+        return _HAND_MAP.get(char, "unknown")
 
     def finger_of(self, char: str) -> int:
         """Return the persona's finger ID for `char` (1-4 left, 7-10 right, 11 thumb, 0 unknown)."""
-        canon = finger_of(char)
-        if canon == 0:
-            return 0
-        return self._finger_coarsen.get(canon, canon)
+        return self._finger_map.get(char, 0)
 
     def _finger(self, char: str) -> int:
-        return self.finger_of(char)
+        return self._finger_map.get(char, 0)
 
     def _base_delay(self, prev_char: str, char: str) -> float:
         """Salthouse (1986) digraph classification (exact 4 baseline constants)."""
-        p_hand, c_hand = self._hand(prev_char), self._hand(char)
+        p_hand = _HAND_MAP.get(prev_char, "unknown")
+        c_hand = _HAND_MAP.get(char, "unknown")
 
         if p_hand == "thumb" or c_hand == "thumb":
             return BASE_DELAY_SPACE
@@ -1306,55 +1457,80 @@ class TimingEngine:
         if p_hand != c_hand:
             return BASE_DELAY_ALTERNATE_HAND
 
-        p_finger, c_finger = self._finger(prev_char), self._finger(char)
+        fmap = self._finger_map
+        p_finger = fmap.get(prev_char, 0)
+        c_finger = fmap.get(char, 0)
         if p_finger == c_finger and p_finger != 0:
             return BASE_DELAY_SAME_FINGER
 
         return BASE_DELAY_SAME_HAND_DIFF_FINGER
 
-    def _coarticulation_weight(self, prev_char: str, char: str) -> float:
-        """Smooth parallel motor preparation weight in [0, 1.15] for eligible pairs.
-
-        Strictly 0.0 for same-finger, same-key, unknown, or backspace transitions.
-        """
-        p_key = self._base_key(prev_char)
-        c_key = self._base_key(char)
-        if p_key == c_key or p_key == BACKSPACE or c_key == BACKSPACE:
-            return 0.0
-        p_hand, c_hand = self._hand(prev_char), self._hand(char)
-        if "unknown" in (p_hand, c_hand):
-            return 0.0
-        p_finger, c_finger = self._finger(prev_char), self._finger(char)
-        if p_finger == 0 or c_finger == 0 or p_finger == c_finger:
+    def _coarticulation_weight_resolved(
+        self,
+        p_key: str,
+        c_key: str,
+        p_hand: str,
+        c_hand: str,
+        p_finger: int,
+        c_finger: int,
+        digraph: str,
+    ) -> float:
+        """Co-articulation weight using pre-resolved keys, hands, and fingers."""
+        if (
+            p_key == c_key
+            or p_key == BACKSPACE
+            or c_key == BACKSPACE
+            or p_hand == "unknown"
+            or c_hand == "unknown"
+            or p_finger == 0
+            or c_finger == 0
+            or p_finger == c_finger
+        ):
             return 0.0
 
         spec = self.profile_spec
-        digraph = p_key + c_key
         if p_hand == "thumb" or c_hand == "thumb":
-            # Word-to-space overlaps strongly; space-to-word overlaps moderately.
             weight = 0.88 if c_hand == "thumb" else 0.42
         elif p_hand != c_hand:
             weight = 1.00
         else:
-            # Same-hand different-finger rolls (average / fast / expert only).
-            if spec.same_hand_coarticulation <= 0.0:
+            sh = spec.same_hand_coarticulation
+            if sh <= 0.0:
                 return 0.0
             inward = (
                 (p_hand == "left" and c_finger > p_finger)
                 or (p_hand == "right" and c_finger < p_finger)
             )
-            roll_dir = 0.78 if inward else 0.42
-            weight = roll_dir * spec.same_hand_coarticulation
-            # Practiced high-frequency inward rolls (e.g. 'in', 'er', 're', 'on')
-            # co-articulate substantially more smoothly than rare same-hand pairs.
-            if inward and digraph in BIGRAM_TIER_1:
-                weight = min(1.0, weight + 0.40)
-            elif inward and digraph in BIGRAM_TIER_2:
-                weight = min(1.0, weight + 0.22)
+            weight = (0.78 if inward else 0.42) * sh
+            if inward:
+                if digraph in BIGRAM_TIER_1:
+                    weight = min(1.0, weight + 0.40)
+                elif digraph in BIGRAM_TIER_2:
+                    weight = min(1.0, weight + 0.22)
 
         if digraph in BIGRAM_TIER_1 or digraph in BIGRAM_TIER_2:
             weight = min(1.08, weight * 1.08)
         return weight
+
+    def _coarticulation_weight(self, prev_char: str, char: str) -> float:
+        """Smooth parallel motor preparation weight in [0, 1.08] for eligible pairs.
+
+        Strictly 0.0 for same-finger, same-key, unknown, or backspace transitions.
+        """
+        p_key = _BASE_KEY_MAP.get(prev_char) or prev_char.lower()
+        c_key = _BASE_KEY_MAP.get(char) or char.lower()
+        p_hand = _HAND_MAP.get(prev_char, "unknown")
+        c_hand = _HAND_MAP.get(char, "unknown")
+        fmap = self._finger_map
+        return self._coarticulation_weight_resolved(
+            p_key,
+            c_key,
+            p_hand,
+            c_hand,
+            fmap.get(prev_char, 0),
+            fmap.get(char, 0),
+            p_key + c_key,
+        )
 
     def _lexical_complexity(
         self,
@@ -1362,42 +1538,12 @@ class TimingEngine:
         word_counts: Optional[dict[str, int]] = None,
     ) -> float:
         """Smooth lexical complexity L(w) in [0, 1] for word-onset planning."""
-        core, _ = _extract_word_core(word)
-        if not core:
-            return 0.25
-        low = core.lower()
-        len_score = 1.0 / (1.0 + math.exp(-0.55 * (len(core) - 6.0)))
-
-        if low in _FUNCTION_WORDS:
-            score = 0.05 + 0.12 * len_score
-        elif low in _HIGH_FREQ_WORDS:
-            score = 0.16 + 0.30 * len_score
-        else:
-            score = 0.34 + 0.48 * len_score
-
-        # Orthographic rarity: acronyms, internal uppercase, digits, rare letters/clusters.
-        rarity = 0.0
-        if not core.isascii():
-            rarity += 0.12
-        if len(core) >= 2 and core.isupper():
-            rarity += 0.10
-        elif any(ch.isupper() for ch in core[1:]):
-            rarity += 0.08
-        if any(ch.isdigit() for ch in core):
-            rarity += 0.08
-        if any(ch in _RARE_LETTERS for ch in low):
-            rarity += 0.06
-        if any(cl in low for cl in _RARE_CLUSTERS):
-            rarity += 0.06
-        score += min(0.16, rarity)
-
-        # Within-document novelty load for content words, decaying on repeats.
-        if low not in _FUNCTION_WORDS:
+        _core, _start, low, _mb, _sb, score, is_func = self._get_word_info(word)
+        if not is_func:
             counts = self._word_counts if word_counts is None else word_counts
             seen_count = counts.get(low, 0)
             score += 0.18 * (0.45 ** seen_count)
-
-        return max(0.0, min(1.0, score))
+        return 1.0 if score > 1.0 else (0.0 if score < 0.0 else score)
 
     def _row_reach_penalty(
         self,
@@ -1408,27 +1554,9 @@ class TimingEngine:
         """Extra reach cost (as a fraction) for the target key's row/column."""
         if curr_pos is None:
             return 0.0
-        row, col = curr_pos
-        if row == 2:
-            if col >= 12:  # Enter
-                return 0.10
-            if col in (5, 6):  # inner index reach g, h
-                return 0.02
-            return 0.0
-        if row == 1:
-            if col == 0 or col >= 11:  # Tab, [, ], \
-                return 0.12
-            return 0.03
-        if row == 3:
-            return 0.06
-        if row == 0:
-            if curr_key == BACKSPACE:
-                return 0.16
-            # Digit-run adaptation: staying on the number row avoids a fresh reach.
-            if prev_pos is not None and prev_pos[0] == 0:
-                return 0.04
-            return 0.18
-        return 0.0
+        if curr_pos[0] == 0 and curr_key != BACKSPACE and prev_pos is not None and prev_pos[0] == 0:
+            return 0.04
+        return _ROW_REACH_BASE_MAP.get(curr_key, 0.0)
 
     def _dwell_class_multiplier(
         self,
@@ -1439,32 +1567,12 @@ class TimingEngine:
     ) -> float:
         """Key-class dwell multiplier centered near 1.0 on English prose."""
         if is_backspace:
-            if bs_index >= 1:
-                return _BACKSPACE_BURST_DWELL_FACTOR
-            return _DWELL_CLASS_MULTIPLIERS["backspace"]
-
-        key = self._base_key(char)
-        if key == ' ':
-            return _DWELL_CLASS_MULTIPLIERS["space"]
-        if key in ('\n', '\r'):
-            return _DWELL_CLASS_MULTIPLIERS["enter"]
-        if key == BACKSPACE:
-            # Literal U+0008 typed as text (not a delete action).
-            return _DWELL_CLASS_MULTIPLIERS["top_bottom"]
-
-        pos = KEY_POSITIONS.get(key)
-        if pos is None:
-            return _DWELL_CLASS_MULTIPLIERS["top_bottom"]
-        row, _col = pos
-        if row == 0 or char in SHIFTED_CHARS:
-            return _DWELL_CLASS_MULTIPLIERS["number_sym"]
-
-        finger = finger_of(char)
-        if finger in _PINKY_FINGERS:
-            return _DWELL_CLASS_MULTIPLIERS["pinky"]
-        if key in _HOME_ROW_CENTER_KEYS:
-            return _DWELL_CLASS_MULTIPLIERS["home_row"]
-        return _DWELL_CLASS_MULTIPLIERS["top_bottom"]
+            return (
+                _BACKSPACE_BURST_DWELL_FACTOR
+                if bs_index >= 1
+                else _DWELL_CLASS_MULTIPLIERS["backspace"]
+            )
+        return _DWELL_CLASS_MAP.get(char, _DWELL_TOP_BOTTOM_DEFAULT)
 
     # -- sampling ------------------------------------------------------------
 
@@ -1472,19 +1580,29 @@ class TimingEngine:
         """Step the 4-pole log-spaced LRTC AR(1) cascade."""
         if self.sigma_a <= 0.0:
             return 0.0
-        for k in range(4):
-            self._a_poles[k] = self._pole_phis[k] * self._a_poles[k] + float(
-                self._rng.normal(0.0, self._pole_innovs[k])
-            )
-        return math.fsum(self._a_poles)
+        poles = self._a_poles
+        phis = self._pole_phis
+        innovs = self._pole_innovs
+        sn = self._std_normal
+        a0 = phis[0] * poles[0] + innovs[0] * sn()
+        a1 = phis[1] * poles[1] + innovs[1] * sn()
+        a2 = phis[2] * poles[2] + innovs[2] * sn()
+        a3 = phis[3] * poles[3] + innovs[3] * sn()
+        poles[0] = a0
+        poles[1] = a1
+        poles[2] = a2
+        poles[3] = a3
+        return a0 + a1 + a2 + a3
 
     def _sample_noise(self, sigma_norm: Optional[float] = None) -> float:
         """Zero-mean finite-moment log noise: Gaussian + rare smooth micro-hesitation."""
-        sn = self._sigma_norm if sigma_norm is None else sigma_norm
-        e = float(self._rng.normal(0.0, sn))
-        if self._hesitation_prob > 0.0 and self._rng.random() < self._hesitation_prob:
-            e += float(self._rng.normal(self._hesitation_mu, self._hesitation_sigma))
-        return e - self._hesitation_prob * self._hesitation_mu
+        sn_scale = self._sigma_norm if sigma_norm is None else sigma_norm
+        std_n = self._std_normal
+        e = sn_scale * std_n()
+        hp = self._hesitation_prob
+        if hp > 0.0 and self._rng.random() < hp:
+            e += self._hesitation_mu + self._hesitation_sigma * std_n()
+        return e - hp * self._hesitation_mu
 
     def _sample_dwell(self) -> float:
         """Shifted-Gamma dwell matched to (dwell_mean_ms, dwell_std_ms) above floor."""
@@ -1586,23 +1704,29 @@ class TimingEngine:
         # CRLF ("\r\n") represents a single physical Enter press encoded as
         # two code points; avoid applying a same-finger Enter-to-Enter penalty.
         if prev_char == "\r" and char == "\n":
+            self._last_w_par = 0.0
             return BASE_DELAY_SPACE * 0.5
 
         spec = self.profile_spec
-        base = self._base_delay(prev_char, char)
-
-        p_key = self._base_key(prev_char)
-        c_key = self._base_key(char)
-        p_hand = self._hand(prev_char)
-        c_hand = self._hand(char)
-        p_finger = self._finger(prev_char)
-        c_finger = self._finger(char)
+        p_key = _BASE_KEY_MAP.get(prev_char)
+        if p_key is None:
+            p_key = prev_char.lower()
+        c_key = _BASE_KEY_MAP.get(char)
+        if c_key is None:
+            c_key = char.lower()
+        p_hand = _HAND_MAP.get(prev_char, "unknown")
+        c_hand = _HAND_MAP.get(char, "unknown")
+        fmap = self._finger_map
+        p_finger = fmap.get(prev_char, 0)
+        c_finger = fmap.get(char, 0)
         p_pos = KEY_POSITIONS.get(p_key)
         c_pos = KEY_POSITIONS.get(c_key)
+        digraph = p_key + c_key
 
-        # Spacebar word-onset asymmetry (lexical complexity scaled when known)
-        # vs non-space hand/finger biomechanics.
+        # Inline Salthouse (1986) base delay + biomechanical multipliers on the
+        # already-resolved keys/hands/fingers (avoids redundant helper calls).
         if p_hand == "thumb" or c_hand == "thumb":
+            base = BASE_DELAY_SPACE
             if p_key == ' ' and c_key == ' ':
                 base *= _DOUBLE_SPACE_FACTOR
             elif c_key == ' ':
@@ -1612,25 +1736,28 @@ class TimingEngine:
                 base *= 1.08 + 0.34 * lex_load
             else:
                 base *= _SPACE_TO_WORD_FACTOR
-        elif p_hand != "unknown" and c_hand != "unknown":
-            if p_hand != c_hand:
-                base *= spec.hand_alt_factor
-            elif p_finger == c_finger and p_finger != 0:
-                if p_key == c_key:
-                    base *= _SAME_KEY_REPEAT_FACTOR
-                elif p_pos is not None and c_pos is not None:
-                    row_diff = abs(p_pos[0] - c_pos[0])
-                    col_diff = abs(p_pos[1] - c_pos[1])
-                    if row_diff == 0:
-                        base *= 1.0 + 0.04 * min(col_diff, 2)
-                    elif row_diff == 1:
-                        base *= 1.06 + 0.02 * min(col_diff, 2)
-                    elif row_diff == 2:
-                        base *= 1.20 + 0.02 * min(col_diff, 2)
-                    else:
-                        base *= 1.34 + 0.02 * min(col_diff, 2)
-            elif p_finger != 0 and c_finger != 0:
-                # Inward vs outward same-hand roll asymmetry.
+        elif p_hand == "unknown" or c_hand == "unknown":
+            base = BASE_DELAY_SAME_HAND_DIFF_FINGER
+        elif p_hand != c_hand:
+            base = BASE_DELAY_ALTERNATE_HAND * spec.hand_alt_factor
+        elif p_finger == c_finger and p_finger != 0:
+            base = BASE_DELAY_SAME_FINGER
+            if p_key == c_key:
+                base *= _SAME_KEY_REPEAT_FACTOR
+            elif p_pos is not None and c_pos is not None:
+                row_diff = abs(p_pos[0] - c_pos[0])
+                col_diff = abs(p_pos[1] - c_pos[1])
+                if row_diff == 0:
+                    base *= 1.0 + 0.04 * min(col_diff, 2)
+                elif row_diff == 1:
+                    base *= 1.06 + 0.02 * min(col_diff, 2)
+                elif row_diff == 2:
+                    base *= 1.20 + 0.02 * min(col_diff, 2)
+                else:
+                    base *= 1.34 + 0.02 * min(col_diff, 2)
+        else:
+            base = BASE_DELAY_SAME_HAND_DIFF_FINGER
+            if p_finger != 0 and c_finger != 0:
                 inward = (
                     (p_hand == "left" and c_finger > p_finger)
                     or (p_hand == "right" and c_finger < p_finger)
@@ -1638,10 +1765,13 @@ class TimingEngine:
                 base *= _INWARD_ROLL_FACTOR if inward else _OUTWARD_ROLL_FACTOR
 
         # Smooth mechanistic co-articulation onset pull on parallel transitions.
+        w_par = 0.0
         if coart_scale > 0.0 and (
             spec.coarticulation_strength > 0.0 or spec.coarticulation_advance_ms > 0.0
         ):
-            w_par = self._coarticulation_weight(prev_char, char)
+            w_par = self._coarticulation_weight_resolved(
+                p_key, c_key, p_hand, c_hand, p_finger, c_finger, digraph
+            )
             if w_par > 0.0:
                 pull = min(0.45, spec.coarticulation_strength * w_par * coart_scale)
                 base *= 1.0 - pull
@@ -1653,44 +1783,56 @@ class TimingEngine:
                         * WPM_CALIBRATION
                     )
                     est_ms = base * scale
-                    u = max(0.0, est_ms - _COART_SOFT_FLOOR_MS)
-                    advanced_ms = est_ms - adv_ms * (u * u) / (
-                        u * u + _COART_ADVANCE_KNEE_MS * _COART_ADVANCE_KNEE_MS
-                    )
-                    base = max(MIN_IKI_MS / scale, advanced_ms / scale)
+                    u = est_ms - _COART_SOFT_FLOOR_MS
+                    if u > 0.0:
+                        u2 = u * u
+                        advanced_ms = est_ms - adv_ms * u2 / (
+                            u2 + _COART_ADVANCE_KNEE_MS * _COART_ADVANCE_KNEE_MS
+                        )
+                        min_base = MIN_IKI_MS / scale
+                        cand_base = advanced_ms / scale
+                        base = cand_base if cand_base > min_base else min_base
+        self._last_w_par = w_par
 
         # English morpheme/syllable boundary slowing and word-final momentum
-        # (mean-centered near 1.0 across prose so word-context and context-free
-        # WPM anchors stay tightly aligned).
+        # (mean-centered near 1.0 across prose; O(1) cached per word).
         if word_context is not None and word_pos is not None and word_pos > 0:
-            core, core_start = _extract_word_core(word_context)
+            core, core_start, _low, morph_b, syll_b, _sc, _isf = self._get_word_info(
+                word_context
+            )
             core_pos = word_pos - core_start
-            if core and 0 < core_pos < len(core):
-                low_core = core.lower()
-                morph_b, syll_b = _word_boundaries(low_core)
+            core_len = len(core)
+            if core_len and 0 < core_pos < core_len:
                 if core_pos in morph_b:
                     base *= 1.125
                 elif core_pos in syll_b:
                     base *= 1.065
-                elif len(core) >= 5 and core_pos == len(core) - 1:
+                elif core_len >= 5 and core_pos == core_len - 1:
                     base *= 0.960
                 else:
                     base *= 0.985
 
         # Row-reach penalty (with digit-run adaptation) scaled by skill.
-        reach_pen = self._row_reach_penalty(p_pos, c_pos, c_key)
-        if reach_pen > 0.0:
-            base *= 1.0 + reach_pen * spec.row_reach_scale
+        if c_pos is not None:
+            if (
+                c_pos[0] == 0
+                and c_key != BACKSPACE
+                and p_pos is not None
+                and p_pos[0] == 0
+            ):
+                reach_pen = 0.04
+            else:
+                reach_pen = _ROW_REACH_BASE_MAP.get(c_key, 0.0)
+            if reach_pen > 0.0:
+                base *= 1.0 + reach_pen * spec.row_reach_scale
 
         # Pinky / ring finger weakness penalty on the target key.
-        finger_scale = 0.5 + 0.5 * spec.row_reach_scale
         if c_finger in _PINKY_FINGERS:
-            base *= 1.0 + 0.07 * finger_scale
+            base *= 1.0 + 0.07 * (0.5 + 0.5 * spec.row_reach_scale)
         elif c_finger in _RING_FINGERS:
-            base *= 1.0 + 0.03 * finger_scale
+            base *= 1.0 + 0.03 * (0.5 + 0.5 * spec.row_reach_scale)
 
         # Graded bigram tiers + top English trigrams scaled by bigram_boost_scale.
-        digraph = p_key + c_key
         boost_scale = spec.bigram_boost_scale
         if digraph in BIGRAM_TIER_1:
             base *= 1.0 - min(0.48, _BIGRAM_BOOST_TIER_1 * boost_scale)
@@ -1700,14 +1842,15 @@ class TimingEngine:
             base *= 1.0 - min(0.24, _BIGRAM_BOOST_TIER_3 * boost_scale)
 
         if prev_prev_char is not None:
-            trigram = self._base_key(prev_prev_char) + digraph
+            pp_key = _BASE_KEY_MAP.get(prev_prev_char)
+            trigram = (pp_key if pp_key is not None else prev_prev_char.lower()) + digraph
             if trigram in COMMON_TRIGRAMS:
                 base *= 1.0 - min(0.15, _TRIGRAM_BOOST * boost_scale)
 
         # Shift continuity: acquisition penalty, continuous-hold discount, release cost.
-        curr_shifted = self._needs_shift(char)
+        curr_shifted = char in _NEEDS_SHIFT_SET
         prev_was_shifted = (
-            self._needs_shift(prev_char) if prev_shifted is None else prev_shifted
+            (prev_char in _NEEDS_SHIFT_SET) if prev_shifted is None else prev_shifted
         )
         if curr_shifted:
             base *= _SHIFT_HOLD_FACTOR if prev_was_shifted else spec.shift_penalty
@@ -1914,21 +2057,22 @@ class TimingEngine:
         )
 
         within_doc = self._within_document_factor()
-        curr_shifted = (not effective_is_backspace) and self._needs_shift(char)
+        curr_shifted = (not effective_is_backspace) and (char in _NEEDS_SHIFT_SET)
+        fmap = self._finger_map
         cur_f = (
             0
             if literal_bs_char
-            else (self._finger(BACKSPACE) if effective_is_backspace else self._finger(char))
+            else (fmap.get(BACKSPACE, 0) if effective_is_backspace else fmap.get(char, 0))
         )
-        cur_phys = BACKSPACE if effective_is_backspace else self._base_key(char)
         if effective_is_backspace:
+            cur_phys = BACKSPACE
             cur_key_id: tuple[str, str] = ("backspace", "")
         else:
-            phys_char = (
-                char.lower()
-                if "A" <= char <= "Z"
-                else SHIFTED_CHARS.get(char, char)
-            )
+            cp = _BASE_KEY_MAP.get(char)
+            cur_phys = cp if cp is not None else char.lower()
+            phys_char = _PHYS_CHAR_MAP.get(char)
+            if phys_char is None:
+                phys_char = char
             cur_key_id = ("key", phys_char)
 
         if in_os_repeat_delay:
@@ -1986,17 +2130,21 @@ class TimingEngine:
                     )
                     iki = math.exp(log_burst) * within_doc
             else:
+                self._last_w_par = 0.0
                 if literal_bs_char:
                     base = BASE_DELAY_SAME_HAND_DIFF_FINGER
                 elif self.prev_key is None:
                     base = BASE_DELAY_SAME_HAND_DIFF_FINGER
                     if effective_is_backspace:
                         base *= 1.0 + 0.16 * spec.row_reach_scale
-                    elif curr_shifted:
-                        base *= spec.shift_penalty
-                    elif word_context is not None and (word_pos is None or word_pos == 0):
-                        lex_load = self._lexical_complexity(word_context)
-                        base *= 0.92 + 0.24 * lex_load
+                    else:
+                        if curr_shifted:
+                            base *= spec.shift_penalty
+                        if word_context is not None and (
+                            word_pos is None or word_pos == 0
+                        ):
+                            lex_load = self._lexical_complexity(word_context)
+                            base *= 0.92 + 0.24 * lex_load
                 else:
                     base = self._effective_base(
                         self.prev_key,
@@ -2009,7 +2157,10 @@ class TimingEngine:
                         coart_scale=coart_scale,
                     )
                     if self.familiarity_boost > 0.0 and not effective_is_backspace:
-                        digraph = self._base_key(self.prev_key) + self._base_key(char)
+                        pk = _BASE_KEY_MAP.get(self.prev_key)
+                        digraph = (
+                            pk if pk is not None else self.prev_key.lower()
+                        ) + cur_phys
                         self._digraph_counts[digraph] = (
                             self._digraph_counts.get(digraph, 0) + 1
                         )
@@ -2072,11 +2223,14 @@ class TimingEngine:
             # Shifted-Gamma dwell with key-class, biometric persona, two-pole
             # AR(1) (fast + slow drift), and mild pace coupling.
             raw_dwell = self._sample_dwell()
-            self._dwell_ar_fast = _DWELL_AR_PHI * self._dwell_ar_fast + float(
-                self._rng.normal(0.0, self._dwell_ar_fast_innov)
+            std_n = self._std_normal
+            self._dwell_ar_fast = (
+                _DWELL_AR_PHI * self._dwell_ar_fast
+                + self._dwell_ar_fast_innov * std_n()
             )
-            self._dwell_ar_slow = _DWELL_AR_PHI_SLOW * self._dwell_ar_slow + float(
-                self._rng.normal(0.0, self._dwell_ar_slow_innov)
+            self._dwell_ar_slow = (
+                _DWELL_AR_PHI_SLOW * self._dwell_ar_slow
+                + self._dwell_ar_slow_innov * std_n()
             )
             dwell_ar_combined = self._dwell_ar_fast + self._dwell_ar_slow
             clamped_a = max(-0.8, min(0.8, a))
@@ -2094,8 +2248,14 @@ class TimingEngine:
                     - 0.5 * var_mod,
                 ),
             )
-            class_mult = self._dwell_class_multiplier(
-                char, is_backspace=effective_is_backspace, bs_index=bs_index
+            class_mult = (
+                (
+                    _BACKSPACE_BURST_DWELL_FACTOR
+                    if bs_index >= 1
+                    else _DWELL_CLASS_MULTIPLIERS["backspace"]
+                )
+                if effective_is_backspace
+                else _DWELL_CLASS_MAP.get(char, _DWELL_TOP_BOTTOM_DEFAULT)
             )
             persona_dwell_mult = (
                 1.0
@@ -2135,17 +2295,16 @@ class TimingEngine:
                 and self._prev_dwell is not None
                 and iki < self._prev_dwell
                 and coart_scale > 0.0
+                and self._last_w_par > 0.0
             ):
-                w_par = self._coarticulation_weight(self.prev_key, char)
-                if w_par > 0.0:
-                    natural_overlap = self._prev_dwell - iki
-                    max_room = max(0.0, self._dwell_cap - self._prev_dwell)
-                    inertia = min(
-                        max_room,
-                        _MAX_INERTIAL_OVERLAP_MS
-                        * float(self._rng.beta(2.0, 5.0)),
-                    )
-                    overlap = natural_overlap + inertia
+                natural_overlap = self._prev_dwell - iki
+                max_room = max(0.0, self._dwell_cap - self._prev_dwell)
+                inertia = min(
+                    max_room,
+                    _MAX_INERTIAL_OVERLAP_MS
+                    * float(self._rng.beta(2.0, 5.0)),
+                )
+                overlap = natural_overlap + inertia
 
         # Record document-level word count for novelty decay.
         if (
@@ -2154,9 +2313,10 @@ class TimingEngine:
             and word_context is not None
             and (word_pos is None or word_pos == 0)
         ):
-            core, _ = _extract_word_core(word_context)
+            core, _start, low_core, _mb, _sb, _sc, _isf = self._get_word_info(
+                word_context
+            )
             if core:
-                low_core = core.lower()
                 self._word_counts[low_core] = self._word_counts.get(low_core, 0) + 1
 
         next_active_ms = self._active_ms + iki

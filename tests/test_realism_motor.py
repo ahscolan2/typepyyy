@@ -697,13 +697,118 @@ def test_saturating_fatigue_exponential_break_recovery_and_burst_warmup():
 
 
 @pytest.mark.parametrize(
-    "bad_hz", [-1.0, -125.0, float("nan"), float("inf"), float("-inf"), True, False, "125"]
+    "bad_hz",
+    [
+        -1.0,
+        -125.0,
+        1e-306,
+        1e-300,
+        1e-10,
+        0.5,
+        100_001.0,
+        200_000.0,
+        1e308,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        "125",
+    ],
 )
 def test_polling_hz_rejects_invalid_values(bad_hz):
     with pytest.raises(ValueError, match="polling_hz"):
         generate("hello world", seed=1, polling_hz=bad_hz)
     with pytest.raises(ValueError, match="polling_hz"):
         build_timeline([ScriptEvent(ms.OP_TYPE, char="a")], TimingEngine(seed=1), polling_hz=bad_hz)
+
+
+@pytest.mark.parametrize("polling_hz", [1.0, 125.0, 100_000.0])
+def test_polling_hz_reanchors_intervals_with_zero_keystroke_overlaps(polling_hz):
+    # Explicit script exercising leading pause, mid-text pause, consecutive
+    # pause + session_gap + pause, and trailing pause.
+    script = [
+        ScriptEvent(ms.OP_PAUSE, duration_ms=180.0, role=ms.ROLE_TEXT),
+        *[ScriptEvent(ms.OP_TYPE, char=c) for c in "Hello "],
+        ScriptEvent(ms.OP_PAUSE, duration_ms=420.0, role=ms.ROLE_TEXT),
+        *[ScriptEvent(ms.OP_TYPE, char=c) for c in "world!"],
+        ScriptEvent(ms.OP_PAUSE, duration_ms=250.0, role=ms.ROLE_TEXT),
+        ScriptEvent(ms.OP_SESSION_GAP, duration_ms=180_000.0, role=ms.ROLE_TEXT),
+        ScriptEvent(ms.OP_PAUSE, duration_ms=310.0, role=ms.ROLE_TEXT),
+        *[ScriptEvent(ms.OP_TYPE, char=c) for c in " Again."],
+        ScriptEvent(ms.OP_PAUSE, duration_ms=500.0, role=ms.ROLE_TEXT),
+    ]
+    tl = build_timeline(script, TimingEngine(profile="average", seed=9), polling_hz=polling_hz)
+    assert reconstruct(tl.events) == "Hello world! Again."
+    assert len(tl.intervals) == 6
+
+    # Leading interval ends at or before the first keydown.
+    assert tl.intervals[0].start_ms == 0.0
+    assert tl.intervals[0].start_ms + tl.intervals[0].duration_ms <= tl.events[0].keydown_ms + 1e-6
+
+    # Trailing interval starts at or after the final release.
+    max_ku = max(e.keyup_ms for e in tl.events)
+    assert tl.intervals[-1].start_ms >= max_ku - 1e-6
+    assert tl.total_time_ms >= tl.intervals[-1].start_ms + tl.intervals[-1].duration_ms - 1e-6
+
+    # Exact durations preserved and intervals strictly ordered & disjoint.
+    assert [iv.duration_ms for iv in tl.intervals] == [
+        180.0, 420.0, 250.0, 180_000.0, 310.0, 500.0
+    ]
+    for prev_iv, curr_iv in pairwise(tl.intervals):
+        assert prev_iv.start_ms + prev_iv.duration_ms <= curr_iv.start_ms + 1e-6
+
+    # Zero keystroke-vs-interval overlaps anywhere.
+    for iv in tl.intervals:
+        iv_s = iv.start_ms
+        iv_e = iv_s + iv.duration_ms
+        for ev in tl.events:
+            assert not (ev.keydown_ms < iv_e - 1e-6 and ev.keyup_ms > iv_s + 1e-6)
+    assert min(e.dwell_ms for e in tl.events) >= te.DWELL_FLOOR
+
+    # End-to-end multi-session prose across all 5 profiles at 125 Hz and 1 Hz.
+    if polling_hz in (1.0, 125.0):
+        sample = benchmark.PROSE * 2
+        for prof in te.PROFILE_NAMES:
+            rec = generate(
+                sample,
+                profile=prof,
+                seed=4,
+                session_chars=180,
+                polling_hz=polling_hz,
+            )
+            ks = rec["keystrokes"]
+            ivs = rec["intervals"]
+            assert ivs
+            for iv in ivs:
+                iv_s = iv["start_ms"]
+                iv_e = iv_s + iv["duration_ms"]
+                for k in ks:
+                    assert not (k["keydown_ms"] < iv_e - 1e-6 and k["keyup_ms"] > iv_s + 1e-6)
+            for prev_iv, curr_iv in pairwise(ivs):
+                assert prev_iv["start_ms"] + prev_iv["duration_ms"] <= curr_iv["start_ms"] + 1e-6
+            assert min(k["dwell_ms"] for k in ks) >= te.DWELL_FLOOR
+            assert rec["statistics"]["active_time_ms"] == pytest.approx(
+                rec["statistics"]["total_time_ms"] - rec["statistics"]["session_gap_ms"],
+                abs=0.01,
+            )
+
+
+def test_capitalized_post_pause_word_start_applies_both_shift_and_lexical_scaling():
+    cap_func, cap_complex, low_complex = [], [], []
+    for seed in range(40):
+        e1 = TimingEngine(profile="average", seed=seed, warmup_strength=0.0, fatigue_rate=0.0)
+        e2 = TimingEngine(profile="average", seed=seed, warmup_strength=0.0, fatigue_rate=0.0)
+        e3 = TimingEngine(profile="average", seed=seed, warmup_strength=0.0, fatigue_rate=0.0)
+        e1.reset_context(pause_ms=500.0)
+        e2.reset_context(pause_ms=500.0)
+        e3.reset_context(pause_ms=500.0)
+        cap_func.append(e1.next_keystroke("E", word_context="Each", word_pos=0).iki_ms)
+        cap_complex.append(e2.next_keystroke("E", word_context="Epistemology", word_pos=0).iki_ms)
+        low_complex.append(e3.next_keystroke("e", word_context="epistemology", word_pos=0).iki_ms)
+
+    assert statistics.mean(cap_complex) > statistics.mean(cap_func) * 1.12
+    assert statistics.mean(cap_complex) > statistics.mean(low_complex) * 1.10
 
 
 def test_polling_hz_125_quantizes_timestamps_and_preserves_all_invariants():

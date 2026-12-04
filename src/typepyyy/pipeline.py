@@ -78,17 +78,32 @@ def _accepts_kwarg(fn, name: str) -> bool:
     return False
 
 
+# Physical bounds for opt-in USB HID polling frequency (Hz); 0.0 disables.
+MIN_POLLING_HZ = 1.0
+MAX_POLLING_HZ = 100_000.0
+
+
 def _validate_polling_hz(polling_hz: object) -> float:
     """Validate optional USB HID polling frequency in Hz (0.0 disables)."""
     if isinstance(polling_hz, bool) or not isinstance(polling_hz, (int, float)):
         raise ValueError(
-            f"polling_hz must be a finite number >= 0, got {polling_hz!r}"
+            f"polling_hz must be 0 or in [{MIN_POLLING_HZ}, {MAX_POLLING_HZ}], "
+            f"got {polling_hz!r}"
         )
-    if not math.isfinite(polling_hz) or polling_hz < 0.0:
+    val = float(polling_hz)
+    if not math.isfinite(val):
         raise ValueError(
-            f"polling_hz must be a finite number >= 0, got {polling_hz!r}"
+            f"polling_hz must be 0 or in [{MIN_POLLING_HZ}, {MAX_POLLING_HZ}], "
+            f"got {polling_hz!r}"
         )
-    return float(polling_hz)
+    if val == 0.0:
+        return 0.0
+    if not (MIN_POLLING_HZ <= val <= MAX_POLLING_HZ):
+        raise ValueError(
+            f"polling_hz must be 0 or in [{MIN_POLLING_HZ}, {MAX_POLLING_HZ}], "
+            f"got {polling_hz!r}"
+        )
+    return val
 
 
 def _extract_script_word_contexts(
@@ -128,9 +143,21 @@ def _extract_script_word_contexts(
 
 
 def _quantize_timeline_hid(
-    timeline: "Timeline", engine: TimingEngine, polling_hz: float
+    timeline: "Timeline",
+    engine: TimingEngine,
+    polling_hz: float,
+    interval_slots: list[int],
 ) -> None:
-    """Apply deterministic USB HID scan-clock quantization to timeline events."""
+    """Apply deterministic USB HID scan-clock quantization to events & intervals.
+
+    Snaps keydowns and keyups onto a seeded scan-clock grid (`period = 1000/hz`)
+    with bounded OS jitter while strictly preserving:
+      - monotone keydown ordering,
+      - `dwell_ms >= dwell_floor` (when original dwell >= floor),
+      - zero same-key and zero same-finger overlap,
+      - zero keystroke-vs-interval overlaps (re-anchoring leading, inter-key,
+        session-gap, and trailing intervals with exact original durations).
+    """
     events = timeline.events
     if not events or polling_hz <= 0.0:
         return
@@ -148,60 +175,112 @@ def _quantize_timeline_hid(
     engine_floor = getattr(engine, "_dwell_floor", te.DWELL_FLOOR)
     if not isinstance(engine_floor, (int, float)) or not math.isfinite(engine_floor):
         engine_floor = te.DWELL_FLOOR
+    engine_floor_f = float(engine_floor)
     jitter_cap = 0.45 * period
 
-    finger_of = getattr(engine, "finger_of", None) or getattr(
-        engine, "_finger", None
+    # Pre-draw all OS jitter values in one vectorized NumPy call (up to 4 draws
+    # per event: snap + fallback for keydown and keyup).
+    n_events = len(events)
+    jitter_arr = np.clip(
+        rng.normal(0.0, 0.35, size=4 * n_events + 16), -jitter_cap, jitter_cap
     )
-    if not callable(finger_of):
+    jitters = jitter_arr.tolist()
+    j_idx = 0
+
+    finger_map = getattr(engine, "_finger_map", None)
+    if not isinstance(finger_map, dict):
+        finger_map = None
+    finger_of = (
+        None
+        if finger_map is not None
+        else (getattr(engine, "finger_of", None) or getattr(engine, "_finger", None))
+    )
+    if finger_of is not None and not callable(finger_of):
         finger_of = None
+    bs_finger = (
+        finger_map.get(BACKSPACE, te.BACKSPACE_FINGER)
+        if finger_map is not None
+        else (finger_of(BACKSPACE) if finger_of is not None else te.BACKSPACE_FINGER)
+    )
+
+    # Group intervals by their exact event boundary slot (0 = leading,
+    # 1..n-1 = between events[slot-1] and events[slot], n = trailing).
+    intervals_by_slot: dict[int, list[Interval]] = {}
+    for slot, iv in zip(interval_slots, timeline.intervals, strict=True):
+        intervals_by_slot.setdefault(slot, []).append(iv)
+
+    def _next_jitter() -> float:
+        nonlocal j_idx
+        val = jitters[j_idx]
+        j_idx += 1
+        return val
 
     def _snap(t_ms: float) -> float:
         tick = round((t_ms - phase) / period) * period + phase
-        jitter = float(rng.normal(0.0, 0.35))
-        jitter = max(-jitter_cap, min(jitter_cap, jitter))
-        return _round_ms(max(0.0, tick + jitter))
+        val = tick + _next_jitter()
+        return _round_ms(val if val > 0.0 else 0.0)
 
     def _next_tick_at_or_after(min_ms: float) -> float:
         n_ticks = math.ceil((min_ms - phase) / period)
         tick = n_ticks * period + phase
-        jitter = float(rng.normal(0.0, 0.35))
-        jitter = max(-jitter_cap, min(jitter_cap, jitter))
-        candidate = _round_ms(tick + jitter)
+        jit = _next_jitter()
+        candidate = _round_ms(tick + jit)
         if candidate < min_ms:
-            candidate = _round_ms(tick + period + abs(jitter) * 0.25)
-        return max(_round_ms(min_ms), candidate)
+            candidate = _round_ms(tick + period + abs(jit) * 0.25)
+        min_r = _round_ms(min_ms)
+        return candidate if candidate >= min_r else min_r
 
     last_keyup_by_key: dict[tuple[str, str], float] = {}
     last_keyup_by_finger: dict[int, float] = {}
     prev_keydown = 0.0
-    prev_keyup = 0.0
+    max_release_so_far = 0.0
+    clock_shift = 0.0
+    phys_cache: dict[str, str] = {}
 
     for idx, ev in enumerate(events):
+        orig_kd = ev.keydown_ms
         orig_iki = ev.iki_ms
         orig_motor = ev.motor_iki_ms
         orig_dwell = ev.dwell_ms
-        eff_floor = min(float(engine_floor), orig_dwell) if orig_dwell > 0.0 else 0.0
-
-        identity = (
-            ("backspace", "")
-            if ev.kind == KIND_BACKSPACE
-            else ("key", physical_key(ev.char))
+        eff_floor = (
+            min(engine_floor_f, orig_dwell) if orig_dwell > 0.0 else 0.0
         )
-        if ev.kind == KIND_KEY and ev.char == BACKSPACE:
-            finger = 0
-        elif ev.kind == KIND_BACKSPACE:
-            finger = (
-                finger_of(BACKSPACE)
-                if finger_of is not None
-                else te.BACKSPACE_FINGER
-            )
+
+        # Re-anchor any leading or inter-keystroke intervals at this boundary
+        # strictly after all earlier quantized keyups and before this keydown.
+        slot_intervals = intervals_by_slot.get(idx)
+        silence_end = 0.0
+        if slot_intervals:
+            anchor = 0.0 if idx == 0 else max_release_so_far
+            for iv in slot_intervals:
+                iv.start_ms = _round_ms(anchor)
+                anchor = _round_ms(anchor + iv.duration_ms)
+            silence_end = anchor
+            if silence_end > orig_kd + clock_shift:
+                clock_shift = silence_end - orig_kd
+
+        if ev.kind == KIND_BACKSPACE:
+            identity: tuple[str, str] = ("backspace", "")
+            finger = bs_finger
         else:
-            finger = finger_of(ev.char) if finger_of is not None else 0
+            ch = ev.char
+            pk = phys_cache.get(ch)
+            if pk is None:
+                pk = physical_key(ch)
+                phys_cache[ch] = pk
+            identity = ("key", pk)
+            if ch == BACKSPACE:
+                finger = 0
+            elif finger_map is not None:
+                finger = finger_map.get(ch, 0)
+            elif finger_of is not None:
+                finger = finger_of(ch)
+            else:
+                finger = 0
 
         min_kd = prev_keydown if idx > 0 else 0.0
-        if idx > 0 and (orig_motor == 0.0 or orig_iki - orig_motor > 1.0):
-            min_kd = max(min_kd, prev_keyup)
+        if silence_end > min_kd:
+            min_kd = silence_end
         prev_k_up = last_keyup_by_key.get(identity)
         if prev_k_up is not None and prev_k_up > min_kd:
             min_kd = prev_k_up
@@ -210,12 +289,17 @@ def _quantize_timeline_hid(
             if prev_f_up is not None and prev_f_up > min_kd:
                 min_kd = prev_f_up
 
-        new_kd = _snap(ev.keydown_ms)
+        desired_kd = orig_kd + clock_shift
+        if desired_kd < min_kd:
+            desired_kd = min_kd
+        new_kd = _snap(desired_kd)
         if new_kd < min_kd:
             new_kd = _next_tick_at_or_after(min_kd)
+        if new_kd > desired_kd + period:
+            clock_shift = new_kd - orig_kd
 
         min_ku = _round_ms(new_kd + eff_floor)
-        new_ku = _snap(ev.keyup_ms)
+        new_ku = _snap(new_kd + orig_dwell)
         if new_ku < min_ku:
             new_ku = _next_tick_at_or_after(min_ku)
 
@@ -230,20 +314,29 @@ def _quantize_timeline_hid(
             ev.iki_ms = _round_ms(max(0.0, ev.keydown_ms - prev_keydown))
             if orig_motor == 0.0:
                 ev.motor_iki_ms = 0.0
-            elif abs(orig_iki - orig_motor) <= 1e-6:
+            elif not slot_intervals and abs(orig_iki - orig_motor) <= 1e-6:
                 ev.motor_iki_ms = ev.iki_ms
             else:
                 ev.motor_iki_ms = min(orig_motor, ev.iki_ms)
 
         prev_keydown = ev.keydown_ms
-        prev_keyup = ev.keyup_ms
-        last_keyup_by_key[identity] = max(
-            last_keyup_by_key.get(identity, 0.0), ev.keyup_ms
-        )
+        if ev.keyup_ms > max_release_so_far:
+            max_release_so_far = ev.keyup_ms
+        prev_key_rel = last_keyup_by_key.get(identity, 0.0)
+        if ev.keyup_ms > prev_key_rel:
+            last_keyup_by_key[identity] = ev.keyup_ms
         if finger != 0:
-            last_keyup_by_finger[finger] = max(
-                last_keyup_by_finger.get(finger, 0.0), ev.keyup_ms
-            )
+            prev_f_rel = last_keyup_by_finger.get(finger, 0.0)
+            if ev.keyup_ms > prev_f_rel:
+                last_keyup_by_finger[finger] = ev.keyup_ms
+
+    # Re-anchor trailing intervals strictly after the final quantized release.
+    trailing_intervals = intervals_by_slot.get(n_events)
+    if trailing_intervals:
+        anchor = max_release_so_far
+        for iv in trailing_intervals:
+            iv.start_ms = _round_ms(anchor)
+            anchor = _round_ms(anchor + iv.duration_ms)
 
     for previous, current in pairwise(events):
         current.flight_ms = _round_ms(current.keydown_ms - previous.keyup_ms)
@@ -425,17 +518,24 @@ def build_timeline(
     pass_gap_ms = _accepts_kwarg(engine.reset_speed, "gap_ms")
 
     timeline = Timeline()
+    interval_slots: list[int] = []
     last_keydown: Optional[float] = None
     last_release_ms = 0.0
     pending_delay_ms = 0.0
     resuming_after_gap = False
     held_by_key: dict[tuple[str, str], KeyEvent] = {}
     held_by_finger: dict[int, KeyEvent] = {}
-    finger_of = getattr(engine, "finger_of", None) or getattr(
-        engine, "_finger", None
+    finger_map = getattr(engine, "_finger_map", None)
+    if not isinstance(finger_map, dict):
+        finger_map = None
+    finger_of = (
+        None
+        if finger_map is not None
+        else (getattr(engine, "finger_of", None) or getattr(engine, "_finger", None))
     )
-    if not callable(finger_of):
+    if finger_of is not None and not callable(finger_of):
         finger_of = None
+    phys_cache: dict[str, str] = {}
 
     for script_idx, event in enumerate(script):
         if event.op in (ms.OP_PAUSE, ms.OP_SESSION_GAP):
@@ -450,6 +550,8 @@ def build_timeline(
                         role=event.role,
                     )
                 )
+                if polling_hz > 0.0:
+                    interval_slots.append(len(timeline.events))
                 pending_delay_ms = _round_ms(pending_delay_ms + duration_ms)
                 # Both pauses and session gaps break physical digraph continuity.
                 if event.op == ms.OP_PAUSE and pass_pause_ms:
@@ -558,11 +660,14 @@ def build_timeline(
 
             # One physical key (and one physical finger) cannot hold two
             # overlapping presses simultaneously.
-            identity = (
-                ("backspace", "")
-                if kind == KIND_BACKSPACE
-                else ("key", physical_key(char))
-            )
+            if kind == KIND_BACKSPACE:
+                identity = ("backspace", "")
+            else:
+                pk = phys_cache.get(char)
+                if pk is None:
+                    pk = physical_key(char)
+                    phys_cache[char] = pk
+                identity = ("key", pk)
             held_by_key = {
                 key: held for key, held in held_by_key.items()
                 if held.keyup_ms > keydown
@@ -578,6 +683,8 @@ def build_timeline(
                 clipped.append(previous_same_key)
             if kind == KIND_KEY and char == BACKSPACE:
                 finger = 0
+            elif finger_map is not None:
+                finger = finger_map.get(char, 0)
             else:
                 finger = finger_of(char) if finger_of is not None else 0
             if finger != 0:
@@ -625,7 +732,7 @@ def build_timeline(
     for previous, current in pairwise(timeline.events):
         current.flight_ms = _round_ms(current.keydown_ms - previous.keyup_ms)
     if polling_hz > 0.0:
-        _quantize_timeline_hid(timeline, engine, polling_hz)
+        _quantize_timeline_hid(timeline, engine, polling_hz, interval_slots)
     return timeline
 
 
