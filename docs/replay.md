@@ -19,8 +19,12 @@ Unicode grapheme cluster (combining accents, emoji skin-tone modifiers, ZWJ/ZWNJ
 sequences, Indic conjuncts, Hangul jamo, or regional indicator flags), replay
 rejects the run because editors delete entire grapheme clusters on Backspace.
 Unsupported control, separator, and BiDi format characters (other than LF and
-Tab) are likewise rejected. Disable typos and revisions or supply precomposed
-text if hit.
+Tab) are likewise rejected. Desktop replay (`--emit desktop`) also rejects
+non-BMP / astral Unicode characters (`ord(char) > 0xFFFF`, such as emoji)
+because `pynput` / Win32 `KEYEVENTF_UNICODE` cannot reliably synthesize
+single-event astral code points; use Google Docs replay (`--emit docs`) or
+remove astral characters. Disable typos and revisions or supply precomposed
+text if hit by grapheme deletion limits.
 
 ## Text replay (`--format replay` and `replay-full`)
 
@@ -64,10 +68,13 @@ typepyyy --text "Hello world. This is a replay test." --seed 42 -o record.json -
 
 The browser launches with the Chromium sandbox explicitly enabled
 (`chromium_sandbox=True`) and verifies the page remains on the requested
-`https://docs.google.com/document/...` URL before and during keystroke replay.
-Multi-account URLs (`/document/u/<n>/d/<id>/edit`) preserve their account index;
-read-only published-to-web URLs (`/document/d/e/...`) and non-edit paths
-(`/preview`, `/export`, `/pub`) are rejected.
+`https://docs.google.com/document/...` URL before and during keystroke replay
+(returning `"reason": "url_changed"` if the tab navigates away). Multi-account
+URLs (`/document/u/<n>/d/<id>/edit`), Google Workspace domain-scoped URLs
+(`/a/<domain>/document/d/<id>/edit`), optional trailing `/` (`/edit/`), and
+leading/trailing clipboard whitespace are accepted; read-only published-to-web
+URLs (`/document/d/e/...`) and explicit non-edit paths (`/preview`, `/export`,
+`/pub`) are rejected.
 
 The window opens visibly by default so you can sign in when prompted. The
 default wait for the editor is five minutes; increase it with
@@ -95,17 +102,27 @@ Playwright's bundled Chromium (`--browser-channel chromium`).
 **CDP key dispatch and save confirmation:**
 
 - Keystrokes are dispatched over the Chrome DevTools Protocol (`rawKeyDown` /
-  `char` / `keyUp`), including realistic `ShiftLeft` (`location=1`) and
-  `ShiftRight` (`location=2`) events from `iter_execution_timeline()`. If Shift
-  is released early during a shifted-to-unshifted rollover, the shifted key's
-  trailing `keyUp` is emitted in DOM-consistent unshifted form.
-- After typing finishes, Typepyyy waits 1.2 seconds for Google Docs' client
-  debounce and then polls for up to **30 seconds** until either a visible saved
-  indicator appears (locale-independent `.docs-save-indicator-badge` without
-  the saving class, or `Saved to Drive` / `All changes saved` aria/tooltip
-  selectors while no `Saving` indicator is visible) or a fresh `2xx`
-  `/document/.../save` HTTP response is observed. The summary dictionary
-  reports `"saved": true|false`; if saving is not confirmed within 30 seconds,
+  `char` with `unmodifiedText` / `keyUp`), including realistic `ShiftLeft`
+  (`location=1`, `nativeVirtualKeyCode=160`) and `ShiftRight` (`location=2`,
+  `nativeVirtualKeyCode=161`) events from `iter_execution_timeline()`. Rollover
+  `keyUp` payloads match real Chromium modifier state: trailing `keyUp` after
+  early Shift release is emitted unshifted (`modifiers=0`), while `keyUp` of an
+  unshifted key while Shift is already held carries `modifiers=8` and the
+  shifted US-QWERTY key name. Playwright's event loop is pumped periodically
+  during idle waits and after gaps so browser closes and URL drift are detected
+  promptly.
+- After typing finishes, Typepyyy waits 1.2 seconds (chunked in 100 ms
+  cancel-responsive slices) for Google Docs' client debounce and then polls for
+  up to **30 seconds** until Google Docs confirms saving: either a fresh `2xx`
+  `/document/.../save` HTTP response for the target `doc_id` whose **request**
+  was initiated at or after typing finished (preventing stale in-flight
+  pre-typing `/save` responses from falsely confirming trailing keystrokes), or
+  a positive saved indicator (`.docs-save-indicator-badge` with a positive
+  `Saved` aria-label and without saving/offline/error classes, or `Saved to
+  Drive` / `All changes saved` selectors) while no saving, offline,
+  reconnecting, or error indicator is visible and no post-typing `/save`
+  request is still in-flight. The summary dictionary reports `"saved":
+  true|false`; if saving is not confirmed within 30 seconds,
   `emit_to_google_docs()` raises a `RuntimeError` advising you to inspect the
   document before replaying again to avoid duplicate text.
 
@@ -140,29 +157,41 @@ Platform-specific safety guards and notes:
   - **Caps Lock warning:** Before typing starts, Typepyyy checks Caps Lock
     state (`GetKeyState(VK_CAPITAL)`) and prints a warning if Caps Lock is ON
     (since typed letters will have inverted case).
-  - **Pre-start modifier-lift wait:** Before typing starts, Typepyyy checks
-    whether `Shift`, `Ctrl`, `Alt`, or `Win` is physically held
+  - **Pre-start modifier-lift wait and safe abort:** Before typing starts,
+    Typepyyy checks whether `Shift`, `Ctrl`, `Alt`, or `Win` is physically held
     (`GetAsyncKeyState`) and waits up to **2.0 seconds** for held modifiers to
-    be released so stray shortcuts are not triggered.
-  - **Focus monitoring:** Leaving focus on Typepyyy itself, having no active
-    foreground window, or switching to another window during typing cancels
-    replay automatically (`reason`: `self_window`, `no_target_window`, or
+    be released. If any modifier key is still held after 2.0 seconds, replay
+    aborts cleanly (`reason`: `modifiers_held`) instead of typing into held
+    shortcuts.
+  - **Focus monitoring:** Leaving focus on Typepyyy itself (including the CLI
+    console window via `GetConsoleWindow()`), having no active foreground
+    window, or switching to another window during typing cancels replay
+    automatically (`reason`: `self_window`, `no_target_window`, or
     `focus_changed`).
-- **macOS:** Focus monitoring checks the frontmost application's PID via
-  Quartz `CGWindowListCopyWindowInfo` (preferred so CLI processes without a
-  running `NSRunLoop` do not read stale state), falling back to AppKit
-  `NSWorkspace` inside an Objective-C autorelease pool when available. Requires
-  macOS Accessibility / Input Monitoring permissions; Typepyyy warns if the
-  `Esc` listener fails to start.
+- **macOS:** Focus monitoring tracks `(owner_pid, window_number)` via Quartz
+  `CGWindowListCopyWindowInfo` (filtering zero-area helper windows so switching
+  between two windows of the same application is detected, and avoiding stale
+  `NSWorkspace` state in CLI processes without an `NSRunLoop`), falling back to
+  AppKit `NSWorkspace` inside an Objective-C autorelease pool when available.
+  Focus polling is throttled to ~25 ms (`_FOCUS_POLL_INTERVAL_S`) during rapid
+  keystrokes while re-verifying focus on keydowns (including Shift) after
+  pauses, and checks parent process PID on macOS to catch leaving focus on the
+  CLI terminal.
+  Requires macOS Accessibility / Input Monitoring permissions; Typepyyy warns
+  if the `Esc` listener fails to start.
 - **Linux (Wayland note):** When `WAYLAND_DISPLAY` is set, Typepyyy prints a
   warning that Wayland compositors commonly block global `Esc` cancellation and
   synthetic desktop typing via `pynput`. Use an X11/XWayland session or
   `--emit docs` if desktop typing or `Esc` cancellation is blocked. Automatic
   focus-change monitoring is not available on Linux.
 
-The backend uses US-QWERTY key mapping (`pynput` `Key.shift_l` / `Key.shift_r`
-for left/right Shift). Test a short sample containing your actual punctuation
-and language before a long replay.
+Keys and Shift modifiers are recorded in cleanup tracking *before* OS press
+dispatch so even `KeyboardInterrupt` never leaves keys stuck OS-wide, and the
+`Esc` listener is always cleaned up in `finally`. The backend uses US-QWERTY
+key mapping (`pynput` `Key.shift_l` / `Key.shift_r` for left/right Shift) and
+rejects non-BMP / astral Unicode (`ord(char) > 0xFFFF`) before countdown. Test
+a short sample containing your actual punctuation and language before a long
+replay.
 
 ## Timing and execution kinematics
 
@@ -187,22 +216,29 @@ Both live emitters execute records through
 `emit_common.iter_execution_timeline(..., realistic_shift=True)` rather than
 wrapping each shifted keystroke in instantaneous 0 ms Shift press/release pairs:
 
-- **Profile-aware lead and lag:** Shift goes down deterministically ahead of
-  the first shifted character (within the profile's `shift_lead_range_ms`) and
-  releases after the final shifted keyup (within `shift_lag_range_ms`), clamped
-  strictly after any preceding unshifted keydown, earlier release of the same
-  physical key (e.g., `"aA"`), and previous Shift release.
+- **Profile-aware right-skewed Beta lead and lag:** Shift goes down
+  deterministically ahead of the first shifted character (within the profile's
+  `shift_lead_range_ms`) and releases after the final shifted keyup (within
+  `shift_lag_range_ms`), sampled from a right-skewed `Beta(2.0, 2.8)`
+  distribution gently modulated by the shifted key's dwell relative to typical
+  ~115 ms dwell (clamped inside `[lo, hi]`), and clamped strictly after any
+  preceding unshifted keydown, earlier release of the same physical key (e.g.,
+  `"aA"`), and previous Shift release.
 - **Continuous Shift holds on acronyms:** Consecutive shifted characters (such
   as `"NASA"` or `"?!"`) with flight `<= 600 ms` share a single continuous
   Shift hold.
 - **Early rollover Shift release:** When a shifted character rolls over into a
   following unshifted character (`next_down <= shifted_keyup`), Shift releases
   between the two keydowns so Shift never bleeds onto the lowercase key.
-- **`ShiftLeft` / `ShiftRight` selection:** Right-hand shifted keys use
-  `ShiftLeft`. Left-hand shifted keys choose `ShiftRight` with skill-dependent
-  probability (`5%` `novice`, `12%` `slow`, `22%` `average`, `72%` `fast`,
-  `88%` `expert`), modeling Left-Shift dominance in slower typists and
-  opposite-hand Shift alternation in proficient touch typists.
+- **Consistent per-record Shift-side persona and same-pinky avoidance:** Each
+  record seeds one consistent Shift persona — either Left-Shift dominant (~96%
+  Left Shift) or opposite-hand alternating (~95% opposite hand), with
+  alternating probability increasing by skill tier (`5%` `novice`, `12%`
+  `slow`, `28%` `average`, `65%` `fast`, `88%` `expert`). Continuous shifted
+  runs containing right-pinky keys (`P`, `)`, `_`, `+`, `{`, `}`, `:`, `"`,
+  `?`, `|`, e.g., `"AP"`, `"A:"`, `"A?"`) prefer `ShiftLeft`, and alternating
+  typists avoid holding `ShiftLeft` on left-pinky runs, preventing impossible
+  same-pinky Shift chords.
 - The returned `dispatched` counter counts keystroke down/up events (excluding
   Shift modifier events) so totals remain `2 * len(keystrokes)` on a full run.
 

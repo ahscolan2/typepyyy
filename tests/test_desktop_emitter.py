@@ -146,8 +146,8 @@ def test_shift_wraps_the_press_only_and_does_not_bleed_into_rollover(fake_pynput
     [
         ("The Quick Brown Fox jumps over the lazy dog.", 3),
         # Seeds picked to exercise shifted-key rollover after timing calibration.
-        ("He laughed. She cried. Then They left.", 0),
-        ("A Big Cat sat There. Wow!", 3),
+        ("He laughed. She cried. Then They left.", 1),
+        ("A Big Cat sat There. Wow!", 2),
     ],
 )
 def test_real_records_reproduce_their_target_text(fake_pynput, text, seed):
@@ -349,8 +349,9 @@ def test_desktop_abort_reasons_focus_changed_self_window_no_target_and_esc(
         ],
     }
 
-    # 1. focus_changed mid-replay
+    # 1. focus_changed mid-replay (zero poll interval so speed=1000.0 polls immediately)
     fg = [111]
+    monkeypatch.setattr(desktop_emitter, "_FOCUS_POLL_INTERVAL_S", 0.0)
     monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: fg[0])
     monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda _h: False)
     orig_press = fake_pynput.press
@@ -450,21 +451,57 @@ def test_macos_foreground_prefers_quartz_with_autorelease_pool_and_falls_back(mo
             pool_entries.append("exit")
 
     objc_mod = types.SimpleNamespace(autorelease_pool=lambda: _Pool())
+    active_window = [
+        {"kCGWindowLayer": 25, "kCGWindowOwnerPID": 99, "kCGWindowNumber": 1},
+        {"kCGWindowLayer": 0, "kCGWindowAlpha": 0.0, "kCGWindowOwnerPID": 88, "kCGWindowNumber": 2},
+        # Zero-area helper windows must be ignored.
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerPID": 77,
+            "kCGWindowNumber": 3,
+            "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 0, "Height": 200},
+        },
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerPID": 76,
+            "kCGWindowNumber": 4,
+            "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 400, "Height": 0},
+        },
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerPID": 7777,
+            "kCGWindowNumber": 101,
+            "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1200, "Height": 800},
+        },
+    ]
     quartz_mod = types.SimpleNamespace(
         kCGWindowListOptionOnScreenOnly=1,
         kCGWindowListExcludeDesktopElements=2,
         kCGNullWindowID=0,
-        CGWindowListCopyWindowInfo=lambda _opts, _wid: [
-            {"kCGWindowLayer": 25, "kCGWindowOwnerPID": 99},
-            {"kCGWindowLayer": 0, "kCGWindowAlpha": 0.0, "kCGWindowOwnerPID": 88},
-            {"kCGWindowLayer": 0, "kCGWindowAlpha": 1.0, "kCGWindowOwnerPID": 7777},
-        ],
+        CGWindowListCopyWindowInfo=lambda _opts, _wid: active_window,
     )
     monkeypatch.setattr(desktop_emitter.sys, "platform", "darwin")
     monkeypatch.setitem(sys.modules, "objc", objc_mod)
     monkeypatch.setitem(sys.modules, "Quartz", quartz_mod)
-    assert desktop_emitter._foreground_window() == 7777
+    first_win = desktop_emitter._foreground_window()
+    assert first_win == (7777, 101)
     assert pool_entries == ["enter", "exit"]
+
+    # Switching to a second window of the SAME application (same PID, new window number)
+    # produces a distinct foreground identifier so focus loss is detected.
+    active_window[-1] = {
+        "kCGWindowLayer": 0,
+        "kCGWindowAlpha": 1.0,
+        "kCGWindowOwnerPID": 7777,
+        "kCGWindowNumber": 202,
+        "kCGWindowBounds": {"X": 50, "Y": 50, "Width": 1200, "Height": 800},
+    }
+    second_win = desktop_emitter._foreground_window()
+    assert second_win == (7777, 202)
+    assert second_win != first_win
 
     # Fallback to AppKit when Quartz is unavailable.
     monkeypatch.setitem(sys.modules, "Quartz", None)
@@ -473,8 +510,8 @@ def test_macos_foreground_prefers_quartz_with_autorelease_pool_and_falls_back(mo
         sharedWorkspace=lambda: types.SimpleNamespace(frontmostApplication=lambda: fake_app)
     )
     monkeypatch.setitem(sys.modules, "AppKit", types.SimpleNamespace(NSWorkspace=fake_ws))
-    assert desktop_emitter._foreground_window() == 5555
-    assert pool_entries == ["enter", "exit", "enter", "exit"]
+    assert desktop_emitter._foreground_window() == (5555, None)
+    assert pool_entries == ["enter", "exit", "enter", "exit", "enter", "exit"]
 
 
 def test_linux_wayland_emits_actionable_warning(fake_pynput, monkeypatch):
@@ -532,3 +569,270 @@ def test_win32_null_hwnd_zero_aborts_as_no_target_window(fake_pynput, monkeypatc
     assert res["aborted"] is True
     assert res["reason"] == "no_target_window"
     assert res["dispatched"] == 0
+
+
+# --- Audit 2: Pre-press cleanup, modifier abort, focus throttling, astral ----
+
+
+def test_keyboard_interrupt_during_press_still_releases_key_shift_and_stops_listener(
+    fake_pynput, monkeypatch
+):
+    orig_press = fake_pynput.press
+    stopped = []
+
+    class _TrackingListener(_FakeListener):
+        def stop(self):
+            super().stop()
+            stopped.append(True)
+
+    monkeypatch.setattr(sys.modules["pynput.keyboard"], "Listener", _TrackingListener)
+
+    def interrupt_on_a(self, key):
+        orig_press(self, key)
+        if _typed_name(key) == "a":
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(fake_pynput, "press", interrupt_on_a)
+    rec = {"keystrokes": [_keystroke(0, "A", 0, 80)]}
+    res = desktop_emitter.emit_to_desktop(rec, speed=1000.0, initial_delay_s=0.0)
+    assert res["aborted"] is True
+    kb = fake_pynput.instances[-1]
+    assert kb.shift_level == 0
+    assert ("release", "a") in [(a, _typed_name(k)) for a, k in kb.events]
+    assert ("release", "shift") in [(a, _typed_name(k)) for a, k in kb.events]
+    assert stopped == [True]
+
+    # Even KeyboardInterrupt inside listener.start() cleans up the listener.
+    stopped.clear()
+
+    class _InterruptStartListener(_FakeListener):
+        def start(self):
+            raise KeyboardInterrupt()
+
+        def stop(self):
+            stopped.append(True)
+
+    monkeypatch.setattr(sys.modules["pynput.keyboard"], "Listener", _InterruptStartListener)
+    res2 = desktop_emitter.emit_to_desktop(rec, speed=1000.0, initial_delay_s=0.0)
+    assert res2["aborted"] is True
+    assert stopped == [True]
+
+
+def test_windows_persistent_held_modifier_aborts_with_modifiers_held(fake_pynput, monkeypatch):
+    monkeypatch.setattr(desktop_emitter.sys, "platform", "win32")
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: 4242)
+    monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda _h: False)
+
+    class _AlwaysCtrlDown:
+        def GetKeyState(self, _vk):
+            return 0
+
+        def GetAsyncKeyState(self, vk):
+            return 0x8000 if vk == 0x11 else 0
+
+    clock = [100.0]
+    monkeypatch.setattr(desktop_emitter, "_get_win32_user32", lambda: _AlwaysCtrlDown())
+    monkeypatch.setattr(desktop_emitter.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(
+        desktop_emitter.time,
+        "sleep",
+        lambda dt: clock.__setitem__(0, clock[0] + max(dt, 0.5)),
+    )
+
+    statuses = []
+    rec = {"keystrokes": [_keystroke(0, "a", 0, 20)]}
+    res = desktop_emitter.emit_to_desktop(
+        rec, speed=1000.0, initial_delay_s=0.0, on_status=statuses.append
+    )
+    assert res["aborted"] is True
+    assert res["reason"] == "modifiers_held"
+    assert res["dispatched"] == 0
+    assert fake_pynput.instances[-1].events == []
+    assert any("modifier keys" in m.lower() and "remained held" in m.lower() for m in statuses)
+
+
+def test_desktop_emitter_rejects_astral_unicode_before_timeline_or_pynput(monkeypatch):
+    timeline_called = []
+    monkeypatch.setattr(
+        desktop_emitter,
+        "iter_execution_timeline",
+        lambda *a, **kw: timeline_called.append(True),
+    )
+    monkeypatch.setitem(sys.modules, "pynput", None)
+
+    rec = {"keystrokes": [_keystroke(0, "🙂", 0, 50)]}
+    with pytest.raises(ValueError, match="astral Unicode"):
+        desktop_emitter.emit_to_desktop(rec, initial_delay_s=0.0)
+    assert timeline_called == []
+
+
+def test_desktop_focus_polling_is_throttled_during_rapid_events_and_checks_after_pause(
+    fake_pynput, monkeypatch
+):
+    polls = []
+    clock = [10.0]
+
+    monkeypatch.setattr(desktop_emitter.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(
+        desktop_emitter.time,
+        "sleep",
+        lambda dt: clock.__setitem__(0, clock[0] + dt),
+    )
+    monkeypatch.setattr(
+        desktop_emitter,
+        "_foreground_window",
+        lambda: (polls.append(clock[0]) or (9000, 1)),
+    )
+    monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda _h: False)
+
+    # 4 rapid keystrokes (5ms apart -> 20ms total < 25ms poll interval), then a 40ms pause.
+    rec = {
+        "metadata": {"profile": "average", "seed": 1},
+        "keystrokes": [
+            _keystroke(0, "a", 0, 5),
+            _keystroke(1, "b", 6, 10),
+            _keystroke(2, "c", 11, 15),
+            _keystroke(3, "d", 16, 20),
+            _keystroke(4, "e", 65, 70),
+        ],
+    }
+    import typepyyy.emit_common as emit_common
+
+    monkeypatch.setattr(emit_common.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(
+        emit_common.time,
+        "sleep",
+        lambda dt: clock.__setitem__(0, clock[0] + dt),
+    )
+    res = desktop_emitter.emit_to_desktop(rec, speed=1.0, initial_delay_s=0.0)
+    assert res["aborted"] is False
+    assert res["dispatched"] == 10
+    # 10 down/up events + pre-start capture: throttled well below 10+2 per-event IPC calls.
+    assert len(polls) < 8
+    # Focus WAS checked at or after the post-pause keydown (~10.065).
+    assert any(t >= 10.064 for t in polls)
+
+
+def test_window_belongs_to_current_process_detects_win32_console_and_posix_parent(monkeypatch):
+    import ctypes
+
+    # Windows: GetConsoleWindow() matches foreground HWND even when PID differs (conhost.exe).
+    monkeypatch.setattr(desktop_emitter.sys, "platform", "win32")
+
+    class _FakeUser32:
+        def GetWindowThreadProcessId(self, _hwnd, pid_ptr):
+            pid_ptr._obj.value = 999999  # Different PID (e.g. conhost.exe)
+            return 1
+
+    class _FakeKernel32:
+        def GetConsoleWindow(self):
+            return 0xCAFE
+
+    monkeypatch.setattr(desktop_emitter, "_get_win32_user32", lambda: _FakeUser32())
+    monkeypatch.setattr(desktop_emitter, "_get_win32_kernel32", lambda: _FakeKernel32())
+    monkeypatch.setattr(
+        ctypes,
+        "wintypes",
+        types.SimpleNamespace(DWORD=ctypes.c_uint32, HWND=ctypes.c_void_p),
+        raising=False,
+    )
+    assert desktop_emitter._window_belongs_to_current_process(0xCAFE) is True
+    assert desktop_emitter._window_belongs_to_current_process(0xBEEF) is False
+
+    # macOS: catches own PID and parent process PID (terminal), ignores PID 1 & others.
+    monkeypatch.setattr(desktop_emitter.sys, "platform", "darwin")
+    monkeypatch.setattr(desktop_emitter.os, "getpid", lambda: 5000)
+    monkeypatch.setattr(desktop_emitter.os, "getppid", lambda: 4000)
+    assert desktop_emitter._window_belongs_to_current_process((5000, 1)) is True
+    assert desktop_emitter._window_belongs_to_current_process((4000, 2)) is True
+    assert desktop_emitter._window_belongs_to_current_process(4000) is True
+    assert desktop_emitter._window_belongs_to_current_process((9999, 3)) is False
+    monkeypatch.setattr(desktop_emitter.os, "getppid", lambda: 1)
+    assert desktop_emitter._window_belongs_to_current_process((1, 5)) is False
+
+    # Linux: X11 XIDs are unrelated to PIDs, so Darwin PID/PPID matching must NOT fire.
+    monkeypatch.setattr(desktop_emitter.sys, "platform", "linux")
+    monkeypatch.setattr(desktop_emitter.os, "getpid", lambda: 5000)
+    monkeypatch.setattr(desktop_emitter.os, "getppid", lambda: 4000)
+    assert desktop_emitter._window_belongs_to_current_process(5000) is False
+    assert desktop_emitter._window_belongs_to_current_process(4000) is False
+    assert desktop_emitter._window_belongs_to_current_process((5000, 1)) is False
+
+
+def test_desktop_post_pause_shifted_key_with_short_lead_forces_focus_check_before_shift(
+    fake_pynput, monkeypatch
+):
+    import typepyyy.emit_common as emit_common
+
+    # Construct an explicit post-pause shifted keystroke with a 15ms Shift lead
+    # (< 25ms _FOCUS_POLL_INTERVAL_S). Focus changes right before Shift down
+    # (within < 25ms of the previous abort poll) so ONLY a forced focus check on
+    # Shift down can prevent Shift and 'A' from leaking into the new window!
+    clock = [10.0]
+    fg = [(9000, 1)]
+
+    def fake_sleep(dt):
+        clock[0] += dt
+        # Switch focus once clock approaches Shift down (10.085), well within
+        # 25ms of the prior 10.070 poll!
+        if clock[0] >= 10.080:
+            fg[0] = (9000, 2)
+
+    monkeypatch.setattr(desktop_emitter.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(desktop_emitter.time, "sleep", fake_sleep)
+    monkeypatch.setattr(emit_common.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(emit_common.time, "sleep", fake_sleep)
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: fg[0])
+    monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda _h: False)
+
+    ks_a = _keystroke(0, "a", 0, 10)
+    ks_cap = _keystroke(1, "A", 100, 140)
+    shift_mod = {"kind": "modifier", "modifier": "shift", "side": "left"}
+    custom_events = [
+        (0.000, "down", ks_a),
+        (0.010, "up", ks_a),
+        (0.085, "down", shift_mod),  # 75ms pause (>= 25ms), 15ms Shift lead (< 25ms)
+        (0.100, "down", ks_cap),
+        (0.140, "up", ks_cap),
+        (0.155, "up", shift_mod),
+    ]
+    monkeypatch.setattr(
+        desktop_emitter,
+        "iter_execution_timeline",
+        lambda *_a, **_kw: iter(custom_events),
+    )
+
+    rec = {"keystrokes": [ks_a, ks_cap]}
+    res = desktop_emitter.emit_to_desktop(rec, speed=1.0, initial_delay_s=0.0)
+    kb = fake_pynput.instances[-1]
+    assert res["aborted"] is True
+    assert res["reason"] == "focus_changed"
+    assert kb.text == "a"
+    assert ("press", "shift") not in [(a, _typed_name(k)) for a, k in kb.events]
+    assert kb.shift_level == 0
+
+
+@pytest.mark.parametrize("profile", ["novice", "slow", "average", "fast", "expert"])
+def test_cross_profile_rich_typo_pipeline_reconstructs_exact_text_on_desktop(
+    fake_pynput, profile
+):
+    sample = (
+        "NASA's 2026 Mission: \"Check-in #42\"! Wait... does (A+B) == 100%? "
+        "Yes, it does!\nSecond line\twith tabs & punctuation."
+    )
+    rec = pipeline.generate(
+        text=sample,
+        profile=profile,
+        seed=17,
+        typo_model="rich",
+        typo_rate=0.06,
+        r_burst_probability=0.35,
+    )
+    res = desktop_emitter.emit_to_desktop(
+        rec, speed=10_000.0, max_gap_s=0.0, initial_delay_s=0.0
+    )
+    kb = fake_pynput.instances[-1]
+    assert res["aborted"] is False
+    assert res["dispatched"] == 2 * len(rec["keystrokes"])
+    assert kb.text == sample
+    assert kb.shift_level == 0

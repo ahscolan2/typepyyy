@@ -70,6 +70,11 @@ SHIFTED_TO_BASE = {
 
 _LEFT_HAND_BASE = frozenset("qwertasdfgbzxcv12345`")
 _RIGHT_HAND_BASE = frozenset("yuiophjklnm67890-=[]\\;',./")
+_LEFT_PINKY_BASE = frozenset("qaz1`")
+_RIGHT_PINKY_BASE = frozenset("p0-=[];'/\\")
+
+# Reference human key dwell (ms) for gentle Shift lead/lag dwell coupling.
+_TYPICAL_DWELL_MS = 115.0
 
 # Fallback Shift lead/lag ranges (ms) matching Contract 1 (timing_engine.PROFILES).
 _FALLBACK_SHIFT_RANGES: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {
@@ -80,14 +85,13 @@ _FALLBACK_SHIFT_RANGES: dict[str, tuple[tuple[float, float], tuple[float, float]
     "expert": ((18.0, 46.0), (10.0, 32.0)),
 }
 
-# Probability of choosing Right Shift when typing a left-hand shifted key:
-# slower/average typists exhibit realistic Left-Shift dominance while
-# fast/expert typists predominantly alternate opposite-hand Shift.
-_RIGHT_SHIFT_PROB_FOR_LEFT_KEY: dict[str, float] = {
+# Probability that a typist (consistent per-record Shift persona) alternates
+# opposite-hand Shift rather than exhibiting Left-Shift dominance.
+_ALTERNATING_SHIFT_PERSONA_PROB: dict[str, float] = {
     "novice": 0.05,
     "slow": 0.12,
-    "average": 0.22,
-    "fast": 0.72,
+    "average": 0.28,
+    "fast": 0.65,
     "expert": 0.88,
 }
 
@@ -146,8 +150,15 @@ def _is_allowed_format_char(char: str) -> bool:
     return char in ("\u200c", "\u200d") or 0xE0020 <= code <= 0xE007F
 
 
-def validate_live_text(record: dict) -> None:
-    """Reject keys that would invoke controls or split editor grapheme deletion."""
+def validate_live_text(record: dict, *, target: Optional[str] = None) -> None:
+    """Reject keys that would invoke controls or split editor grapheme deletion.
+
+    When ``target="desktop"``, also rejects astral / non-BMP Unicode characters
+    (``ord(char) > 0xFFFF``) because ``pynput`` / Win32 ``KEYEVENTF_UNICODE``
+    cannot reliably synthesize single-event astral code points.
+    """
+    if target not in (None, "docs", "desktop"):
+        raise ValueError(f"target must be None, 'docs', or 'desktop', got {target!r}")
     if not isinstance(record, dict):
         raise ValueError("record must be a dict containing a keystrokes list")
     keystrokes = record.get("keystrokes", [])
@@ -188,6 +199,12 @@ def validate_live_text(record: dict) -> None:
             ):
                 raise ValueError(
                     f"unsupported live-editor control character {char!r}; use LF newlines"
+                )
+            if target == "desktop" and ord(char) > 0xFFFF:
+                raise ValueError(
+                    f"desktop replay does not support non-BMP / astral Unicode character "
+                    f"{char!r} (U+{ord(char):04X}); remove emoji/astral characters or use "
+                    f"Google Docs replay (--emit docs)"
                 )
             buffer.append(char)
 
@@ -233,17 +250,63 @@ def _shift_ranges_for_profile(
     return _FALLBACK_SHIFT_RANGES.get(name, _FALLBACK_SHIFT_RANGES["average"])
 
 
-def _choose_shift_side(char: str, profile_name: str, rng: random.Random) -> str:
-    """Choose `'left'` or `'right'` Shift based on target-key hand and skill."""
-    base = physical_key(char)
-    if base in _RIGHT_HAND_BASE:
-        # Opposite hand is Left Shift (also the dominant shift key).
+def _sample_shift_timing_ms(
+    lo: float,
+    hi: float,
+    key_dwell_ms: float,
+    rng: random.Random,
+) -> float:
+    """Sample right-skewed Shift lead/lag (ms) gently coupled to key dwell."""
+    if hi <= lo:
+        return lo
+    base = lo + (hi - lo) * rng.betavariate(2.0, 2.8)
+    if key_dwell_ms > 0.0:
+        rel_dwell = max(-1.0, min(1.0, (key_dwell_ms - _TYPICAL_DWELL_MS) / _TYPICAL_DWELL_MS))
+        base *= 1.0 + 0.15 * rel_dwell
+    return max(lo, min(hi, base))
+
+
+def _choose_shift_side_for_run(
+    run_chars: list[str],
+    persona: str,
+    rng: random.Random,
+) -> str:
+    """Choose `'left'` or `'right'` Shift for a continuous shifted run.
+
+    Uses a consistent per-record persona (`"left_dominant"` ~96% Left Shift vs
+    `"alternating"` ~95% opposite-hand Shift) while preventing impossible
+    same-pinky Shift chords on runs containing right-pinky or left-pinky keys.
+    """
+    bases = [physical_key(ch) for ch in run_chars]
+    has_right_pinky = any(b in _RIGHT_PINKY_BASE for b in bases)
+    has_left_pinky = any(b in _LEFT_PINKY_BASE for b in bases)
+    has_right_hand = any(b in _RIGHT_HAND_BASE for b in bases)
+    has_left_hand = any(b in _LEFT_HAND_BASE for b in bases)
+
+    # Never hold Right Shift when any key in the continuous run uses the right pinky.
+    if has_right_pinky:
         return "left"
-    if base in _LEFT_HAND_BASE:
-        p_right = _RIGHT_SHIFT_PROB_FOR_LEFT_KEY.get(
-            profile_name, _RIGHT_SHIFT_PROB_FOR_LEFT_KEY["average"]
-        )
-        return "right" if rng.random() < p_right else "left"
+
+    if persona == "alternating":
+        # Avoid holding Left Shift when the run contains left-pinky keys.
+        if has_left_pinky:
+            return "right"
+        if has_left_hand and has_right_hand:
+            # Mixed-hand run with no pinky conflicts: bias toward Left Shift.
+            return "left" if rng.random() < 0.80 else "right"
+        if has_right_hand:
+            return "left" if rng.random() < 0.95 else "right"
+        if has_left_hand:
+            return "right" if rng.random() < 0.95 else "left"
+        return "left"
+
+    # Left-Shift dominant persona (~96% Left Shift overall).
+    if has_right_hand and not has_left_hand:
+        return "left"
+    if has_left_hand and not has_right_hand:
+        return "right" if rng.random() < 0.04 else "left"
+    if has_left_hand and has_right_hand:
+        return "left" if rng.random() < 0.96 else "right"
     return "left"
 
 
@@ -395,15 +458,15 @@ def iter_execution_timeline(
     lead, post-shift release lag, and early Shift release during shifted->unshifted
     rollovers so Shift has realistic dwell and zero Shift-bleed.
     """
+    if not realistic_shift:
+        yield from iter_timeline(record, speed=speed, max_gap_s=max_gap_s)
+        return
+
     speed = finite_number(speed, "speed", positive=True)
     if max_gap_s is not None:
         max_gap_s = finite_number(max_gap_s, "max_gap_s")
     adjusted = _normalize_keystrokes(record, max_gap_s=max_gap_s)
     if not adjusted:
-        return
-
-    if not realistic_shift:
-        yield from iter_timeline(record, speed=speed, max_gap_s=max_gap_s)
         return
 
     meta = record.get("metadata")
@@ -414,6 +477,10 @@ def iter_execution_timeline(
     )
     (lead_lo, lead_hi), (lag_lo, lag_hi) = _shift_ranges_for_profile(profile_name)
     rng = _make_shift_rng(record, adjusted)
+    p_alt = _ALTERNATING_SHIFT_PERSONA_PROB.get(
+        profile_name, _ALTERNATING_SHIFT_PERSONA_PROB["average"]
+    )
+    shift_persona = "alternating" if rng.random() < p_alt else "left_dominant"
 
     # Identify maximal runs of consecutive shifted characters whose flight stays
     # within _SHIFT_CONTINUITY_MAX_FLIGHT_MS (and never spans whitespace/backspace).
@@ -465,13 +532,16 @@ def iter_execution_timeline(
 
     prev_shift_up_ms: Optional[float] = None
     for run_start, run_end in runs:
-        first_down = adjusted[run_start][0]
-        last_down = adjusted[run_end][0]
+        first_down, first_up = adjusted[run_start][0], adjusted[run_start][1]
+        last_down, last_up = adjusted[run_end][0], adjusted[run_end][1]
         run_max_up = max(adjusted[k][1] for k in range(run_start, run_end + 1))
 
-        lead_ms = rng.uniform(lead_lo, lead_hi)
-        lag_ms = rng.uniform(lag_lo, lag_hi)
-        side = _choose_shift_side(adjusted[run_start][2]["char"], profile_name, rng)
+        first_dwell_ms = max(0.0, first_up - first_down)
+        last_dwell_ms = max(0.0, last_up - last_down)
+        lead_ms = _sample_shift_timing_ms(lead_lo, lead_hi, first_dwell_ms, rng)
+        lag_ms = _sample_shift_timing_ms(lag_lo, lag_hi, last_dwell_ms, rng)
+        run_chars = [adjusted[k][2]["char"] for k in range(run_start, run_end + 1)]
+        side = _choose_shift_side_for_run(run_chars, shift_persona, rng)
 
         # Schedule Shift press: lead before first_down, clamped strictly after
         # any prior unshifted keydown_ms, >= prev_same_key_keyup, and >= previous
@@ -568,6 +638,7 @@ def run_timeline(
     initial_delay_s: float = 0.0,
     should_abort: Optional[AbortFn] = None,
     max_slip_s: Optional[float] = _DEFAULT_MAX_SLIP_S,
+    pump_fn: Optional[Callable[[], None]] = None,
 ) -> dict[str, Any]:
     """Replay `events` against time.perf_counter, calling dispatch() on cue."""
     initial_delay_s = finite_number(initial_delay_s, "initial_delay_s")
@@ -610,6 +681,8 @@ def run_timeline(
                         if remaining > _SPIN_THRESHOLD_S + _MIN_COARSE_SLEEP_S:
                             sleep_for = min(remaining - _SPIN_THRESHOLD_S, _ABORT_POLL_S)
                             time.sleep(sleep_for)
+                            if pump_fn is not None:
+                                pump_fn()
                             after = time.perf_counter()
                             if after <= now:
                                 stuck_iters += 1

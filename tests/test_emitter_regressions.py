@@ -71,7 +71,15 @@ def test_normalize_doc_id_accepts_valid_raw_identifiers(raw_id):
             "doc-id-here",
         ),
         (
-            "https://docs.google.com/document/d/doc-id-here/preview?usp=sharing",
+            "https://docs.google.com/document/d/doc-id-here/edit/",
+            "doc-id-here",
+        ),
+        (
+            "https://docs.google.com/a/acme.edu/document/d/doc-id-here/edit",
+            "doc-id-here",
+        ),
+        (
+            "https://docs.google.com/a/sub.acme.co.uk/document/u/1/d/doc-id-here/edit/",
             "doc-id-here",
         ),
         (
@@ -80,6 +88,10 @@ def test_normalize_doc_id_accepts_valid_raw_identifiers(raw_id):
         ),
         (
             "  https://docs.google.com/document/d/doc-id-here/edit  ",
+            "doc-id-here",
+        ),
+        (
+            "https://docs.google.com/document/d/doc-id-here/edit\r\n",
             "doc-id-here",
         ),
         ("HTTPS://DOCS.GOOGLE.COM/document/d/MixedCase-ID/edit", "MixedCase-ID"),
@@ -548,26 +560,32 @@ def test_docs_browser_closure_during_readiness_is_an_abort(monkeypatch):
     "url, expected",
     [
         ("https://docs.google.com/document/d/doc123/edit", True),
+        ("https://docs.google.com/document/d/doc123/edit/", True),
         ("https://docs.google.com/document/u/1/d/doc123/edit?tab=t.0", True),
+        ("https://docs.google.com/a/example.edu/document/d/doc123/edit", True),
+        ("https://docs.google.com/a/example.edu/document/u/2/d/doc123/edit/", True),
         ("https://docs.google.com/document/d/doc123", True),
         ("https://docs.google.com/document/d/doc123/preview", False),
         ("https://docs.google.com/document/d/doc123/preview?usp=sharing", False),
         ("https://docs.google.com/document/u/0/d/doc123/export?format=pdf", False),
         ("https://docs.google.com/document/d/doc123/pub", False),
+        ("https://docs.google.com/a/example.edu/document/d/doc123/preview", False),
         ("https://docs.google.com/document/d/other/edit", False),
         ("doc123", False),
     ],
 )
-def test_is_expected_doc_url_rejects_preview_export_pub_while_parse_stays_permissive(
+def test_is_expected_doc_url_and_parse_doc_target_reject_non_edit_paths(
     url, expected
 ):
     assert docs_emitter.is_expected_doc_url(url, "doc123") is expected
-    assert (
-        docs_emitter.normalize_doc_id(
-            "https://docs.google.com/document/d/doc123/preview?usp=sharing"
-        )
-        == "doc123"
-    )
+    for non_edit in (
+        "https://docs.google.com/document/d/doc123/preview?usp=sharing",
+        "https://docs.google.com/document/u/0/d/doc123/export?format=pdf",
+        "https://docs.google.com/document/d/doc123/pub",
+        "https://docs.google.com/a/example.edu/document/d/doc123/preview",
+    ):
+        with pytest.raises(ValueError, match="non-edit Google Docs URLs"):
+            docs_emitter.normalize_doc_id(non_edit)
 
 
 def test_replay_in_page_nasa_holds_shift_once_and_counts_only_keystrokes():
@@ -816,15 +834,14 @@ def test_docs_saved_selectors_exclude_saving_and_goto_timeout_cap_is_60s(monkeyp
     "injected",
     [
         "https://docs.google.com/document/d/doc123\r\n/edit",
-        "https://docs.google.com/document/d/doc123/edit\r\n",
         "https://docs.google.com/document/d/doc123\t/edit",
         "https://docs.\tgoogle.com/document/d/doc123/edit",
-        "https://docs.google.com/document/d/doc123/edit\n",
         "https://docs.google.com/document/d/doc123\x00/edit",
         "https://docs.google.com/document/d/doc123\x7f/edit",
+        "https://docs.google.com/document/d/doc123/edit\x00",
         "https://docs.google.com/document/d/doc123 /edit",
-        "doc123\r\n",
         "doc\t123",
+        "doc\n123",
     ],
 )
 def test_parse_doc_target_rejects_crlf_tab_and_control_characters(injected):
@@ -834,13 +851,33 @@ def test_parse_doc_target_rejects_crlf_tab_and_control_characters(injected):
 
 
 @pytest.mark.parametrize(
+    "clipboard_value, expected_id",
+    [
+        ("https://docs.google.com/document/d/doc123/edit\r\n", "doc123"),
+        ("  https://docs.google.com/document/d/doc123/edit\n", "doc123"),
+        ("\tdoc123\r\n", "doc123"),
+    ],
+)
+def test_parse_doc_target_trims_clipboard_whitespace_while_is_expected_stays_strict(
+    clipboard_value, expected_id
+):
+    assert docs_emitter.normalize_doc_id(clipboard_value) == expected_id
+    # Live browser URL checks must still reject embedded/trailing CR/LF/TAB controls.
+    assert docs_emitter.is_expected_doc_url(clipboard_value, expected_id) is False
+
+
+@pytest.mark.parametrize(
     "url, expected",
     [
         ("https://docs.google.com/document/d/doc123", True),
         ("https://docs.google.com/document/d/doc123/", True),
         ("https://docs.google.com/document/d/doc123/edit", True),
+        ("https://docs.google.com/document/d/doc123/edit/", True),
         ("https://docs.google.com/document/u/0/d/doc123/edit?usp=sharing&tab=t.0", True),
         ("https://docs.google.com/document/u/2/d/doc123#heading=h.1", True),
+        ("https://docs.google.com/a/corp.example.com/document/d/doc123/edit", True),
+        ("https://docs.google.com/a/corp.example.com/document/u/1/d/doc123/edit/", True),
+        ("https://docs.google.com/a/corp.example.com/document/d/e/2PACX-pub/pub", False),
         ("https://docs.google.com/document/d/doc123/preview", False),
         ("https://docs.google.com/document/d/doc123/export?format=pdf", False),
         ("https://docs.google.com/document/d/doc123/pub", False),
@@ -959,3 +996,533 @@ def test_prepare_profile_dir_rejects_symlinks_without_modifying_target_permissio
     monkeypatch.setattr(docs_emitter.os, "open", fake_open)
     with pytest.raises(ValueError, match="real directory, not a symlink"):
         docs_emitter._prepare_profile_dir(str(race_dir))
+
+
+# =============================================================================
+# Audit 2: Shift keyUp Modifiers, Save Races, Pumping, TOCTOU, Overflow, Cross-Profile
+# =============================================================================
+
+
+def test_replay_in_page_sets_shift_modifier_on_unshifted_keyup_while_shift_held():
+    sent = []
+
+    class FakeCDP:
+        def send(self, _method, payload):
+            sent.append(payload)
+
+        def detach(self):
+            pass
+
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = "https://docs.google.com/document/d/doc1/edit"
+    page.context.new_cdp_session.return_value = FakeCDP()
+
+    # Overlap: 'a' pressed at 0..120, 'B' pressed at 60..140 -> Shift goes down BEFORE 'a' keyUp!
+    ks_a = _make_keystroke(0, "a", 0, 120)
+    ks_b = _make_keystroke(1, "B", 60, 140)
+    mod = {"kind": "modifier", "modifier": "shift", "side": "left"}
+    events = [
+        (0.000, "down", ks_a),
+        (0.001, "down", mod),
+        (0.002, "down", ks_b),
+        (0.003, "up", ks_a),
+        (0.004, "up", ks_b),
+        (0.005, "up", mod),
+    ]
+    rec = _make_record("aB", [ks_a, ks_b])
+    clock = docs_emitter.replay_in_page(page, rec, events=events, expected_doc_id="doc1")
+    assert clock["aborted"] is False
+
+    a_up = next(p for p in sent if p["type"] == "keyUp" and p["code"] == "KeyA")
+    assert a_up["modifiers"] == 8
+    assert a_up["key"] == "A"
+
+    # Also verify unshifted symbol ('1' -> '!') and cleanup while Shift is held.
+    sent.clear()
+    ks_1 = _make_keystroke(0, "1", 0, 120)
+    events_sym = [
+        (0.000, "down", ks_1),
+        (0.001, "down", mod),
+        (0.002, "up", ks_1),
+        (0.003, "up", mod),
+    ]
+    docs_emitter.replay_in_page(page, _make_record("1", [ks_1]), events=events_sym)
+    digit1_up = next(p for p in sent if p["type"] == "keyUp" and p["code"] == "Digit1")
+    assert digit1_up["modifiers"] == 8
+    assert digit1_up["key"] == "!"
+
+
+def test_is_doc_saved_rejects_offline_unable_to_save_and_error_badges():
+    for bad_fragment in (
+        "Offline",
+        "Unable to save",
+        "Reconnecting",
+        "not saved",
+        "not be saved",
+        "unsaved",
+        "offline",
+        "error",
+    ):
+        page = MagicMock()
+
+        def make_locator(frag):
+            def _loc(sel):
+                m = MagicMock()
+                m.count.return_value = 1 if frag in sel else 0
+                return m
+
+            return _loc
+
+        page.locator.side_effect = make_locator(bad_fragment)
+        assert docs_emitter._is_doc_saved(page, save_response_seen=True) is False
+        assert docs_emitter._is_doc_saved(page, save_response_seen=False) is False
+
+    # _SAVED_SELECTORS[0] must explicitly exclude negative "not saved"/"not be saved"/"unsaved"
+    # labels and the overly broad unlabelled selector must not exist.
+    primary_sel = docs_emitter._SAVED_SELECTORS[0]
+    for excl in ('not saved', 'not be saved', 'unsaved'):
+        assert f':not([aria-label*="{excl}" i])' in primary_sel
+    assert (
+        ".docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label]:visible"
+        not in docs_emitter._SAVED_SELECTORS
+    )
+
+
+def test_is_matching_save_url_does_not_fall_through_to_query_when_path_has_other_doc_id():
+    assert docs_emitter._is_matching_save_url(
+        "https://docs.google.com/document/d/MyDoc123/save", "MyDoc123"
+    ) is True
+    assert docs_emitter._is_matching_save_url(
+        "https://docs.google.com/document/save?id=MyDoc123&rev=5", "MyDoc123"
+    ) is True
+    # Path targets OtherDoc999: query ?id=MyDoc123 must NOT spoof a match!
+    assert docs_emitter._is_matching_save_url(
+        "https://docs.google.com/document/d/OtherDoc999/save?id=MyDoc123", "MyDoc123"
+    ) is False
+
+
+@pytest.mark.parametrize("failure_mode", ["http_500", "request_failed"])
+def test_docs_emitter_failed_post_typing_save_blocks_stale_badge_until_recovery(
+    monkeypatch, tmp_path, failure_mode
+):
+    handlers = {"request": [], "response": [], "requestfailed": []}
+
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = "https://docs.google.com/document/d/MyDoc123/edit"
+    editor = page.frame_locator.return_value.locator.return_value
+    editor.is_editable.return_value = True
+    page.on.side_effect = lambda ev, fn: handlers.get(ev, []).append(fn)
+
+    # Stale "Saved to Drive" badge stays visible throughout (no saving indicator).
+    badge_state = {"saving": False, "saved": True}
+
+    def locator_side_effect(selector):
+        loc = MagicMock()
+        if "Saving" in selector or "saving" in selector:
+            loc.count.return_value = 1 if (badge_state["saving"] and "Saving" in selector) else 0
+        else:
+            loc.count.return_value = 1 if badge_state["saved"] else 0
+        return loc
+
+    page.locator.side_effect = locator_side_effect
+    _install_browser(monkeypatch, page)
+    monkeypatch.setattr(
+        docs_emitter,
+        "replay_in_page",
+        lambda *_a, **_kw: {"dispatched": 2, "aborted": False, "duration_s": 0.1},
+    )
+
+    fake_monotonic = [100.0]
+    monkeypatch.setattr(docs_emitter.time, "monotonic", lambda: fake_monotonic[0])
+
+    # 1. Failed post-typing save with only a stale badge -> must NOT confirm saved!
+    fired = [False]
+    failed_req = types.SimpleNamespace(
+        url="https://docs.google.com/document/d/MyDoc123/save"
+    )
+
+    def fail_then_timeout(ms):
+        if not fired[0]:
+            fired[0] = True
+            for fn in handlers["request"]:
+                fn(failed_req)
+            if failure_mode == "http_500":
+                for fn in handlers["response"]:
+                    fn(types.SimpleNamespace(url=failed_req.url, status=500, request=failed_req))
+            else:
+                for fn in handlers["requestfailed"]:
+                    fn(failed_req)
+        fake_monotonic[0] += ms / 1000.0 + 10.0
+
+    page.wait_for_timeout.side_effect = fail_then_timeout
+    rec = _make_record("a", [_make_keystroke(0, "a", 0, 10)])
+    with pytest.raises(RuntimeError, match="did not confirm saving"):
+        docs_emitter.emit_to_google_docs(
+            rec, doc_id="MyDoc123", profile_dir=str(tmp_path / f"prof_fail_{failure_mode}")
+        )
+
+    # 2. Failed post-typing save followed by a saving -> saved UI transition -> recovers!
+    page.is_closed.return_value = False
+    for lst in handlers.values():
+        lst.clear()
+    fake_monotonic[0] = 200.0
+    step = [0]
+    badge_state["saving"] = False
+    badge_state["saved"] = True
+
+    def fail_then_saving_transition(ms):
+        step[0] += 1
+        if step[0] == 1:
+            req = types.SimpleNamespace(
+                url="https://docs.google.com/document/d/MyDoc123/save"
+            )
+            for fn in handlers["request"]:
+                fn(req)
+            if failure_mode == "http_500":
+                for fn in handlers["response"]:
+                    fn(types.SimpleNamespace(url=req.url, status=503, request=req))
+            else:
+                for fn in handlers["requestfailed"]:
+                    fn(req)
+        elif step[0] == 2:
+            badge_state["saving"] = True
+            badge_state["saved"] = False
+        elif step[0] >= 3:
+            badge_state["saving"] = False
+            badge_state["saved"] = True
+        fake_monotonic[0] += ms / 1000.0 + 0.5
+
+    page.wait_for_timeout.side_effect = fail_then_saving_transition
+    res = docs_emitter.emit_to_google_docs(
+        rec, doc_id="MyDoc123", profile_dir=str(tmp_path / f"prof_rec_{failure_mode}")
+    )
+    assert res["saved"] is True
+    assert res["aborted"] is False
+
+
+def test_docs_emitter_rejects_late_response_for_pre_typing_save_request_and_wrong_doc_id(
+    monkeypatch, tmp_path
+):
+    handlers = {"request": [], "response": [], "requestfailed": []}
+
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = "https://docs.google.com/document/d/MyDoc123/edit"
+    editor = page.frame_locator.return_value.locator.return_value
+    editor.is_editable.return_value = True
+    page.locator.return_value.count.return_value = 0
+    page.on.side_effect = lambda ev, fn: handlers.get(ev, []).append(fn)
+
+    _install_browser(monkeypatch, page)
+
+    fake_monotonic = [100.0]
+    monkeypatch.setattr(docs_emitter.time, "monotonic", lambda: fake_monotonic[0])
+
+    # Create a pre-typing /save request R1 that starts DURING typing,
+    # whose 200 OK response arrives AFTER typing finishes!
+    stale_req = types.SimpleNamespace(
+        url="https://docs.google.com/document/d/MyDoc123/save"
+    )
+    wrong_doc_req = types.SimpleNamespace(
+        url="https://docs.google.com/document/d/OtherDoc999/save"
+    )
+
+    def fake_replay(*_args, **_kwargs):
+        for fn in handlers["request"]:
+            fn(stale_req)
+        return {"dispatched": 2, "aborted": False, "duration_s": 0.1}
+
+    monkeypatch.setattr(docs_emitter, "replay_in_page", fake_replay)
+
+    def deliver_late_stale_and_wrong_doc(ms):
+        for fn in handlers["response"]:
+            fn(types.SimpleNamespace(url=stale_req.url, status=200, request=stale_req))
+        for fn in handlers["request"]:
+            fn(wrong_doc_req)
+        for fn in handlers["response"]:
+            fn(types.SimpleNamespace(url=wrong_doc_req.url, status=200, request=wrong_doc_req))
+        fake_monotonic[0] += ms / 1000.0 + 10.0
+
+    page.wait_for_timeout.side_effect = deliver_late_stale_and_wrong_doc
+
+    rec = _make_record("a", [_make_keystroke(0, "a", 0, 10)])
+    with pytest.raises(RuntimeError, match="did not confirm saving"):
+        docs_emitter.emit_to_google_docs(
+            rec, doc_id="MyDoc123", profile_dir=str(tmp_path / "prof_stale")
+        )
+
+    # Now fire a post-typing /save request R2 (with matching doc_id in query param) -> succeeds!
+    page.is_closed.return_value = False
+    for lst in handlers.values():
+        lst.clear()
+    fake_monotonic[0] = 200.0
+    fresh_req = types.SimpleNamespace(
+        url="https://docs.google.com/document/save?id=MyDoc123&rev=9"
+    )
+
+    def deliver_fresh_post_typing_save(ms):
+        for fn in handlers["request"]:
+            fn(fresh_req)
+        for fn in handlers["response"]:
+            fn(types.SimpleNamespace(url=fresh_req.url, status=200, request=fresh_req))
+        fake_monotonic[0] += ms / 1000.0
+
+    page.wait_for_timeout.side_effect = deliver_fresh_post_typing_save
+    res = docs_emitter.emit_to_google_docs(
+        rec, doc_id="MyDoc123", profile_dir=str(tmp_path / "prof_fresh")
+    )
+    assert res["saved"] is True
+    assert res["aborted"] is False
+
+
+def test_docs_emitter_debounce_wait_is_chunked_and_cancels_promptly(monkeypatch, tmp_path):
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = "https://docs.google.com/document/d/MyDoc123/edit"
+    editor = page.frame_locator.return_value.locator.return_value
+    editor.is_editable.return_value = True
+    page.locator.return_value.count.return_value = 0
+
+    _install_browser(monkeypatch, page)
+    monkeypatch.setattr(
+        docs_emitter,
+        "replay_in_page",
+        lambda *_a, **_kw: {"dispatched": 2, "aborted": False, "duration_s": 0.1},
+    )
+
+    abort_now = [False]
+    wait_calls = []
+
+    def chunked_wait(ms):
+        wait_calls.append(ms)
+        if len(wait_calls) == 2:
+            abort_now[0] = True
+
+    page.wait_for_timeout.side_effect = chunked_wait
+    rec = _make_record("a", [_make_keystroke(0, "a", 0, 10)])
+    res = docs_emitter.emit_to_google_docs(
+        rec,
+        doc_id="MyDoc123",
+        profile_dir=str(tmp_path / "prof_cancel"),
+        should_abort=lambda: abort_now[0],
+    )
+    assert res["aborted"] is True
+    assert res["saved"] is False
+    assert wait_calls == [100, 100]
+
+
+def test_replay_in_page_pumps_playwright_during_pause_and_reports_url_changed(monkeypatch):
+    clock = [10.0]
+    pumped = []
+
+    monkeypatch.setattr(emit_common.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(
+        emit_common.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt)
+    )
+    monkeypatch.setattr(docs_emitter.time, "perf_counter", lambda: clock[0])
+
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = "https://docs.google.com/document/d/doc1/edit"
+    page.context.new_cdp_session.return_value = MagicMock()
+
+    def pump_wait(ms):
+        pumped.append(ms)
+        if len(pumped) >= 2:
+            # Simulate tab navigating away detected via event-loop pump during long pause.
+            page.url = "https://docs.google.com/document/d/doc1/preview"
+
+    page.wait_for_timeout.side_effect = pump_wait
+
+    rec = _make_record(
+        "ab",
+        [
+            _make_keystroke(0, "a", 0, 20),
+            _make_keystroke(1, "b", 1000, 1020),
+        ],
+    )
+    res = docs_emitter.replay_in_page(page, rec, expected_doc_id="doc1")
+    assert pumped and all(ms == 0 for ms in pumped)
+    assert res["aborted"] is True
+    assert res["reason"] == "url_changed"
+    assert res["dispatched"] == 2
+
+    # Pre-replay URL mismatch also returns reason="url_changed".
+    res_pre = docs_emitter.replay_in_page(page, rec, expected_doc_id="doc1")
+    assert res_pre["aborted"] is True
+    assert res_pre["reason"] == "url_changed"
+
+
+def test_replay_in_page_pre_press_tracking_releases_on_keyboard_interrupt():
+    sent = []
+
+    class FakeCDP:
+        def send(self, _method, payload):
+            sent.append((payload["type"], payload["code"]))
+            if payload["type"] == "rawKeyDown" and payload["code"] == "KeyA":
+                raise KeyboardInterrupt()
+
+        def detach(self):
+            sent.append(("detach", ""))
+
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.context.new_cdp_session.return_value = FakeCDP()
+
+    rec = _make_record("A", [_make_keystroke(0, "A", 0, 80)])
+    clock = docs_emitter.replay_in_page(page, rec, speed=1000.0)
+    assert clock["aborted"] is True
+    assert ("keyUp", "KeyA") in sent
+    assert any(ev == "keyUp" and code in ("ShiftLeft", "ShiftRight") for ev, code in sent)
+    assert sent[-1] == ("detach", "")
+
+
+def test_docs_emitter_rechecks_url_before_cursor_jump_and_validates_early(monkeypatch, tmp_path):
+    # 1. replay_in_page validates record even when explicit events are provided.
+    bad_rec = _make_record("", [_make_keystroke(0, "\x00", 0, 10)])
+    with pytest.raises(ValueError, match="unsupported live-editor control character"):
+        docs_emitter.replay_in_page(
+            MagicMock(), bad_rec, events=[(0.0, "down", _make_keystroke(0, "a", 0, 10))]
+        )
+
+    # 2. emit_to_google_docs validates live text BEFORE materializing iter_execution_timeline.
+    timeline_called = []
+    monkeypatch.setattr(
+        docs_emitter,
+        "iter_execution_timeline",
+        lambda *a, **kw: timeline_called.append(True),
+    )
+    with pytest.raises(ValueError, match="unsupported live-editor control character"):
+        docs_emitter.emit_to_google_docs(bad_rec, doc_id="doc1")
+    assert timeline_called == []
+
+
+def test_docs_emitter_rechecks_url_right_before_keyboard_press_and_guards_timeout_overflow(
+    monkeypatch, tmp_path
+):
+    # 1. Huge finite editor_timeout_s (1e308) must not raise OverflowError.
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = "https://docs.google.com/document/d/DocBig/edit"
+    _install_browser(monkeypatch, page)
+
+    seen_timeouts = []
+
+    def capture_goto(_url, **kwargs):
+        seen_timeouts.append(kwargs["timeout"])
+        page.is_closed.return_value = True
+
+    page.goto.side_effect = capture_goto
+    rec = _make_record("a", [_make_keystroke(0, "a", 0, 10)])
+    docs_emitter.emit_to_google_docs(
+        rec, doc_id="DocBig", editor_timeout_s=1e308, profile_dir=str(tmp_path / "p_big")
+    )
+    assert seen_timeouts == [60_000]
+
+    # 2. URL drift happening during page.on() listener setup aborts BEFORE page.keyboard.press().
+    page2 = MagicMock()
+    page2.is_closed.return_value = False
+    page2.url = "https://docs.google.com/document/d/DocRace/edit"
+    editor = page2.frame_locator.return_value.locator.return_value
+    editor.is_editable.return_value = True
+
+    def drift_on_listener(_ev, _fn):
+        page2.url = "https://docs.google.com/document/d/DocRace/preview"
+
+    page2.on.side_effect = drift_on_listener
+    _install_browser(monkeypatch, page2)
+    with pytest.raises(RuntimeError, match="navigated away"):
+        docs_emitter.emit_to_google_docs(
+            rec, doc_id="DocRace", profile_dir=str(tmp_path / "p_race")
+        )
+    page2.keyboard.press.assert_not_called()
+
+
+def test_prepare_profile_dir_rejects_windows_junction(tmp_path, monkeypatch):
+    junc_dir = tmp_path / "junction_profile"
+    junc_dir.mkdir()
+    monkeypatch.setattr(
+        docs_emitter.os.path,
+        "isjunction",
+        lambda p: str(p).endswith("junction_profile"),
+        raising=False,
+    )
+    with pytest.raises(ValueError, match="symlink or junction"):
+        docs_emitter._prepare_profile_dir(str(junc_dir))
+
+
+@pytest.mark.parametrize("profile", ["novice", "slow", "average", "fast", "expert"])
+def test_cross_profile_rich_typo_pipeline_reconstructs_exact_text_in_docs_cdp(profile):
+    from typepyyy import pipeline
+
+    sample = (
+        "NASA's 2026 Mission: \"Check-in #42\"! Wait... does (A+B) == 100%? "
+        "Yes, it does!\nSecond line\twith tabs & café."
+    )
+    rec = pipeline.generate(
+        text=sample,
+        profile=profile,
+        seed=23,
+        typo_model="rich",
+        typo_rate=0.06,
+        r_burst_probability=0.35,
+    )
+
+    buffer = []
+    shift_held = set()
+    keys_held = set()
+
+    class StrictChromiumCDP:
+        def send(self, method, payload):
+            assert method == "Input.dispatchKeyEvent"
+            ev_type = payload["type"]
+            code = payload["code"]
+            mods = payload.get("modifiers", 0)
+            if ev_type == "rawKeyDown":
+                if code in ("ShiftLeft", "ShiftRight"):
+                    assert code not in shift_held
+                    shift_held.add(code)
+                    assert mods == 8
+                else:
+                    if code:
+                        assert code not in keys_held
+                        keys_held.add(code)
+                    assert bool(mods & 8) == bool(shift_held)
+                    if code == "Backspace":
+                        assert buffer
+                        buffer.pop()
+                    elif code == "Tab":
+                        buffer.append("\t")
+            elif ev_type == "char":
+                assert payload["unmodifiedText"] == payload["text"]
+                assert bool(mods & 8) == bool(shift_held)
+                buffer.append("\n" if payload["text"] == "\r" else payload["text"])
+            elif ev_type == "keyUp":
+                if code in ("ShiftLeft", "ShiftRight"):
+                    assert code in shift_held
+                    shift_held.discard(code)
+                else:
+                    if code:
+                        assert code in keys_held
+                        keys_held.discard(code)
+                    # DOM-consistent Shift state on EVERY keyUp!
+                    assert bool(mods & 8) == bool(shift_held)
+
+        def detach(self):
+            pass
+
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = "https://docs.google.com/document/d/doc-int/edit"
+    page.context.new_cdp_session.return_value = StrictChromiumCDP()
+
+    clock = docs_emitter.replay_in_page(
+        page, rec, speed=10_000.0, max_gap_s=0.0, expected_doc_id="doc-int"
+    )
+    assert clock["aborted"] is False
+    assert clock["dispatched"] == 2 * len(rec["keystrokes"])
+    assert not shift_held
+    assert not keys_held
+    assert "".join(buffer) == sample
