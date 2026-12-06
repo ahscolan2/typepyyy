@@ -272,6 +272,14 @@ def test_calibrate_handles_a_single_repeated_digraph():
     assert math.isfinite(engine.var_a)
     assert engine.var_a >= 0.0
 
+    # Strictly constant base sequence (same char repeated, familiarity off)
+    # directly exercises the min_x == max_x zero-variance branch.
+    const_engine = TimingEngine(seed=1, familiarity_boost=0.0, target_autocorrelation=0.35)
+    const_engine.calibrate("a" * 50)
+    expected_var_a = (0.35 * const_engine._var_e) / (const_engine.phi - 0.35)
+    assert const_engine._calibrated is True
+    assert const_engine.var_a == pytest.approx(expected_var_a, rel=1e-9)
+
 
 # --- typing speed ------------------------------------------------------------
 
@@ -657,9 +665,9 @@ def test_reset_speed_keeps_the_familiarity_cache(prose):
     engine = TimingEngine(seed=1)
     for char in prose:
         engine.next_keystroke(char)
-    assert engine._familiar_digraphs
+    assert engine._digraph_counts
     engine.reset_speed()
-    assert engine._familiar_digraphs
+    assert engine._digraph_counts
 
 
 def test_disabling_every_dynamic_leaves_first_occurrences_untouched(prose):
@@ -671,7 +679,7 @@ def test_disabling_every_dynamic_leaves_first_occurrences_untouched(prose):
             familiarity_boost=0.0,
         )
         type_out(engine, prose)
-        assert engine._familiar_digraphs == set()
+        assert engine._digraph_counts == {}
         assert engine._within_document_factor() == 1.0
 
 
@@ -1272,3 +1280,74 @@ def test_reset_context_and_reset_speed_clear_finger_release_tracking():
     # Next same-finger keystroke must not inflate from stale pre-reset release times.
     after_reset = engine.next_keystroke("d")
     assert after_reset.iki_ms < 5_000.0
+
+
+def test_literal_backspace_does_not_poison_prev_key_or_calibrate():
+    engine = TimingEngine(profile="average", seed=3)
+    engine.next_keystroke("a", is_backspace=False)
+    engine.next_keystroke(BACKSPACE, is_backspace=False)
+    assert engine.prev_key is None
+    assert engine._prev_prev_key is None
+    # Typing right-pinky 'p' next must not inherit a Backspace->'p' digraph.
+    engine.next_keystroke("p", is_backspace=False)
+    assert f"{BACKSPACE}p" not in engine._digraph_counts
+
+    # calibrate() handles literal '\b' safely in both mixed and pure streams.
+    mixed = TimingEngine(seed=5)
+    mixed.calibrate("hello world \b hello world " * 4)
+    assert math.isfinite(mixed.var_a) and mixed.var_a >= 0.0
+
+    pure = TimingEngine(seed=5)
+    before = pure.var_a
+    pure.calibrate(BACKSPACE * 50)
+    assert pure.var_a == before
+
+
+def test_crlf_avoids_same_finger_enter_to_enter_penalty():
+    engine = TimingEngine(profile="novice", seed=1)
+    crlf_base = engine._effective_base("\r", "\n")
+    enter_repeat_base = engine._effective_base("\n", "\n")
+    assert crlf_base < enter_repeat_base * 0.5
+
+    # Across novice profile (slowest), '\r' -> '\n' must not suffer ~700ms penalty.
+    crlf_ikis = []
+    for seed in range(20):
+        eng = TimingEngine(profile="novice", seed=seed, warmup_strength=0.0, fatigue_rate=0.0)
+        t_cr = eng.next_keystroke("\r", is_backspace=False)
+        t_lf = eng.next_keystroke("\n", is_backspace=False)
+        assert t_lf.iki_ms >= t_cr.dwell_ms
+        crlf_ikis.append(t_lf.iki_ms)
+    assert statistics.mean(crlf_ikis) < 300.0
+
+
+def test_needs_shift_is_ascii_only_us_qwerty():
+    for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        assert TimingEngine._needs_shift(ch)
+    for ch in te.SHIFTED_CHARS:
+        assert TimingEngine._needs_shift(ch)
+    for ch in ("É", "Ü", "Б", "Ω", "a", "1", "", "AB"):
+        assert not TimingEngine._needs_shift(ch)
+
+    engine = TimingEngine(profile="average", seed=2)
+    t_unicode_upper = engine.next_keystroke("É")
+    assert t_unicode_upper.shift_lead_ms == 0.0
+    assert t_unicode_upper.shift_lag_ms == 0.0
+
+
+def test_backspace_burst_gumbel_cumulant_is_unbiased():
+    engine = TimingEngine(profile="novice", seed=42)
+    burst_sigma = 0.45 * engine._sigma_e
+    expected_mu = (
+        math.lgamma(1.0 - burst_sigma) - burst_sigma * float(np.euler_gamma)
+    )
+    assert engine._mu_e_burst == pytest.approx(expected_mu, rel=1e-12)
+
+    # Monte Carlo verification: E[exp(0.45 * e - _mu_e_burst)] == 1.0.
+    draws = [math.exp(0.45 * engine._sample_noise() - engine._mu_e_burst) for _ in range(40_000)]
+    assert statistics.mean(draws) == pytest.approx(1.0, abs=0.015)
+
+
+def test_dead_write_only_attributes_are_removed():
+    engine = TimingEngine(seed=1)
+    assert not hasattr(engine, "_familiar_digraphs")
+    assert not hasattr(engine, "_innovation_sd")

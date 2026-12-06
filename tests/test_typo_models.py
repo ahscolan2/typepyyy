@@ -188,72 +188,72 @@ def test_a_rich_error_is_typed_noticed_deleted_and_retyped():
     typo TYPEs, 0-4 spillover text TYPEs, one typo_detect PAUSE, one
     typo_backspace DELETE matching typed + spillover, optional typo_reorient
     PAUSE, and correction TYPEs (or 0 retypes on instant single-delete stutter)."""
-    scripter = MacroScripter(seed=2, typo_model="rich", typo_rate=0.3)
-    script = scripter.generate_script(PROSE * 2)
-
-    index = 0
     runs = 0
     spilled_runs = 0
     instant_stutters = 0
-    while index < len(script):
-        if script[index].role != ms.ROLE_TYPO or script[index].op != ms.OP_TYPE:
+    for seed in range(6):
+        scripter = MacroScripter(seed=seed, typo_model="rich", typo_rate=0.3)
+        script = scripter.generate_script(PROSE * 2)
+        index = 0
+        while index < len(script):
+            if script[index].role != ms.ROLE_TYPO or script[index].op != ms.OP_TYPE:
+                index += 1
+                continue
+            typed = 0
+            while (
+                index < len(script)
+                and script[index].role == ms.ROLE_TYPO
+                and script[index].op == ms.OP_TYPE
+            ):
+                typed += 1
+                index += 1
+            spillover = 0
+            while (
+                index < len(script)
+                and script[index].role == ms.ROLE_TEXT
+                and script[index].op == ms.OP_TYPE
+            ):
+                assert script[index].char not in ("\n", "\r", "\u2028", "\u2029")
+                spillover += 1
+                index += 1
+            assert 0 <= spillover <= 4
+            if spillover > 0:
+                spilled_runs += 1
+            assert script[index].op == ms.OP_PAUSE, "no reaction pause after a typo"
+            assert script[index].role == ms.ROLE_TYPO
+            assert script[index].tag == "typo_detect"
             index += 1
-            continue
-        typed = 0
-        while (
-            index < len(script)
-            and script[index].role == ms.ROLE_TYPO
-            and script[index].op == ms.OP_TYPE
-        ):
-            typed += 1
+            assert script[index].op == ms.OP_DELETE
+            assert script[index].role == ms.ROLE_CORRECTION
+            assert script[index].tag == "typo_backspace"
+            assert script[index].count == typed + spillover, (
+                "the correction must delete exactly what the error and spillover typed"
+            )
+            deleted_count = script[index].count
             index += 1
-        spillover = 0
-        while (
-            index < len(script)
-            and script[index].role == ms.ROLE_TEXT
-            and script[index].op == ms.OP_TYPE
-        ):
-            assert script[index].char not in ("\n", "\r", "\u2028", "\u2029")
-            spillover += 1
-            index += 1
-        assert 0 <= spillover <= 4
-        if spillover > 0:
-            spilled_runs += 1
-        assert script[index].op == ms.OP_PAUSE, "no reaction pause after a typo"
-        assert script[index].role == ms.ROLE_TYPO
-        assert script[index].tag == "typo_detect"
-        index += 1
-        assert script[index].op == ms.OP_DELETE
-        assert script[index].role == ms.ROLE_CORRECTION
-        assert script[index].tag == "typo_backspace"
-        assert script[index].count == typed + spillover, (
-            "the correction must delete exactly what the error and spillover typed"
-        )
-        deleted_count = script[index].count
-        index += 1
-        if (
-            index < len(script)
-            and script[index].op == ms.OP_PAUSE
-            and script[index].role == ms.ROLE_CORRECTION
-        ):
-            assert script[index].tag == "typo_reorient"
-            index += 1
-        retyped = 0
-        while (
-            index < len(script)
-            and script[index].role == ms.ROLE_CORRECTION
-            and script[index].op == ms.OP_TYPE
-        ):
-            retyped += 1
-            index += 1
-        if retyped == 0:
-            # Only instant single-delete stutter omits retyping.
-            assert deleted_count == 1 and spillover == 0
-            instant_stutters += 1
-        runs += 1
+            if (
+                index < len(script)
+                and script[index].op == ms.OP_PAUSE
+                and script[index].role == ms.ROLE_CORRECTION
+            ):
+                assert script[index].tag == "typo_reorient"
+                index += 1
+            retyped = 0
+            while (
+                index < len(script)
+                and script[index].role == ms.ROLE_CORRECTION
+                and script[index].op == ms.OP_TYPE
+            ):
+                retyped += 1
+                index += 1
+            if retyped == 0:
+                # Only instant single-delete stutter omits retyping.
+                assert deleted_count == 1 and spillover == 0
+                instant_stutters += 1
+            runs += 1
     assert runs > 0, "the fixture is meant to contain errors"
     assert spilled_runs > 0, "expected delayed-detection spillover in rich mode"
-    assert instant_stutters >= 0
+    assert instant_stutters > 0, "expected instant single-delete stutter in rich mode"
 
 
 # --- extended rich-mode realism tests ----------------------------------------
@@ -504,17 +504,18 @@ GOLDEN_TEXT = (
 )
 
 GOLDEN_SCRIPTS = (
-    # Rebaselined: redundant burst-end pause is suppressed immediately after
-    # an R-burst revision or sentence/paragraph boundary pause.
-    ("plain", 1, {}, "5609a6435381463369a4800e57b7f0527b0c1fa6bdedd5eb582f63117f91b4e5"),
-    ("plain", 42, {}, "62749f368fd6b0768144cad88d66211f4edb5a8652956dad49cd2cb8f29a3bb5"),
+    # Rebaselined: paragraph pause fires after consecutive Enter-Enter rather
+    # than between Enter #1 and Enter #2, and R-burst burst_start advances
+    # across paragraph breaks so burst revisions cannot cross paragraphs.
+    ("plain", 1, {}, "ecf9f78397372aee403328764382e6c584f05793ef6d5a0a9b66885705bc41de"),
+    ("plain", 42, {}, "dea1450e1cce5935fc03cd08b18d85fb16d8effcf303363486f2061c22577919"),
     ("typo_heavy", 7, {"typo_rate": 0.25},
-     "2d06583a0235989435b9cd2bd67c220534be4d6d26606d6cf81b824edb124aaa"),
+     "fb899ec21867f980ad4b1e515c5a437b9b0c6ca351c2ea849050621b90026e7f"),
     ("revisions", 11,
      {"r_burst_probability": 1.0, "structural_revision_rate": 1.0},
-     "ebb511621688307376bbd4e81a97f6148d22710dbfde629df6788e20cddb7aa8"),
+     "23637520d1f659f9e63670fca8af5b60a10704f992b8b8af89b58affbec2cc8a"),
     ("sessions", 3, {"session_chars": 60},
-     "477cc9d75325fda9dd2bd13228045ca4530e57a02717d348abbc3b7e332f166e"),
+     "d622d1074ca94b4b656319ca87e11234d1bd4d5a138bbe63001fa1bdc0071bd5"),
 )
 
 

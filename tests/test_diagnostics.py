@@ -229,7 +229,8 @@ def test_estimate_replay_duration_rejects_invalid_inputs():
 
 def test_estimate_typing_duration_monotonic_across_all_five_skills():
     assert diagnostics.estimate_typing_duration_s(0, "average") == 0.0
-    assert diagnostics.estimate_typing_duration_s(-10, "average") == 0.0
+    with pytest.raises(ValueError, match="char_count"):
+        diagnostics.estimate_typing_duration_s(-10, "average")
 
     durations = [
         diagnostics.estimate_typing_duration_s(500, profile)
@@ -566,3 +567,203 @@ def test_estimate_replay_duration_matches_iter_timeline_on_1ulp_max_gap_edge_cas
     assert diagnostics.estimate_replay_duration_s(
         repeat_1ulp, max_gap_s=0.1
     ) == pytest.approx(_timeline_end_s(repeat_1ulp, max_gap_s=0.1), abs=1e-12)
+
+
+def test_summarize_realism_computes_fallbacks_lazily_on_complete_v2_records(monkeypatch):
+    record = pipeline.generate(
+        presets.PARAGRAPH, profile="average", seed=17, typo_model="rich"
+    )
+
+    def _fail(*_args, **_kwargs):
+        raise AssertionError("fallback scan should not run on complete v2 records")
+
+    monkeypatch.setattr(diagnostics, "_fallback_keystroke_metrics", _fail)
+    monkeypatch.setattr(diagnostics, "_fallback_pause_metrics", _fail)
+
+    summary = diagnostics.summarize_realism(record)
+    assert summary["keystrokes"] == record["statistics"]["keystrokes"]
+    assert summary["wpm_active"] == record["statistics"]["wpm_active"]
+    assert summary["lag1_autocorrelation"] == record["statistics"]["lag1_autocorrelation"]
+
+
+def test_summarize_realism_partial_record_computes_wpm_acf_revision_and_trailing_interval():
+    full = pipeline.generate(
+        presets.PARAGRAPH,
+        profile="average",
+        seed=9,
+        typo_model="rich",
+        r_burst_probability=0.8,
+        structural_revision_rate=0.5,
+    )
+    partial = {
+        "metadata": dict(full["metadata"]),
+        "keystrokes": list(full["keystrokes"]),
+        "intervals": [
+            *full["intervals"],
+            {
+                "kind": "pause",
+                "start_ms": full["statistics"]["total_time_ms"],
+                "duration_ms": 2000.0,
+                "role": "revision",
+            },
+        ],
+        "target_text": full["target_text"],
+    }
+    summary = diagnostics.summarize_realism(partial)
+    assert summary["total_time_ms"] == pytest.approx(
+        full["statistics"]["total_time_ms"] + 2000.0, abs=0.01
+    )
+    assert summary["wpm_active"] > 0.0
+    assert summary["wpm_wall_clock"] > 0.0
+    assert summary["lag1_autocorrelation"] == pytest.approx(
+        full["statistics"]["lag1_autocorrelation"], abs=1e-4
+    )
+    assert summary["revision_deleted_chars"] == full["statistics"]["revision_deleted_chars"]
+    assert summary["revision_deleted_chars"] > 0
+    assert summary["revision_pauses"] == full["statistics"]["revision_pauses"] + 1
+
+
+def test_fallback_keystroke_metrics_guards_rollover_on_idx0_and_invalid_kind():
+    fb = diagnostics._fallback_keystroke_metrics(
+        [
+            {"kind": "modifier", "flight_ms": -50.0, "dwell_ms": 999.0, "keyup_ms": 9999.0},
+            {
+                "kind": "key",
+                "char": "a",
+                "keydown_ms": 0.0,
+                "keyup_ms": 100.0,
+                "dwell_ms": 100.0,
+                "iki_ms": 0.0,
+                "motor_iki_ms": 0.0,
+                "flight_ms": -20.0,
+                "role": "text",
+            },
+            {
+                "kind": "key",
+                "char": "b",
+                "keydown_ms": 85.0,
+                "keyup_ms": 185.0,
+                "dwell_ms": 100.0,
+                "iki_ms": 85.0,
+                "motor_iki_ms": 85.0,
+                "flight_ms": -15.0,
+                "role": "text",
+            },
+        ]
+    )
+    assert fb["keystrokes"] == 2
+    assert fb["rollover_keystrokes"] == 1
+    assert fb["max_keyup_ms"] == 185.0
+
+
+def test_is_summary_dict_excludes_bool_and_format_report_honors_overrides():
+    assert not diagnostics._is_summary_dict(
+        {"emit_duration_s": 1.0, "wpm_active": 50.0, "keystrokes": True}
+    )
+
+    # Partial summary dict missing optional keys formats cleanly without KeyError.
+    partial_summary = {"emit_duration_s": 10.0, "wpm_active": 50.0, "keystrokes": 100}
+    partial_report = diagnostics.format_realism_report(partial_summary)
+    assert "50.0 WPM active" in partial_report
+    assert "10.0s" in partial_report
+
+    # Explicit overrides on a pre-built summary dict must be honored without mutation.
+    record = pipeline.generate(presets.PARAGRAPH, profile="average", seed=5)
+    summary = diagnostics.summarize_realism(
+        record, emit_speed=1.0, emit_max_gap_s=3.0, emit_target="desktop"
+    )
+    before = dict(summary)
+    overridden = diagnostics.format_realism_report(
+        summary, emit_speed=4.0, emit_max_gap_s=1.5, emit_target="docs"
+    )
+    assert summary == before
+    assert "4x" in overridden
+    assert "max gap 1.5s" in overridden
+    assert "docs" in overridden
+    assert "desktop" not in overridden
+
+
+def test_overflow_and_negative_zero_guards():
+    rec = {
+        "keystrokes": [
+            {"kind": "key", "char": "a", "keydown_ms": 0.0, "keyup_ms": 100.0},
+            {"kind": "key", "char": "b", "keydown_ms": 1000.0, "keyup_ms": 1100.0},
+        ]
+    }
+    with pytest.raises(ValueError, match="overflow"):
+        diagnostics.estimate_replay_duration_s(rec, speed=1e-310)
+
+    summary = diagnostics.summarize_realism(rec, emit_speed=1e-310)
+    assert summary["emit_duration_s"] == 0.0
+    assert json.dumps(summary, allow_nan=False)
+
+    report = diagnostics.format_realism_report(rec, emit_max_gap_s=-0.0)
+    assert "max gap 0s" in report
+    assert "-0s" not in report
+    assert diagnostics.format_duration_human(-0.0) == "0.0s"
+
+    # Subnormal / tiny elapsed_ms in fallback WPM must neither ZeroDivisionError
+    # nor emit non-finite Infinity into strict JSON.
+    for tiny_ms in (1e-320, 1e-308):
+        tiny_rec = {
+            "target_text": "hello world",
+            "statistics": {
+                "total_time_ms": tiny_ms,
+                "active_time_ms": tiny_ms,
+                "session_gap_ms": 0.0,
+            },
+        }
+        tiny_summary = diagnostics.summarize_realism(tiny_rec)
+        assert tiny_summary["wpm_active"] == 0.0
+        assert tiny_summary["wpm_wall_clock"] == 0.0
+        assert json.dumps(tiny_summary, allow_nan=False)
+
+    # Fallback active_time_ms rounds to 3 decimals without float subtraction dust.
+    dust_rec = {
+        "target_text": "ab",
+        "statistics": {
+            "total_time_ms": 1000.3,
+            "session_gap_ms": 100.1,
+        },
+    }
+    dust_summary = diagnostics.summarize_realism(dust_rec)
+    assert dust_summary["active_time_ms"] == 900.2
+
+
+def test_estimate_typing_duration_validation_session_chars_and_max_gap_above_1s():
+    for bad_prob in (-0.01, 1.01, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            diagnostics.estimate_typing_duration_s(500, typo_rate=bad_prob)
+        with pytest.raises(ValueError):
+            diagnostics.estimate_typing_duration_s(500, r_burst_probability=bad_prob)
+        with pytest.raises(ValueError):
+            diagnostics.estimate_typing_duration_s(
+                500, structural_revision_rate=bad_prob
+            )
+
+    for bad_session in (0, -10, True, 1.5):
+        with pytest.raises(ValueError, match="session_chars"):
+            diagnostics.estimate_typing_duration_s(500, session_chars=bad_session)
+
+    # Smooth lognormal pause capping differentiates emit_max_gap_s >= 1.0 too.
+    gaps = [0.0, 0.4, 1.0, 2.0, 5.0, None]
+    estimates = [
+        diagnostics.estimate_typing_duration_s(500, "average", emit_max_gap_s=g)
+        for g in gaps
+    ]
+    for lo, hi in pairwise(estimates):
+        assert lo < hi
+
+    # Explicit session_chars adds expected session-gap overhead, capped by emit_max_gap_s.
+    no_sessions = diagnostics.estimate_typing_duration_s(500, "average")
+    with_sessions = diagnostics.estimate_typing_duration_s(
+        500, "average", session_chars=150
+    )
+    with_capped_sessions = diagnostics.estimate_typing_duration_s(
+        500, "average", session_chars=150, emit_max_gap_s=2.0
+    )
+    assert with_sessions > no_sessions + 1000.0
+    assert with_capped_sessions < with_sessions
+    assert with_capped_sessions > diagnostics.estimate_typing_duration_s(
+        500, "average", emit_max_gap_s=2.0
+    )

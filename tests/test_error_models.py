@@ -1195,3 +1195,83 @@ def test_is_grapheme_safe_span_guards_indic_virama_conjuncts_and_hangul_jamo():
     assert is_grapheme_safe_span(padded, 24 + 7, 24 + 8)
     jamo_start = 24 + len(indic) + 1
     assert not is_grapheme_safe_span(padded, jamo_start + 1, jamo_start + 2)
+
+
+def test_is_grapheme_safe_span_guards_crlf_gb3():
+    text = "ab\r\ncd"
+    assert is_grapheme_safe_span(text, 0, 2)
+    assert is_grapheme_safe_span(text, 4, 6)
+    assert is_grapheme_safe_span(text, 2, 2)
+    assert is_grapheme_safe_span(text, 4, 4)
+
+    # Splitting between \r and \n or containing \r\n must be rejected.
+    assert not is_grapheme_safe_span(text, 2, 3)  # ends between \r and \n
+    assert not is_grapheme_safe_span(text, 3, 4)  # starts between \r and \n
+    assert not is_grapheme_safe_span(text, 3, 3)  # boundary between \r and \n
+    assert not is_grapheme_safe_span(text, 2, 4)  # contains \r\n
+    assert not is_grapheme_safe_span(text, 0, 6)  # spans across \r\n
+    assert not is_grapheme_safe_span(text, 1, 3)
+    assert not is_grapheme_safe_span(text, 3, 5)
+
+    # Standalone LF or bare CR are single-codepoint clusters and remain safe.
+    assert is_grapheme_safe_span("a\nb", 0, 3)
+    assert is_grapheme_safe_span("a\rb", 0, 3)
+
+
+def test_candidate_edits_gates_combining_marks_and_nfd_hangul():
+    from typepyyy.error_models import candidate_edits
+
+    assert candidate_edits("e\u0301cole", 0) == []
+    assert candidate_edits("e\u0301cole", 1) == []
+    # In "cafe\u0301", index 2 ('f') must not exchange with or anticipate 'e\u0301'.
+    at_f = candidate_edits("cafe\u0301", 2)
+    assert all(e.kind != KIND_EXCHANGE for e in at_f)
+    assert all(e.typed != "e" for e in at_f)
+
+    # NFD Hangul Jamo L + V + T has isalpha()==True on every piece, yet must
+    # never produce edits that split the syllable cluster.
+    jamo = "\u1100\u1161\u11a8"
+    for idx in range(len(jamo)):
+        assert candidate_edits(jamo, idx) == []
+    assert CognitiveErrorModel(error_rate=1.0, seed=1).plan_errors(jamo) == []
+
+
+def test_edit_correction_events_validates_pause_and_skips_zero_delete():
+    from typepyyy.error_models import edit_correction_events
+
+    edit = ErrorEdit(KIND_STUTTER, 0, "t", "tt")
+    for bad in (-1.0, float("nan"), float("inf"), True, "100"):
+        with pytest.raises(ValueError, match="reaction_pause_ms"):
+            edit_correction_events(edit, bad)
+
+    # Empty edit.typed must not emit OP_DELETE(count=0).
+    empty_typed = ErrorEdit(KIND_OMISSION, 0, "a", "")
+    events = edit_correction_events(empty_typed, 250.0)
+    assert all(e.op != ms.OP_DELETE for e in events)
+    assert replay(events) == "a"
+
+
+def test_lexical_slip_candidate_typographic_apostrophe_override_and_parity():
+    ascii_text = "The dog's bowl lost its lid."
+    typo_text = "The dog\u2019s bowl lost its lid."
+
+    # Default (None) matches document style.
+    assert lexical_slip_candidate(ascii_text, 20) == ErrorEdit(
+        KIND_LEXICAL_SLIP, 20, "its", "it's"
+    )
+    assert lexical_slip_candidate(typo_text, 20) == ErrorEdit(
+        KIND_LEXICAL_SLIP, 20, "its", "it\u2019s"
+    )
+
+    # Explicit override avoids scanning the full document and honors caller choice.
+    assert lexical_slip_candidate(
+        ascii_text, 20, use_typographic_apostrophe=True
+    ) == ErrorEdit(KIND_LEXICAL_SLIP, 20, "its", "it\u2019s")
+    assert lexical_slip_candidate(
+        typo_text, 20, use_typographic_apostrophe=False
+    ) == ErrorEdit(KIND_LEXICAL_SLIP, 20, "its", "it's")
+
+    # Word already carrying a typographic apostrophe preserves it.
+    assert lexical_slip_candidate(
+        "its", 0, use_typographic_apostrophe=True
+    ) == ErrorEdit(KIND_LEXICAL_SLIP, 0, "its", "it\u2019s")

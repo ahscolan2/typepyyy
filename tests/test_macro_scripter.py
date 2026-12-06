@@ -562,10 +562,32 @@ def test_invalid_structural_revision_rate_is_rejected(structural_revision_rate):
 
 def test_paragraph_trailing_detection():
     probe = MacroScripter._paragraph_trailing
-    assert probe("One.\n\nTwo.", 0, 6)
-    assert not probe("One. Two.", 0, 5)
-    assert probe("One.\r\n\r\nTwo.", 0, 8)
-    assert not probe("One.\nTwo.", 0, 5)
+    assert probe("One.\n\nTwo.", 4, 6)
+    assert not probe("One. Two.", 4, 5)
+    assert probe("One.\r\n\r\nTwo.", 4, 8)
+    assert not probe("One.\nTwo.", 4, 5)
+    assert probe("One.\u2029Two.", 4, 5)
+    # Non-whitespace content (headings, bullet lists, or sentence text) in the
+    # span between two punctuated sentences must NOT count as a blank-line gap.
+    assert not probe("One.\n\nTwo.", 0, 6)
+    assert not probe("One.\n\nHeading\n\nTwo.", 4, 15)
+    assert not probe("One.\n\n- bullet\n\nTwo.", 4, 16)
+
+
+def test_structural_revision_does_not_delete_heading_or_bullets_between_sentences(
+    monkeypatch,
+):
+    monkeypatch.setattr(ms, "STRUCTURAL_BACK_ACROSS_PARAGRAPH", 1.0)
+    text = "Sentence one.\n\nUnpunctuated Heading\n- bullet item\n\nSentence two."
+    script = MacroScripter(
+        seed=1,
+        typo_rate=0.0,
+        r_burst_probability=0.0,
+        structural_revision_rate=1.0,
+    ).generate_script(text)
+    assert replay(script) == text
+    spans = _revision_spans(text, script)
+    assert [deleted for deleted, _ in spans] == ["Sentence one.", "Sentence two."]
 
 
 # --- sessions ----------------------------------------------------------------
@@ -721,8 +743,8 @@ def test_word_boundaries_emit_no_pause():
 
 
 def test_paragraph_boundaries_always_pause():
-    # The second newline of a blank line carries the paragraph context, whose
-    # boundary probability is 1.0.
+    # A blank line emits Enter-Enter consecutively and fires a single
+    # PAUSE_PARAGRAPH *after* the blank line (before starting the next paragraph).
     script = MacroScripter(
         seed=1, typo_rate=0.0, r_burst_probability=0.0,
         structural_revision_rate=0.0,
@@ -731,42 +753,72 @@ def test_paragraph_boundaries_always_pause():
         i for i, e in enumerate(script) if e.op == ms.OP_TYPE and e.char == "\n"
     ]
     assert len(newlines) == 2
+    assert newlines[1] == newlines[0] + 1
     assert script[newlines[0] - 1].op != ms.OP_PAUSE  # sentence roll: seed 1 misses
-    assert script[newlines[1] - 1].op == ms.OP_PAUSE  # paragraph: certain
+    assert script[newlines[1] + 1].op == ms.OP_PAUSE
+    assert script[newlines[1] + 1].tag == "boundary_paragraph"
+    assert script[newlines[1] + 2].op == ms.OP_TYPE and script[newlines[1] + 2].char == "T"
+
+    # Triple newlines emit all 3 consecutively and fire only ONE paragraph pause.
+    triple = MacroScripter(
+        seed=1, typo_rate=0.0, r_burst_probability=0.0,
+        structural_revision_rate=0.0,
+    ).generate_script("One two.\n\n\nThree four.")
+    assert replay(triple) == "One two.\n\n\nThree four."
+    t_nl = [i for i, e in enumerate(triple) if e.op == ms.OP_TYPE and e.char == "\n"]
+    assert t_nl == [t_nl[0], t_nl[0] + 1, t_nl[0] + 2]
+    para_pauses = [
+        e for e in triple if e.op == ms.OP_PAUSE and e.tag == "boundary_paragraph"
+    ]
+    assert len(para_pauses) == 1
+    assert triple[t_nl[2] + 1] is para_pauses[0]
+
+    # CRLF paragraph breaks also emit \r\n\r\n consecutively before the pause.
+    crlf = MacroScripter(
+        seed=1, typo_rate=0.0, r_burst_probability=0.0,
+        structural_revision_rate=0.0,
+    ).generate_script("One two.\r\n\r\nThree four.")
+    assert replay(crlf) == "One two.\r\n\r\nThree four."
+    cr_first = next(i for i, e in enumerate(crlf) if e.op == ms.OP_TYPE and e.char == "\r")
+    assert [e.char for e in crlf[cr_first:cr_first + 4]] == ["\r", "\n", "\r", "\n"]
+    assert crlf[cr_first + 4].op == ms.OP_PAUSE
+    assert crlf[cr_first + 4].tag == "boundary_paragraph"
 
 
 def test_boundary_pauses_fire_at_their_model_rates():
     # Sentence and clause boundaries pause on a roll of 0.4 and 0.2
-    # (BOUNDARY_PAUSE_PROBABILITIES), so over a fixed text at a fixed seed the
-    # count of boundary pauses has to sit strictly between none and all.
+    # (BOUNDARY_PAUSE_PROBABILITIES), so across a seeded sweep both counts sit
+    # strictly between none and all.
     text = ("One two three four. Five, six seven eight. " * 6).strip()
+    sentences_per_run = text.count(". ") + text.count(".\n")
+    clauses_per_run = text.count(", ")
     paused_sentence = 0
     paused_clause = 0
-    sentences = text.count(". ") + text.count(".\n")
-    clauses = text.count(", ")
-    script = MacroScripter(
-        seed=6, typo_rate=0.0, r_burst_probability=0.0,
-        structural_revision_rate=0.0,
-    ).generate_script(text)
-    events = script
-    for index, event in enumerate(events):
-        if event.op != ms.OP_PAUSE or event.role != ms.ROLE_TEXT:
-            continue
-        following = events[index + 1] if index + 1 < len(events) else None
-        if following is not None and following.op == ms.OP_TYPE and following.char == " ":
-            previous = next(
-                e for e in reversed(events[:index])
-                if e.op == ms.OP_TYPE and not e.char.isspace()
-            )
-            if previous.char == ".":
-                paused_sentence += 1
-            elif previous.char == ",":
-                paused_clause += 1
-    # The 0.4 / 0.2 rolls: allow a wide band around the draw of this one seed;
-    # measured values at seed 6 are 5 of 11 sentence boundaries and 1 of 6
-    # clause boundaries.
-    assert 0 < paused_sentence < sentences
-    assert 0 <= paused_clause <= clauses
+    seeds = range(10)
+    for seed in seeds:
+        events = MacroScripter(
+            seed=seed, typo_rate=0.0, r_burst_probability=0.0,
+            structural_revision_rate=0.0,
+        ).generate_script(text)
+        for index, event in enumerate(events):
+            if event.op != ms.OP_PAUSE or event.role != ms.ROLE_TEXT:
+                continue
+            following = events[index + 1] if index + 1 < len(events) else None
+            if following is not None and following.op == ms.OP_TYPE and following.char == " ":
+                previous = next(
+                    e for e in reversed(events[:index])
+                    if e.op == ms.OP_TYPE and not e.char.isspace()
+                )
+                if previous.char == ".":
+                    paused_sentence += 1
+                elif previous.char == ",":
+                    paused_clause += 1
+    total_sentences = sentences_per_run * len(seeds)
+    total_clauses = clauses_per_run * len(seeds)
+    assert 0 < paused_sentence < total_sentences
+    assert 0 < paused_clause < total_clauses
+    assert paused_sentence / total_sentences == pytest.approx(0.4, abs=0.15)
+    assert paused_clause / total_clauses == pytest.approx(0.2, abs=0.12)
 
 
 def test_reported_corpus_index_is_stable():
@@ -1072,3 +1124,132 @@ def test_rich_mode_scales_p_burst_length_across_skill_tiers():
         1 for e in neighbor_novice if e.op == ms.OP_PAUSE and e.tag == "burst_end"
     )
     assert novice_pauses > neighbor_pauses * 1.4
+
+
+def test_r_burst_never_deletes_leading_whitespace_or_crosses_paragraph_break():
+    leading_text = "\n\nalpha beta gamma delta epsilon zeta eta theta iota kappa"
+    para_text = (
+        "First short para.\n\n"
+        "second paragraph words alpha beta gamma delta epsilon zeta eta theta"
+    )
+    for model in ms.TYPO_MODELS:
+        for seed in range(10):
+            s_lead = MacroScripter(
+                seed=seed,
+                typo_model=model,
+                typo_rate=0.0,
+                r_burst_probability=1.0,
+                structural_revision_rate=0.0,
+            ).generate_script(leading_text)
+            assert replay(s_lead) == leading_text
+            buf: list[str] = []
+            saw_prefix = False
+            for ev in s_lead:
+                if ev.op == ms.OP_TYPE:
+                    buf.append(ev.char)
+                    if len(buf) >= 2:
+                        saw_prefix = True
+                elif ev.op == ms.OP_DELETE:
+                    del buf[-ev.count:]
+                    if saw_prefix:
+                        assert "".join(buf).startswith("\n\n")
+
+            s_para = MacroScripter(
+                seed=seed,
+                typo_model=model,
+                typo_rate=0.0,
+                r_burst_probability=1.0,
+                structural_revision_rate=0.0,
+            ).generate_script(para_text)
+            assert replay(s_para) == para_text
+            buf2: list[str] = []
+            entered_para2 = False
+            prefix = "First short para.\n\n"
+            for ev in s_para:
+                if ev.op == ms.OP_TYPE:
+                    buf2.append(ev.char)
+                    if "".join(buf2).startswith(prefix):
+                        entered_para2 = True
+                elif ev.op == ms.OP_DELETE:
+                    del buf2[-ev.count:]
+                    if entered_para2:
+                        assert "".join(buf2).startswith(prefix)
+
+
+def test_false_start_revision_only_capitalizes_at_sentence_open():
+    scripter = MacroScripter(seed=7, typo_model="rich")
+    for _ in range(40):
+        mid = scripter._false_start_revision("London", sentence_opens=False)
+        mid_typed = "".join(e.char for e in mid if e.op == ms.OP_TYPE)
+        assert mid_typed and mid_typed[0].islower()
+
+        opening = scripter._false_start_revision("London", sentence_opens=True)
+        open_typed = "".join(e.char for e in opening if e.op == ms.OP_TYPE)
+        assert open_typed and open_typed[0].isupper()
+
+    # End-to-end: mid-sentence proper nouns never trigger capitalized false starts.
+    text = (
+        "we visited London and Paris and Berlin and Tokyo and Rome and "
+        "Madrid and Lisbon and Vienna and Prague and Dublin yesterday "
+    ) * 4
+    saw_false_start = False
+    for seed in range(10):
+        script = MacroScripter(
+            seed=seed,
+            typo_model="rich",
+            typo_rate=0.0,
+            r_burst_probability=1.0,
+            structural_revision_rate=0.0,
+        ).generate_script(text)
+        assert replay(script) == text
+        for idx, ev in enumerate(script):
+            if ev.op == ms.OP_DELETE and ev.tag == "revision_backspace":
+                after = script[idx + 2] if idx + 2 < len(script) else None
+                if after is None or after.role != ms.ROLE_REVISION_RETYPE:
+                    # Collect the abandoned false-start chars right before the think pause.
+                    end_typed = idx - 1  # revision_think pause
+                    start_typed = end_typed - ev.count
+                    starter = "".join(
+                        e.char for e in script[start_typed:end_typed] if e.op == ms.OP_TYPE
+                    )
+                    assert starter and starter[0].islower()
+                    saw_false_start = True
+    assert saw_false_start
+
+
+def test_snap_delete_count_checks_full_span_and_aborts_unsafe_revisions():
+    scripter = MacroScripter(seed=1, typo_model="rich")
+    # Every word boundary before the trailing combining mark spans over e\u0301 -> abort (0).
+    unsafe_tail = "hello cafe\u0301"
+    assert scripter._snap_delete_count(unsafe_tail, 0, len(unsafe_tail), 5) == 0
+    assert scripter._revise(unsafe_tail, 0, len(unsafe_tail)) == []
+
+    # When a safe suffix word exists after the combining mark, snap strictly to it.
+    safe_suffix = "hello cafe\u0301 world"
+    snapped = scripter._snap_delete_count(safe_suffix, 0, len(safe_suffix), 15)
+    assert snapped == len("world")
+
+
+def test_neighbor_and_rich_modes_pass_live_validation_with_revisions_on_graphemes():
+    grapheme_texts = [
+        "cafe\u0301 naive\u0308 re\u0301sume\u0301. " * 6,
+        "a\u200db c\u200cd hello world. " * 6,
+        "family \U0001f469\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466 ok here. " * 6,
+        "क्षत्रिय हिन्दी परीक्षण वाक्य। " * 4,
+        "\u1100\u1161\u11a8 hello world test. " * 6,
+        "us \U0001f1fa\U0001f1f8 flag check here. " * 6,
+    ]
+    for model in ms.TYPO_MODELS:
+        for text in grapheme_texts:
+            for seed in range(5):
+                rec = pipeline.generate(
+                    text,
+                    profile="fast",
+                    typo_model=model,
+                    seed=seed,
+                    typo_rate=0.4,
+                    r_burst_probability=1.0,
+                    structural_revision_rate=1.0,
+                )
+                assert rec["target_text"] == text
+                emit_common.validate_live_text(rec)

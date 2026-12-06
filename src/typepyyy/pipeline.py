@@ -207,10 +207,12 @@ def build_timeline(
     """Place keys and silences on one clock, including leading/trailing waits."""
     all_keys = script_key_sequence(script)
     typed_chars = [e.char for e in script if e.op == ms.OP_TYPE]
-    # Calibrate on the typed character stream when long enough so multi-char
-    # backspace bursts (which execute in a separate burst/auto-repeat regime)
-    # do not distort the prose digraph variance/autocorrelation estimate.
-    engine.calibrate(typed_chars if len(typed_chars) >= 30 else all_keys)
+    # Calibrate on the typed character stream when long enough to form at least
+    # MIN_CALIBRATION_DIGRAPHS digraphs so multi-char backspace bursts (which
+    # execute in a separate burst/auto-repeat regime) do not distort the prose
+    # digraph variance/autocorrelation estimate.
+    min_typed_chars = te.MIN_CALIBRATION_DIGRAPHS + 1
+    engine.calibrate(typed_chars if len(typed_chars) >= min_typed_chars else all_keys)
     timeline = Timeline()
     last_keydown: Optional[float] = None
     last_release_ms = 0.0
@@ -227,9 +229,9 @@ def build_timeline(
 
     for event in script:
         if event.op in (ms.OP_PAUSE, ms.OP_SESSION_GAP):
-            if event.duration_ms > 0.0:
+            duration_ms = _round_ms(event.duration_ms)
+            if duration_ms > 0.0:
                 start_ms = _round_ms(last_release_ms + pending_delay_ms)
-                duration_ms = _round_ms(event.duration_ms)
                 timeline.intervals.append(
                     Interval(
                         kind="pause" if event.op == ms.OP_PAUSE else "session_gap",
@@ -280,6 +282,14 @@ def build_timeline(
                 and math.isfinite(timing.prev_overlap_ms)
             ):
                 raise ValueError("timing engine produced non-finite interval or dwell")
+            if (
+                timing.iki_ms < 0.0
+                or timing.dwell_ms < 0.0
+                or timing.prev_overlap_ms < 0.0
+            ):
+                raise ValueError(
+                    "timing engine produced negative interval, dwell, or overlap"
+                )
 
             followed_silence = pending_delay_ms > 0.0
             if last_keydown is None:
@@ -294,7 +304,7 @@ def build_timeline(
                 raw_keydown = _round_ms(last_keydown + motor_step)
                 if followed_silence:
                     keydown = _round_ms(
-                        max(raw_keydown, last_release_ms) + pending_delay_ms
+                        max(raw_keydown, last_release_ms + pending_delay_ms)
                     )
                 else:
                     keydown = raw_keydown
@@ -395,27 +405,30 @@ def lag1_autocorrelation_segments(segments: Sequence[Sequence[float]]) -> float:
     """Pooled within-segment lag-1 autocorrelation of log(values).
 
     Splitting across session boundaries prevents pairing the end of one session
-    with the start of an independent session.
+    with the start of an independent session. Computes exact Pearson correlation
+    over pooled valid `(seg[i], seg[i + 1])` pairs so short segments (length <= 1)
+    do not bias the denominator downward.
     """
-    log_segments = [
-        [math.log(v) for v in segment if math.isfinite(v) and v > 0.0]
-        for segment in segments
-    ]
-    all_values = [x for seg in log_segments for x in seg]
-    if len(all_values) < 3:
+    xs: list[float] = []
+    ys: list[float] = []
+    for segment in segments:
+        logs = [math.log(v) for v in segment if math.isfinite(v) and v > 0.0]
+        if len(logs) >= 2:
+            xs.extend(logs[:-1])
+            ys.extend(logs[1:])
+    n = len(xs)
+    if n < 2:
         return 0.0
-    if min(all_values) == max(all_values):
+    if min(xs) == max(xs) or min(ys) == max(ys):
         return 0.0
-    mean = math.fsum(all_values) / len(all_values)
-    denominator = math.fsum((x - mean) ** 2 for x in all_values)
-    if denominator <= 0.0:
+    mean_x = math.fsum(xs) / n
+    mean_y = math.fsum(ys) / n
+    var_x = math.fsum((x - mean_x) ** 2 for x in xs)
+    var_y = math.fsum((y - mean_y) ** 2 for y in ys)
+    if var_x <= 0.0 or var_y <= 0.0:
         return 0.0
-    numerator = math.fsum(
-        (seg[i] - mean) * (seg[i + 1] - mean)
-        for seg in log_segments
-        for i in range(len(seg) - 1)
-    )
-    return numerator / denominator
+    cov = math.fsum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True))
+    return float(max(-1.0, min(1.0, cov / math.sqrt(var_x * var_y))))
 
 
 def summarize(text: str, timeline: Timeline, script: list[ScriptEvent]) -> dict:
@@ -512,7 +525,7 @@ def summarize(text: str, timeline: Timeline, script: list[ScriptEvent]) -> dict:
     revision_pauses = sum(
         1
         for i in pause_intervals
-        if i.role in (ms.ROLE_REVISION_DELETE, ms.ROLE_REVISION_RETYPE)
+        if i.role in ("revision", ms.ROLE_REVISION_DELETE, ms.ROLE_REVISION_RETYPE)
     )
     long_pauses_2s = sum(
         1 for d in pause_durations if d >= BURST_PAUSE_THRESHOLD_MS

@@ -8,6 +8,8 @@ from collections.abc import Sequence
 import math
 from typing import Any, Optional
 
+from typepyyy import macro_scripter as ms
+from typepyyy import pipeline
 from typepyyy import replay
 from typepyyy import timing_engine as te
 from typepyyy.emit_common import finite_number, physical_key
@@ -17,6 +19,41 @@ DESKTOP_INITIAL_DELAY_S = 5.0
 
 # Pause threshold (ms) matching pipeline.BURST_PAUSE_THRESHOLD_MS.
 _LONG_PAUSE_THRESHOLD_MS = 2000.0
+
+# Lognormal dispersion used by estimate_typing_duration_s() to model capped
+# pause expectations smoothly across emit_max_gap_s >= 1.0.
+_HEURISTIC_PAUSE_MEAN_S = 1.0
+_HEURISTIC_PAUSE_SIGMA = 0.65
+
+_UNSET: Any = object()
+
+
+def _validate_probability(value: Any, name: str) -> float:
+    """Validate a probability in [0, 1], rejecting bools and non-finite values."""
+    val = finite_number(value, name) + 0.0
+    if val > 1.0:
+        raise ValueError(f"{name} must be in [0, 1], got {value!r}")
+    return val
+
+
+def _expected_capped_lognormal_s(
+    mean_s: float, sigma: float, cap_s: Optional[float]
+) -> float:
+    """Exact E[min(X, cap_s)] for X ~ LogNormal with mean `mean_s` and dispersion `sigma`."""
+    if cap_s is None:
+        return mean_s
+    if cap_s <= 0.0:
+        return 0.0
+    m = math.log(mean_s) - 0.5 * sigma * sigma
+    log_cap = math.log(cap_s)
+    z_hi = (log_cap - m) / sigma
+    if z_hi > 10.0:
+        return mean_s
+    z_lo = z_hi - sigma
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    cdf_lo = 0.5 * (1.0 + math.erf(z_lo * inv_sqrt2))
+    sf_hi = 0.5 * math.erfc(z_hi * inv_sqrt2)
+    return mean_s * cdf_lo + cap_s * sf_hi
 
 
 def _clean_float(value: Any, default: float = 0.0) -> float:
@@ -74,7 +111,7 @@ def format_duration_human(seconds: float) -> str:
     """
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
         return "0.0s"
-    sec = float(seconds)
+    sec = float(seconds) + 0.0
     if not math.isfinite(sec) or sec <= 0.0:
         return "0.0s"
     if round(sec, 1) < 60.0:
@@ -120,10 +157,10 @@ def estimate_replay_duration_s(
     the 2N merged event list, then adds ``initial_delay_s`` for non-empty
     records.
     """
-    speed = finite_number(speed, "speed", positive=True)
+    speed = finite_number(speed, "speed", positive=True) + 0.0
     if max_gap_s is not None:
-        max_gap_s = finite_number(max_gap_s, "max_gap_s")
-    initial_delay_s = finite_number(initial_delay_s, "initial_delay_s")
+        max_gap_s = finite_number(max_gap_s, "max_gap_s") + 0.0
+    initial_delay_s = finite_number(initial_delay_s, "initial_delay_s") + 0.0
 
     if not isinstance(record, dict):
         raise ValueError("record must be a dict containing a keystrokes list")
@@ -145,7 +182,11 @@ def estimate_replay_duration_s(
     removed_ms = 0.0
     previous_down_ms = -1.0
     previous_adjusted_down_ms: Optional[float] = None
-    gap_cap_ms = max_gap_s * 1000.0 if max_gap_s is not None else None
+    gap_cap_ms: Optional[float] = None
+    if max_gap_s is not None:
+        raw_cap = max_gap_s * 1000.0
+        if math.isfinite(raw_cap):
+            gap_cap_ms = raw_cap
 
     for keystroke in keystrokes:
         if not isinstance(keystroke, dict) or keystroke.get("kind") not in (
@@ -252,8 +293,15 @@ def estimate_replay_duration_s(
 
     if origin_ms is None or retired_max_up is None:
         return 0.0
-    typing_s = max(0.0, (retired_max_up - origin_ms) / (1000.0 * speed))
-    return float(typing_s + initial_delay_s) + 0.0
+    scale = 1000.0 * speed
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError("speed overflows or underflows finite float")
+    span_ms = max(0.0, retired_max_up - origin_ms)
+    typing_s = span_ms / scale if span_ms > 0.0 else 0.0
+    total_s = typing_s + initial_delay_s
+    if not math.isfinite(total_s):
+        raise ValueError("replay duration overflows finite float")
+    return float(total_s) + 0.0
 
 
 def estimate_typing_duration_s(
@@ -266,32 +314,41 @@ def estimate_typing_duration_s(
     r_burst_probability: float = 0.20,
     structural_revision_rate: float = 0.08,
     initial_delay_s: float = 0.0,
+    session_chars: Optional[int] = None,
 ) -> float:
     """Instantaneous O(1) pre-generation heuristic duration in seconds.
 
-    Combines the selected profile's ``target_wpm`` with expected edit-keystroke
-    and pause overhead, then applies ``emit_max_gap_s``, ``emit_speed``, and
-    ``initial_delay_s``.
+    Combines the selected profile's ``target_wpm`` with expected edit-keystroke,
+    pause, and session-gap overhead, then applies ``emit_max_gap_s``,
+    ``emit_speed``, and ``initial_delay_s``.
     """
     prof = te.get_profile(profile)
-    emit_speed = finite_number(emit_speed, "emit_speed", positive=True)
+    emit_speed = finite_number(emit_speed, "emit_speed", positive=True) + 0.0
     if emit_max_gap_s is not None:
-        emit_max_gap_s = finite_number(emit_max_gap_s, "emit_max_gap_s")
-    typo_rate = min(1.0, finite_number(typo_rate, "typo_rate"))
-    r_burst_probability = min(
-        1.0, finite_number(r_burst_probability, "r_burst_probability")
+        emit_max_gap_s = finite_number(emit_max_gap_s, "emit_max_gap_s") + 0.0
+    typo_rate = _validate_probability(typo_rate, "typo_rate")
+    r_burst_probability = _validate_probability(
+        r_burst_probability, "r_burst_probability"
     )
-    structural_revision_rate = min(
-        1.0, finite_number(structural_revision_rate, "structural_revision_rate")
+    structural_revision_rate = _validate_probability(
+        structural_revision_rate, "structural_revision_rate"
     )
-    initial_delay_s = finite_number(initial_delay_s, "initial_delay_s")
+    initial_delay_s = finite_number(initial_delay_s, "initial_delay_s") + 0.0
+    if session_chars is not None and (
+        isinstance(session_chars, bool)
+        or not isinstance(session_chars, int)
+        or session_chars <= 0
+    ):
+        raise ValueError(
+            f"session_chars must be a positive integer, got {session_chars!r}"
+        )
 
     if isinstance(char_count, bool) or not isinstance(char_count, (int, float)):
         raise ValueError("char_count must be a non-negative number")
-    chars = float(char_count)
-    if not math.isfinite(chars):
-        raise ValueError("char_count must be finite")
-    if chars <= 0.0:
+    chars = float(char_count) + 0.0
+    if not math.isfinite(chars) or chars < 0.0:
+        raise ValueError("char_count must be finite and 0 or greater")
+    if chars == 0.0:
         return 0.0
 
     # Pure active motor time at the profile's target WPM (5 chars = 1 word).
@@ -309,12 +366,10 @@ def estimate_typing_duration_s(
     motor_s = base_motor_s * edit_factor
 
     # Expected cognitive/reaction pauses (roughly speed-independent per char),
-    # capped smoothly when emit_max_gap_s shortens long silences.
-    avg_pause_s = 1.0
-    effective_pause_s = (
-        min(avg_pause_s, emit_max_gap_s)
-        if emit_max_gap_s is not None
-        else avg_pause_s
+    # capped smoothly via an analytic lognormal expectation so emit_max_gap_s
+    # responds accurately both below and above 1.0 s.
+    effective_pause_s = _expected_capped_lognormal_s(
+        _HEURISTIC_PAUSE_MEAN_S, _HEURISTIC_PAUSE_SIGMA, emit_max_gap_s
     )
     pauses_per_char = (
         0.035
@@ -324,7 +379,39 @@ def estimate_typing_duration_s(
     )
     pause_s = chars * pauses_per_char * effective_pause_s
 
-    return float((motor_s + pause_s) / emit_speed + initial_delay_s) + 0.0
+    # Expected inter-session gap overhead (for explicit session_chars or very
+    # long texts exceeding the mean automatic session length), capped by
+    # emit_max_gap_s.
+    effective_session_chars = (
+        session_chars
+        if session_chars is not None
+        else int(0.5 * sum(ms.SESSION_MINUTES_RANGE) * ms.NOMINAL_COMPOSITION_CPM)
+    )
+    expected_gaps = (
+        int((chars - 1.0) // effective_session_chars)
+        if chars > effective_session_chars
+        else 0
+    )
+    if expected_gaps > 0:
+        expected_gap_s = math.fsum(
+            w
+            * (
+                min(m * 60.0, emit_max_gap_s)
+                if emit_max_gap_s is not None
+                else m * 60.0
+            )
+            for m, w in zip(
+                ms.SESSION_GAP_MINUTES, ms.SESSION_GAP_WEIGHTS, strict=True
+            )
+        )
+        session_gap_s = expected_gaps * expected_gap_s
+    else:
+        session_gap_s = 0.0
+
+    total_s = (motor_s + pause_s + session_gap_s) / emit_speed + initial_delay_s
+    if not math.isfinite(total_s):
+        raise ValueError("estimated duration overflows finite float")
+    return float(total_s) + 0.0
 
 
 def _fallback_keystroke_metrics(
@@ -334,37 +421,48 @@ def _fallback_keystroke_metrics(
     dwells: list[float] = []
     ikis: list[float] = []
     motor_ikis: list[float] = []
+    acf_segments: list[list[float]] = []
+    current_acf_seg: list[float] = []
     char_keys = 0
     backspaces = 0
     correction_bs = 0
+    revision_deleted = 0
     typo_keys = 0
     rollover_keys = 0
     burst_lengths: list[int] = []
     current_burst = 0
     max_keyup_ms = 0.0
+    prev_kind: Optional[str] = None
 
-    for idx, ev in enumerate(keystrokes):
+    for ev in keystrokes:
         if not isinstance(ev, dict):
+            continue
+        kind = ev.get("kind")
+        if kind not in ("key", "backspace"):
             continue
         keyup = _clean_optional_float(ev.get("keyup_ms"))
         if keyup is not None and keyup > max_keyup_ms:
             max_keyup_ms = keyup
-        kind = ev.get("kind")
         role = ev.get("role")
+        iki_val = _clean_optional_float(ev.get("iki_ms"))
+        motor_val = _clean_optional_float(ev.get("motor_iki_ms"))
         if kind == "backspace":
             backspaces += 1
             if role == "correction":
                 correction_bs += 1
+            elif role == "revision_delete":
+                revision_deleted += 1
             if current_burst > 0:
                 burst_lengths.append(current_burst)
                 current_burst = 0
-        elif kind == "key":
+            if current_acf_seg:
+                acf_segments.append(current_acf_seg)
+                current_acf_seg = []
+        else:
             char_keys += 1
             dwell = _clean_optional_float(ev.get("dwell_ms"))
             if dwell is not None and dwell >= 0.0:
                 dwells.append(dwell)
-            iki_val = _clean_optional_float(ev.get("iki_ms"))
-            motor_val = _clean_optional_float(ev.get("motor_iki_ms"))
             if current_burst > 0 and (
                 (iki_val is not None and iki_val >= _LONG_PAUSE_THRESHOLD_MS)
                 or (
@@ -377,26 +475,36 @@ def _fallback_keystroke_metrics(
                 burst_lengths.append(current_burst)
                 current_burst = 0
             current_burst += 1
+            if (
+                prev_kind == "key"
+                and motor_val is not None
+                and motor_val > 0.0
+            ):
+                current_acf_seg.append(motor_val)
+            elif current_acf_seg:
+                acf_segments.append(current_acf_seg)
+                current_acf_seg = []
 
         if role == "typo":
             typo_keys += 1
-        flight = _clean_optional_float(ev.get("flight_ms"))
-        if flight is not None and round(flight, 3) < 0.0:
-            rollover_keys += 1
-        if idx > 0:
-            iki = _clean_optional_float(ev.get("iki_ms"))
-            if iki is not None and iki > 0.0:
-                ikis.append(iki)
-            motor = _clean_optional_float(ev.get("motor_iki_ms"))
-            if motor is not None and motor > 0.0:
-                motor_ikis.append(motor)
+        if prev_kind is not None:
+            flight = _clean_optional_float(ev.get("flight_ms"))
+            if flight is not None and round(flight, 3) < 0.0:
+                rollover_keys += 1
+            if iki_val is not None and iki_val > 0.0:
+                ikis.append(iki_val)
+            if motor_val is not None and motor_val > 0.0:
+                motor_ikis.append(motor_val)
+        prev_kind = kind
 
     if current_burst > 0:
         burst_lengths.append(current_burst)
+    if current_acf_seg:
+        acf_segments.append(current_acf_seg)
 
     if not dwells:
         for ev in keystrokes:
-            if isinstance(ev, dict):
+            if isinstance(ev, dict) and ev.get("kind") in ("key", "backspace"):
                 dwell = _clean_optional_float(ev.get("dwell_ms"))
                 if dwell is not None and dwell >= 0.0:
                     dwells.append(dwell)
@@ -406,6 +514,7 @@ def _fallback_keystroke_metrics(
         "character_keystrokes": char_keys,
         "backspaces": backspaces,
         "correction_backspaces": correction_bs,
+        "revision_deleted_chars": revision_deleted,
         "typo_keystrokes": typo_keys,
         "rollover_keystrokes": rollover_keys,
         "mean_dwell_ms": round(math.fsum(dwells) / len(dwells), 3) + 0.0
@@ -420,6 +529,9 @@ def _fallback_keystroke_metrics(
         if motor_ikis
         else 0.0,
         "median_motor_iki_ms": round(_median(motor_ikis), 3) + 0.0,
+        "lag1_autocorrelation": round(
+            pipeline.lag1_autocorrelation_segments(acf_segments), 4
+        ) + 0.0,
         "burst_count": len(burst_lengths),
         "mean_burst_chars": (
             round(sum(burst_lengths) / len(burst_lengths), 3) + 0.0
@@ -440,27 +552,35 @@ def _fallback_pause_metrics(intervals: list[Any]) -> dict[str, Any]:
     session_gaps = 0
     pause_durations: list[float] = []
     gap_durations: list[float] = []
+    max_end_ms = 0.0
 
     for iv in intervals:
         if not isinstance(iv, dict):
             continue
         kind = iv.get("kind")
+        if kind not in ("pause", "session_gap"):
+            continue
         dur = _clean_optional_float(iv.get("duration_ms"))
         if dur is None or dur < 0.0:
             continue
+        start = _clean_optional_float(iv.get("start_ms"))
+        if start is not None and start >= 0.0:
+            end_ms = start + dur
+            if math.isfinite(end_ms) and end_ms > max_end_ms:
+                max_end_ms = end_ms
         if kind == "pause":
             pauses += 1
             pause_durations.append(dur)
             role = iv.get("role")
             if role in ("typo", "correction"):
                 typo += 1
-            elif role in ("revision_delete", "revision_retype"):
+            elif role in ("revision", "revision_delete", "revision_retype"):
                 revision += 1
             else:
                 thinking += 1
             if dur >= _LONG_PAUSE_THRESHOLD_MS:
                 long_2s += 1
-        elif kind == "session_gap":
+        else:
             session_gaps += 1
             gap_durations.append(dur)
 
@@ -473,6 +593,7 @@ def _fallback_pause_metrics(intervals: list[Any]) -> dict[str, Any]:
         "total_pause_ms": round(math.fsum(pause_durations), 3) + 0.0,
         "session_gaps": session_gaps,
         "session_gap_ms": round(math.fsum(gap_durations), 3) + 0.0,
+        "max_end_ms": round(max_end_ms, 3) + 0.0,
     }
 
 
@@ -487,9 +608,9 @@ def summarize_realism(
 
     Safe on complete v2 records as well as minimal, empty, or legacy records.
     """
-    emit_speed = finite_number(emit_speed, "emit_speed", positive=True)
+    emit_speed = finite_number(emit_speed, "emit_speed", positive=True) + 0.0
     if emit_max_gap_s is not None:
-        emit_max_gap_s = finite_number(emit_max_gap_s, "emit_max_gap_s")
+        emit_max_gap_s = finite_number(emit_max_gap_s, "emit_max_gap_s") + 0.0
 
     rec = record if isinstance(record, dict) else {}
     meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
@@ -498,8 +619,21 @@ def summarize_realism(
     intervals = rec.get("intervals") if isinstance(rec.get("intervals"), list) else []
     target_text = rec.get("target_text") if isinstance(rec.get("target_text"), str) else ""
 
-    ks_fb = _fallback_keystroke_metrics(keystrokes)
-    iv_fb = _fallback_pause_metrics(intervals)
+    # Compute fallback scans lazily so complete v2 records avoid O(N log N) work.
+    _ks_fb_cache: Optional[dict[str, Any]] = None
+    _iv_fb_cache: Optional[dict[str, Any]] = None
+
+    def get_ks_fb() -> dict[str, Any]:
+        nonlocal _ks_fb_cache
+        if _ks_fb_cache is None:
+            _ks_fb_cache = _fallback_keystroke_metrics(keystrokes)
+        return _ks_fb_cache
+
+    def get_iv_fb() -> dict[str, Any]:
+        nonlocal _iv_fb_cache
+        if _iv_fb_cache is None:
+            _iv_fb_cache = _fallback_pause_metrics(intervals)
+        return _iv_fb_cache
 
     raw_profile = meta.get("profile")
     profile = raw_profile if isinstance(raw_profile, str) and raw_profile else "unknown"
@@ -524,43 +658,69 @@ def summarize_realism(
     input_words = _clean_int(meta.get("input_words"), len(target_text.split()))
     target_acf = _clean_optional_float(meta.get("target_autocorrelation"))
 
-    fallback_total_ms = ks_fb["max_keyup_ms"]
-    total_time_ms = (
-        _clean_float(stats["total_time_ms"], fallback_total_ms)
+    raw_total_ms = (
+        _clean_optional_float(stats["total_time_ms"])
         if "total_time_ms" in stats
-        else fallback_total_ms
+        else None
     )
+    if raw_total_ms is not None:
+        total_time_ms = raw_total_ms
+    else:
+        total_time_ms = max(get_ks_fb()["max_keyup_ms"], get_iv_fb()["max_end_ms"])
+
     session_gap_ms = (
         _clean_float(stats["session_gap_ms"])
         if "session_gap_ms" in stats
-        else iv_fb["session_gap_ms"]
+        else get_iv_fb()["session_gap_ms"]
     )
     active_time_ms = (
         _clean_float(stats["active_time_ms"])
         if "active_time_ms" in stats
-        else max(0.0, total_time_ms - session_gap_ms)
+        else round(max(0.0, total_time_ms - session_gap_ms), 3) + 0.0
+    )
+
+    def _calc_wpm(chars: int, elapsed_ms: float) -> float:
+        if chars <= 0 or elapsed_ms <= 0.0:
+            return 0.0
+        elapsed_min = elapsed_ms / 60_000.0
+        if elapsed_min <= 0.0:
+            return 0.0
+        wpm = (chars / 5.0) / elapsed_min
+        if not math.isfinite(wpm):
+            return 0.0
+        return round(wpm, 3) + 0.0
+
+    wpm_active = (
+        _clean_float(stats["wpm_active"])
+        if "wpm_active" in stats
+        else _calc_wpm(input_chars, active_time_ms)
+    )
+    wpm_wall_clock = (
+        _clean_float(stats["wpm_wall_clock"])
+        if "wpm_wall_clock" in stats
+        else _calc_wpm(input_chars, total_time_ms)
     )
 
     n_keystrokes = (
         _clean_int(stats["keystrokes"])
         if "keystrokes" in stats
-        else ks_fb["keystrokes"]
+        else get_ks_fb()["keystrokes"]
     )
     char_keystrokes = (
         _clean_int(stats["character_keystrokes"])
         if "character_keystrokes" in stats
-        else ks_fb["character_keystrokes"]
+        else get_ks_fb()["character_keystrokes"]
     )
     backspaces = (
         _clean_int(stats["backspaces"])
         if "backspaces" in stats
-        else ks_fb["backspaces"]
+        else get_ks_fb()["backspaces"]
     )
 
     rollover_keystrokes = (
         _clean_int(stats["rollover_keystrokes"])
         if "rollover_keystrokes" in stats
-        else ks_fb["rollover_keystrokes"]
+        else get_ks_fb()["rollover_keystrokes"]
     )
     if "rollover_rate" in stats:
         rollover_rate = _clean_float(stats["rollover_rate"])
@@ -583,64 +743,85 @@ def summarize_realism(
     mean_dwell_ms = (
         _clean_float(stats["mean_dwell_ms"])
         if "mean_dwell_ms" in stats
-        else ks_fb["mean_dwell_ms"]
+        else get_ks_fb()["mean_dwell_ms"]
     )
     median_dwell_ms = (
         _clean_float(stats["median_dwell_ms"])
         if "median_dwell_ms" in stats
-        else ks_fb["median_dwell_ms"]
+        else get_ks_fb()["median_dwell_ms"]
     )
     mean_iki_ms = (
         _clean_float(stats["mean_iki_ms"])
         if "mean_iki_ms" in stats
-        else ks_fb["mean_iki_ms"]
+        else get_ks_fb()["mean_iki_ms"]
     )
     median_iki_ms = (
         _clean_float(stats["median_iki_ms"])
         if "median_iki_ms" in stats
-        else ks_fb["median_iki_ms"]
+        else get_ks_fb()["median_iki_ms"]
     )
     mean_motor_iki_ms = (
         _clean_float(stats["mean_motor_iki_ms"])
         if "mean_motor_iki_ms" in stats
-        else ks_fb["mean_motor_iki_ms"]
+        else get_ks_fb()["mean_motor_iki_ms"]
     )
     median_motor_iki_ms = (
         _clean_float(stats["median_motor_iki_ms"])
         if "median_motor_iki_ms" in stats
-        else ks_fb["median_motor_iki_ms"]
+        else get_ks_fb()["median_motor_iki_ms"]
     )
 
-    pauses = _clean_int(stats["pauses"]) if "pauses" in stats else iv_fb["pauses"]
+    lag1_autocorrelation = (
+        _clean_float(stats["lag1_autocorrelation"])
+        if "lag1_autocorrelation" in stats
+        else get_ks_fb()["lag1_autocorrelation"]
+    )
+    typo_keystrokes = (
+        _clean_int(stats["typo_keystrokes"])
+        if "typo_keystrokes" in stats
+        else get_ks_fb()["typo_keystrokes"]
+    )
+    correction_backspaces = (
+        _clean_int(stats["correction_backspaces"])
+        if "correction_backspaces" in stats
+        else get_ks_fb()["correction_backspaces"]
+    )
+    revision_deleted_chars = (
+        _clean_int(stats["revision_deleted_chars"])
+        if "revision_deleted_chars" in stats
+        else get_ks_fb()["revision_deleted_chars"]
+    )
+
+    pauses = _clean_int(stats["pauses"]) if "pauses" in stats else get_iv_fb()["pauses"]
     thinking_pauses = (
         _clean_int(stats["thinking_pauses"])
         if "thinking_pauses" in stats
-        else iv_fb["thinking_pauses"]
+        else get_iv_fb()["thinking_pauses"]
     )
     typo_pauses = (
         _clean_int(stats["typo_pauses"])
         if "typo_pauses" in stats
-        else iv_fb["typo_pauses"]
+        else get_iv_fb()["typo_pauses"]
     )
     revision_pauses = (
         _clean_int(stats["revision_pauses"])
         if "revision_pauses" in stats
-        else iv_fb["revision_pauses"]
+        else get_iv_fb()["revision_pauses"]
     )
     long_pauses_2s = (
         _clean_int(stats["long_pauses_2s"])
         if "long_pauses_2s" in stats
-        else iv_fb["long_pauses_2s"]
+        else get_iv_fb()["long_pauses_2s"]
     )
     total_pause_ms = (
         _clean_float(stats["total_pause_ms"])
         if "total_pause_ms" in stats
-        else iv_fb["total_pause_ms"]
+        else get_iv_fb()["total_pause_ms"]
     )
     session_gaps = (
         _clean_int(stats["session_gaps"])
         if "session_gaps" in stats
-        else iv_fb["session_gaps"]
+        else get_iv_fb()["session_gaps"]
     )
 
     if "pause_time_ratio" in stats:
@@ -655,12 +836,12 @@ def summarize_realism(
     burst_count = (
         _clean_int(stats["burst_count"])
         if "burst_count" in stats
-        else ks_fb["burst_count"]
+        else get_ks_fb()["burst_count"]
     )
     mean_burst_chars = (
         _clean_float(stats["mean_burst_chars"])
         if "mean_burst_chars" in stats
-        else ks_fb["mean_burst_chars"]
+        else get_ks_fb()["mean_burst_chars"]
     )
 
     raw_error_kinds = rec.get("error_kinds")
@@ -683,9 +864,12 @@ def summarize_realism(
         except ValueError:
             emit_duration_s = 0.0
     elif "keystrokes" not in rec and total_time_ms > 0.0:
-        emit_duration_s = (
-            float(total_time_ms / (1000.0 * emit_speed) + initial_delay_s) + 0.0
-        )
+        scale = 1000.0 * emit_speed
+        if math.isfinite(scale) and scale > 0.0:
+            cand_s = total_time_ms / scale + initial_delay_s
+            emit_duration_s = float(cand_s) + 0.0 if math.isfinite(cand_s) else 0.0
+        else:
+            emit_duration_s = 0.0
     else:
         emit_duration_s = 0.0
 
@@ -703,8 +887,8 @@ def summarize_realism(
         "active_time_ms": active_time_ms,
         "session_gap_ms": session_gap_ms,
         "session_gaps": session_gaps,
-        "wpm_active": _clean_float(stats.get("wpm_active"), 0.0),
-        "wpm_wall_clock": _clean_float(stats.get("wpm_wall_clock"), 0.0),
+        "wpm_active": wpm_active,
+        "wpm_wall_clock": wpm_wall_clock,
         "keystrokes": n_keystrokes,
         "character_keystrokes": char_keystrokes,
         "backspaces": backspaces,
@@ -717,18 +901,10 @@ def summarize_realism(
         "rollover_keystrokes": rollover_keystrokes,
         "rollover_rate": rollover_rate,
         "rollover_pct": round(rollover_rate * 100.0, 1) + 0.0,
-        "lag1_autocorrelation": _clean_float(stats.get("lag1_autocorrelation"), 0.0),
-        "typo_keystrokes": (
-            _clean_int(stats["typo_keystrokes"])
-            if "typo_keystrokes" in stats
-            else ks_fb["typo_keystrokes"]
-        ),
-        "correction_backspaces": (
-            _clean_int(stats["correction_backspaces"])
-            if "correction_backspaces" in stats
-            else ks_fb["correction_backspaces"]
-        ),
-        "revision_deleted_chars": _clean_int(stats.get("revision_deleted_chars"), 0),
+        "lag1_autocorrelation": lag1_autocorrelation,
+        "typo_keystrokes": typo_keystrokes,
+        "correction_backspaces": correction_backspaces,
+        "revision_deleted_chars": revision_deleted_chars,
         "deletion_ratio": deletion_ratio,
         "deletion_ratio_pct": round(deletion_ratio * 100.0, 1) + 0.0,
         "pauses": pauses,
@@ -754,53 +930,162 @@ def _is_summary_dict(candidate: Any) -> bool:
     """True if `candidate` already looks like a `summarize_realism()` result."""
     if not isinstance(candidate, dict):
         return False
+    keystrokes = candidate.get("keystrokes")
     return (
         "emit_duration_s" in candidate
         and "wpm_active" in candidate
         and "statistics" not in candidate
-        and "keystrokes" in candidate
-        and isinstance(candidate["keystrokes"], int)
+        and isinstance(keystrokes, int)
+        and not isinstance(keystrokes, bool)
     )
 
 
 def format_realism_report(
     record_or_summary: dict[str, Any],
     *,
-    emit_speed: float = 1.0,
-    emit_max_gap_s: Optional[float] = None,
-    emit_target: Optional[str] = None,
+    emit_speed: Any = _UNSET,
+    emit_max_gap_s: Any = _UNSET,
+    emit_target: Any = _UNSET,
 ) -> str:
-    """Format a concise multi-line ASCII realism report for CLI or GUI display."""
+    """Format a concise multi-line ASCII realism report for CLI or GUI display.
+
+    Accepts either a full Typepyyy record or a pre-built ``summarize_realism()``
+    summary dict. Explicit ``emit_speed``, ``emit_max_gap_s``, and ``emit_target``
+    overrides are honored on both inputs; however, exact ``emit_max_gap_s``
+    replay-duration recalculation requires passing the full record (pre-built
+    summary dicts lack keystroke timestamps and only rescale ``emit_speed`` and
+    ``emit_target`` duration offsets).
+    """
     if _is_summary_dict(record_or_summary):
-        s = record_or_summary
+        s = dict(record_or_summary)
+        has_override = (
+            emit_speed is not _UNSET
+            or emit_max_gap_s is not _UNSET
+            or emit_target is not _UNSET
+        )
+        if has_override:
+            old_speed = _clean_float(s.get("emit_speed"), 1.0)
+            if old_speed <= 0.0:
+                old_speed = 1.0
+            old_delay = _clean_float(s.get("initial_delay_s"), 0.0)
+            old_dur = _clean_float(s.get("emit_duration_s"), 0.0)
+
+            new_speed = (
+                finite_number(emit_speed, "emit_speed", positive=True) + 0.0
+                if emit_speed is not _UNSET
+                else old_speed
+            )
+            if emit_max_gap_s is _UNSET:
+                new_max_gap = _clean_optional_float(s.get("emit_max_gap_s"))
+            elif emit_max_gap_s is None:
+                new_max_gap = None
+            else:
+                new_max_gap = finite_number(emit_max_gap_s, "emit_max_gap_s") + 0.0
+
+            new_target = (
+                s.get("emit_target") if emit_target is _UNSET else emit_target
+            )
+            if emit_target is not _UNSET:
+                new_delay = (
+                    DESKTOP_INITIAL_DELAY_S if new_target == "desktop" else 0.0
+                )
+            else:
+                new_delay = old_delay
+
+            s["emit_speed"] = new_speed
+            s["emit_max_gap_s"] = new_max_gap
+            s["emit_target"] = new_target
+            s["initial_delay_s"] = new_delay
+
+            if emit_speed is not _UNSET or emit_target is not _UNSET:
+                base_typing_s = max(0.0, old_dur - old_delay)
+                has_content = base_typing_s > 0.0 or _clean_int(
+                    s.get("keystrokes"), 0
+                ) > 0
+                if has_content:
+                    scaled_s = (base_typing_s * old_speed) / new_speed
+                    cand_dur = scaled_s + new_delay
+                    new_dur = (
+                        round(cand_dur, 3) + 0.0
+                        if math.isfinite(cand_dur)
+                        else 0.0
+                    )
+                else:
+                    new_dur = 0.0
+                s["emit_duration_s"] = new_dur
+                s["emit_duration_human"] = format_duration_human(new_dur)
     else:
         s = summarize_realism(
             record_or_summary,
-            emit_speed=emit_speed,
-            emit_max_gap_s=emit_max_gap_s,
-            emit_target=emit_target,
+            emit_speed=1.0 if emit_speed is _UNSET else emit_speed,
+            emit_max_gap_s=None if emit_max_gap_s is _UNSET else emit_max_gap_s,
+            emit_target=None if emit_target is _UNSET else emit_target,
         )
 
     profile_text = _sanitize_report_field(
-        s.get("profile_label") if s.get("profile_label") is not None else s.get("profile", "unknown")
+        s.get("profile_label")
+        if s.get("profile_label") is not None
+        else s.get("profile", "unknown")
     )
-    seed_text = "n/a" if s["seed"] is None else _sanitize_report_field(s["seed"])
-    typo_model_text = _sanitize_report_field(s["typo_model"])
-    acf_part = f"Lag-1 ACF {s['lag1_autocorrelation']:.3f}"
-    if s["target_autocorrelation"] is not None:
-        acf_part += f" (target {s['target_autocorrelation']:.3f})"
+    raw_seed = s.get("seed")
+    seed_text = "n/a" if raw_seed is None else _sanitize_report_field(raw_seed)
+    typo_model_text = _sanitize_report_field(s.get("typo_model", "unknown"))
 
-    active_h = format_duration_human(s["active_time_ms"] / 1000.0)
-    wall_h = format_duration_human(s["total_time_ms"] / 1000.0)
-    pause_h = format_duration_human(s["total_pause_ms"] / 1000.0)
+    lag1 = _clean_float(s.get("lag1_autocorrelation"), 0.0)
+    target_acf = _clean_optional_float(s.get("target_autocorrelation"))
+    acf_part = f"Lag-1 ACF {lag1:.3f}"
+    if target_acf is not None:
+        acf_part += f" (target {target_acf:.3f})"
 
-    replay_notes: list[str] = [f"{s['emit_speed']:g}x"]
-    if s["emit_max_gap_s"] is not None:
-        replay_notes.append(f"max gap {s['emit_max_gap_s']:g}s")
-    if s["emit_target"] == "desktop":
-        replay_notes.append(f"desktop +{s['initial_delay_s']:g}s countdown")
-    elif s["emit_target"] == "docs":
+    active_ms = _clean_float(s.get("active_time_ms"), 0.0)
+    total_ms = _clean_float(s.get("total_time_ms"), 0.0)
+    total_pause_ms = _clean_float(s.get("total_pause_ms"), 0.0)
+    active_h = format_duration_human(active_ms / 1000.0)
+    wall_h = format_duration_human(total_ms / 1000.0)
+    pause_h = format_duration_human(total_pause_ms / 1000.0)
+
+    disp_speed = _clean_float(s.get("emit_speed"), 1.0)
+    if disp_speed <= 0.0:
+        disp_speed = 1.0
+    disp_max_gap = _clean_optional_float(s.get("emit_max_gap_s"))
+    disp_target = s.get("emit_target")
+    disp_delay = _clean_float(s.get("initial_delay_s"), 0.0)
+
+    replay_notes: list[str] = [f"{disp_speed:g}x"]
+    if disp_max_gap is not None:
+        replay_notes.append(f"max gap {disp_max_gap + 0.0:g}s")
+    if disp_target == "desktop":
+        replay_notes.append(f"desktop +{disp_delay + 0.0:g}s countdown")
+    elif disp_target == "docs":
         replay_notes.append("docs")
+
+    input_chars = _clean_int(s.get("input_chars"), 0)
+    input_words = _clean_int(s.get("input_words"), 0)
+    keystrokes = _clean_int(s.get("keystrokes"), 0)
+    char_keystrokes = _clean_int(s.get("character_keystrokes"), 0)
+    backspaces = _clean_int(s.get("backspaces"), 0)
+    wpm_active = _clean_float(s.get("wpm_active"), 0.0)
+    wpm_wall_clock = _clean_float(s.get("wpm_wall_clock"), 0.0)
+    mean_dwell = _clean_float(s.get("mean_dwell_ms"), 0.0)
+    median_dwell = _clean_float(s.get("median_dwell_ms"), 0.0)
+    mean_iki = _clean_float(s.get("mean_iki_ms"), 0.0)
+    median_iki = _clean_float(s.get("median_iki_ms"), 0.0)
+    mean_motor = _clean_float(s.get("mean_motor_iki_ms"), 0.0)
+    median_motor = _clean_float(s.get("median_motor_iki_ms"), 0.0)
+    rollover_ks = _clean_int(s.get("rollover_keystrokes"), 0)
+    rollover_pct = _clean_float(s.get("rollover_pct"), 0.0)
+    burst_count = _clean_int(s.get("burst_count"), 0)
+    mean_burst = _clean_float(s.get("mean_burst_chars"), 0.0)
+    typo_ks = _clean_int(s.get("typo_keystrokes"), 0)
+    corr_bs = _clean_int(s.get("correction_backspaces"), 0)
+    rev_del = _clean_int(s.get("revision_deleted_chars"), 0)
+    del_pct = _clean_float(s.get("deletion_ratio_pct"), 0.0)
+    pauses = _clean_int(s.get("pauses"), 0)
+    thinking_pauses = _clean_int(s.get("thinking_pauses"), 0)
+    typo_pauses = _clean_int(s.get("typo_pauses"), 0)
+    revision_pauses = _clean_int(s.get("revision_pauses"), 0)
+    long_pauses_2s = _clean_int(s.get("long_pauses_2s"), 0)
+    session_gaps = _clean_int(s.get("session_gaps"), 0)
 
     lines = [
         (
@@ -808,30 +1093,30 @@ def format_realism_report(
             f"  |  Typo model: {typo_model_text}"
         ),
         (
-            f"Text:          {s['input_chars']} chars ({s['input_words']} words)"
-            f"  |  Keystrokes: {s['keystrokes']}"
-            f" ({s['character_keystrokes']} chars, {s['backspaces']} backspaces)"
+            f"Text:          {input_chars} chars ({input_words} words)"
+            f"  |  Keystrokes: {keystrokes}"
+            f" ({char_keystrokes} chars, {backspaces} backspaces)"
         ),
         (
-            f"Speed:         {s['wpm_active']:.1f} WPM active"
-            f"  |  {s['wpm_wall_clock']:.1f} WPM wall-clock"
+            f"Speed:         {wpm_active:.1f} WPM active"
+            f"  |  {wpm_wall_clock:.1f} WPM wall-clock"
             f"  |  Active: {active_h} (Wall: {wall_h})"
         ),
         (
-            f"Timing (ms):   Dwell mean {s['mean_dwell_ms']:.1f} / med {s['median_dwell_ms']:.1f}"
-            f"  |  IKI mean {s['mean_iki_ms']:.1f} / med {s['median_iki_ms']:.1f}"
-            f"  |  Motor mean {s['mean_motor_iki_ms']:.1f} / med {s['median_motor_iki_ms']:.1f}"
+            f"Timing (ms):   Dwell mean {mean_dwell:.1f} / med {median_dwell:.1f}"
+            f"  |  IKI mean {mean_iki:.1f} / med {median_iki:.1f}"
+            f"  |  Motor mean {mean_motor:.1f} / med {median_motor:.1f}"
         ),
         (
-            f"Rhythm:        Rollover {s['rollover_keystrokes']} ({s['rollover_pct']:.1f}%)"
+            f"Rhythm:        Rollover {rollover_ks} ({rollover_pct:.1f}%)"
             f"  |  {acf_part}"
-            f"  |  Bursts: {s['burst_count']} (avg {s['mean_burst_chars']:.1f} chars)"
+            f"  |  Bursts: {burst_count} (avg {mean_burst:.1f} chars)"
         ),
         (
-            f"Edits:         Typos {s['typo_keystrokes']}"
-            f"  |  Correction BS {s['correction_backspaces']}"
-            f"  |  Revision del {s['revision_deleted_chars']}"
-            f"  |  Deletion ratio {s['deletion_ratio_pct']:.1f}%"
+            f"Edits:         Typos {typo_ks}"
+            f"  |  Correction BS {corr_bs}"
+            f"  |  Revision del {rev_del}"
+            f"  |  Deletion ratio {del_pct:.1f}%"
         ),
     ]
 
@@ -848,13 +1133,16 @@ def format_realism_report(
 
     lines.append(
         (
-            f"Pauses:        {s['pauses']} total ({pause_h})"
-            f" - thinking {s['thinking_pauses']}, typo {s['typo_pauses']},"
-            f" revision {s['revision_pauses']}, >=2s: {s['long_pauses_2s']}"
-            f"  |  Session gaps: {s['session_gaps']}"
+            f"Pauses:        {pauses} total ({pause_h})"
+            f" - thinking {thinking_pauses}, typo {typo_pauses},"
+            f" revision {revision_pauses}, >=2s: {long_pauses_2s}"
+            f"  |  Session gaps: {session_gaps}"
         )
     )
-    emit_duration_text = _sanitize_report_field(s["emit_duration_human"])
+    raw_emit_human = s.get("emit_duration_human")
+    if raw_emit_human is None:
+        raw_emit_human = format_duration_human(_clean_float(s.get("emit_duration_s"), 0.0))
+    emit_duration_text = _sanitize_report_field(raw_emit_human)
     lines.append(
         f"Replay est.:   {emit_duration_text} ({', '.join(replay_notes)})"
     )
