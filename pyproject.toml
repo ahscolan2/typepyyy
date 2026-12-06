@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "typepyyy"
 # Package versions and record schema versions evolve independently.
-version = "2.3.0"
+version = "2.4.0"
 description = "Offline generator of synthetic writing-process datasets for detector training"
 readme = "README.md"
 requires-python = ">=3.10"
