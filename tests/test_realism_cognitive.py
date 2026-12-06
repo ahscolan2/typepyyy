@@ -746,3 +746,84 @@ def test_forensic_12_measure_shift_kinematics():
     assert math.isfinite(lead_skew)
 
     assert benchmark.measure_shift_kinematics({"keystrokes": []}) == (0.0, 0.0)
+
+
+# --- 7. Edge-case guards on overshoot, clause reconsideration, and newlines --
+
+
+def test_overshoot_refuses_leading_indentation_and_newlines():
+    # Force overshoot probability to 1.0 via deterministic stub RNG on a rich scripter.
+    class AlwaysZeroRng(random.Random):
+        def random(self) -> float:
+            return 0.0
+
+    scripter = MacroScripter(seed=1, typo_model="rich")
+    scripter._rng = AlwaysZeroRng(1)
+
+    # Leading spaces at buffer start (index 0) must never be overshot.
+    t0 = "    hello world"
+    assert scripter._maybe_apply_overshoot(t0, 4, 5, "hello") == (5, "hello")
+
+    # Leading spaces or tabs immediately after a single LF or CRLF must never be overshot.
+    for text, cut in (
+        ("line1\n    hello", 10),
+        ("line1\n\thello", 7),
+        ("line1\r\n    hello", 11),
+        ("line1\nhello", 6),
+    ):
+        assert scripter._maybe_apply_overshoot(text, cut, 5, "hello") == (5, "hello")
+
+    # Normal mid-line inter-word space IS eligible for 1-char overshoot.
+    mid = "alpha hello"
+    assert scripter._maybe_apply_overshoot(mid, 6, 5, "hello") == (6, " hello")
+
+
+def test_clause_reconsideration_does_not_merge_across_non_word_boundaries():
+    scripter = MacroScripter(seed=7, typo_model="rich")
+
+    # Must not cross '!', '?', ';', or sentence-ending quote into a following comma word.
+    for text in (
+        "Wait! Next, continue here.",
+        "Ready? Next, continue here.",
+        "First; second, continue here.",
+        'He said "done." Next, continue here.',
+    ):
+        tokens = ms.tokenize(text)
+        # token_index=0 starts at "Wait!", "Ready?", "First;", or "He" (check index of '"done."').
+        start_idx = 0 if not text.startswith("He") else tokens.index('"done."')
+        committed = sum(len(t) for t in tokens[:start_idx])
+        assert (
+            scripter._clause_reconsideration_revision(text, tokens, start_idx, committed)
+            is None
+        )
+
+    # Genuine 2-word clause span ("the proposal, next") still triggers cleanly.
+    valid = "the proposal, next item"
+    v_tokens = ms.tokenize(valid)
+    res = scripter._clause_reconsideration_revision(valid, v_tokens, 0, 0)
+    assert res is not None
+    events, consumed, span_len, word_count, last_tok = res
+    assert last_tok == "proposal," and word_count == 2 and consumed == 3
+    assert ms.replay(events) == valid[:span_len]
+
+
+def test_plan_structural_draft_stops_at_single_newline_breaks():
+    scripter = MacroScripter(seed=3, typo_model="rich")
+
+    # Single-newline bulleted or line-broken text must not be bridged by a structural draft.
+    for text in (
+        "- important item one\n- important item two.",
+        "First line without period\nSecond important line here.",
+        "Line one\r\nImportant second line here.",
+    ):
+        tokens = ms.tokenize(text)
+        assert (
+            scripter._plan_structural_draft(text, tokens, 0, 0, 0, 10_000) is None
+        )
+
+    # Single-line prose sentence still plans a non-verbatim structural draft cleanly.
+    single_line = "The important evidence clearly shows how the process works."
+    sl_tokens = ms.tokenize(single_line)
+    plan = scripter._plan_structural_draft(single_line, sl_tokens, 0, 0, 0, 10_000)
+    assert plan is not None
+    assert plan["sent_end_char"] == len(single_line)

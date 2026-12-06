@@ -397,7 +397,7 @@ The benchmark reports:
    - *Spectral, motor, biometric, and Shift telemetry (`[PASS]`/`[INFO]`):*
      4. **DFA-1 scaling exponent (`dfa_alpha`)** on log-motor IKIs.
      5. **Long-range lag-20 / lag-50 ACF** (`lag20_acf`, `lag50_acf`).
-     6. **40 ms flight cliff ratio** (density ratio in `[25, 40)` vs `[40, 55]` ms
+     6. **40 ms flight cliff ratio** (density ratio in `(15, 40]` vs `(40, 65]` ms
         cross-hand flights).
      7. **Same-hand different-finger rollover rate**.
      8. **Split-half per-key dwell consistency (`r`)** across frequent keys.

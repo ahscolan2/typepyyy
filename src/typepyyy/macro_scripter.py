@@ -399,7 +399,6 @@ _SYMBOL_ERROR_RATE_SCALE = 0.65
 
 # Context-aware false-start / abandoned-phrasing pools in rich mode (including
 # mid-word 2-5 char truncated drafts of alternate verbs, conjunctions, articles).
-_FALSE_START_PROBABILITY = 0.35
 _FALSE_START_LOWER = (
     "that ", "which ", "really ", "quite ", "rather ", "actually ", "perhaps ",
     "simply ", "mostly ", "almost ", "maybe ", "in fact ", "just ", "often ",
@@ -1054,6 +1053,14 @@ class MacroScripter:
         prev_ch = text[cut_index - 1]
         if _is_newline(prev_ch):
             return delete_count, retyped
+        if prev_ch.isspace():
+            # Refuse to overshoot into leading indentation at buffer start or
+            # immediately after any line break (e.g. "\n    " or "\n\t").
+            scan = cut_index - 1
+            while scan >= 0 and text[scan].isspace() and not _is_newline(text[scan]):
+                scan -= 1
+            if scan < 0 or _is_newline(text[scan]):
+                return delete_count, retyped
         if not self._grapheme_safe_fn()(text, cut_index - 1, cut_index):
             return delete_count, retyped
         if self._rng.random() < _OVERSHOOT_PROBABILITY:
@@ -1376,7 +1383,7 @@ class MacroScripter:
             if tok.isspace():
                 break
             words.append(tok)
-            if tok.endswith((",", ".")):
+            if tok.endswith((",", ".")) or self._context_after(tok) != "word":
                 break
             if idx + 1 < len(tokens) and tokens[idx + 1] == " ":
                 idx += 2
@@ -1476,18 +1483,14 @@ class MacroScripter:
         word_spans: list[tuple[int, int, int, str]] = []
         sent_end_tok: Optional[int] = None
         sent_end_char: Optional[int] = None
-        nl_run = 0
         while scan_tok < len(tokens):
             tok = tokens[scan_tok]
             if tok.isspace():
                 if _is_newline(tok):
-                    nl_run += 1
-                    if nl_run >= 2 or tok == "\u2029":
-                        return None
+                    return None
                 scan_pos += len(tok)
                 scan_tok += 1
                 continue
-            nl_run = 0
             w_start = scan_pos
             w_end = scan_pos + len(tok)
             word_spans.append((scan_tok, w_start, w_end, tok))

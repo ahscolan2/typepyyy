@@ -337,3 +337,122 @@ def test_measure_forensic_realism_and_flat_record_realism_contract():
     assert empty_forensic["verbatim_revision_rate"] == 0.0
     assert empty_forensic["autorepeat_delay_valid"] is True
 
+
+def test_forensic_calculators_sanitize_malformed_legacy_and_non_finite_inputs():
+    malformed_events = [
+        None,
+        "bad",
+        123,
+        {"kind": "key", "char": "a", "iki_ms": None, "motor_iki_ms": None, "role": "text"},
+        {"kind": "key", "char": " ", "iki_ms": "bad", "motor_iki_ms": "bad", "role": "text"},
+        {
+            "kind": "key",
+            "char": "b",
+            "iki_ms": True,
+            "motor_iki_ms": False,
+            "dwell_ms": "bad",
+            "flight_ms": None,
+            "role": "text",
+        },
+        {
+            "kind": "key",
+            "char": "c",
+            "iki_ms": float("nan"),
+            "motor_iki_ms": float("inf"),
+            "dwell_ms": float("-inf"),
+            "flight_ms": float("nan"),
+            "role": "text",
+        },
+        {"kind": "backspace", "char": None, "iki_ms": None, "motor_iki_ms": "bad"},
+    ]
+    bad_records = [
+        {"keystrokes": None},
+        {"keystrokes": "not-a-list"},
+        {"keystrokes": malformed_events},
+        {"keystrokes": malformed_events, "statistics": {"wpm_active": "bad", "mean_dwell_ms": None}},
+        None,
+        "not-a-dict",
+    ]
+    for rec in bad_records:
+        forensic = benchmark.measure_forensic_realism(rec)
+        assert json.dumps(forensic, allow_nan=False)
+        _assert_all_numbers_finite(forensic)
+        flat = benchmark.measure_record_realism(rec)
+        assert json.dumps(flat, allow_nan=False)
+        _assert_all_numbers_finite(flat)
+
+    for bad_seq in (None, "bad", 42, malformed_events):
+        assert math.isfinite(benchmark.dfa_alpha(bad_seq))
+        assert math.isfinite(benchmark.flight_cliff_ratio_40ms(bad_seq))
+        assert math.isfinite(benchmark.same_hand_diff_finger_rollover_rate(bad_seq))
+        assert math.isfinite(benchmark.verbatim_revision_rate(bad_seq))
+        hier = benchmark.measure_pause_hierarchy(bad_seq)
+        _assert_all_numbers_finite(hier)
+        cv, sk = benchmark.measure_p_burst_shape(bad_seq)
+        assert math.isfinite(cv) and math.isfinite(sk)
+        assert math.isfinite(benchmark.split_half_key_dwell_r(bad_seq))
+        assert math.isfinite(benchmark.post_error_slowing_ms(bad_seq))
+        assert math.isfinite(benchmark.lexical_onset_contrast_ms(bad_seq))
+        assert isinstance(benchmark.autorepeat_delay_valid(bad_seq), bool)
+        sc, sl = benchmark.measure_shift_kinematics(bad_seq)
+        assert math.isfinite(sc) and math.isfinite(sl)
+
+
+def test_pause_hierarchy_backward_scan_matches_reference_and_scales_linearly():
+    import time
+
+    sample_text = (
+        "Dr. Smith wrote carefully, pausing at clauses; then finished. "
+        "Another word  follows.\n\nNext paragraph starts here. "
+    )
+    events: list[dict] = []
+    for idx, ch in enumerate(sample_text):
+        events.append({
+            "kind": "key",
+            "char": ch,
+            "role": "text",
+            "iki_ms": 120.0 + (idx % 7) * 40.0,
+            "motor_iki_ms": 120.0,
+        })
+    samples = benchmark._collect_pause_hierarchy_samples(events)
+    # "Dr." is an abbreviation -> between_word, not sentence.
+    assert len(samples["sentence"]) == 1
+    assert len(samples["clause"]) == 2
+    assert len(samples["paragraph"]) == 1
+    assert len(samples["between_word"]) >= 8
+
+    # Linear-time scaling check on ~25k events (must finish well under 0.5 s).
+    big_events = events * 220
+    t0 = time.perf_counter()
+    res = benchmark.measure_pause_hierarchy(big_events)
+    elapsed_s = time.perf_counter() - t0
+    assert elapsed_s < 0.5, f"pause hierarchy took {elapsed_s:.3f}s (expected O(N))"
+    assert res["medians_ms"]["paragraph"] > 0.0
+
+
+def test_collect_achieved_does_not_duplicate_forensic_passes(monkeypatch):
+    pause_calls = 0
+    shift_calls = 0
+    orig_pause = benchmark._collect_pause_hierarchy_samples
+    orig_shift = benchmark._collect_shift_samples
+
+    def count_pause(events):
+        nonlocal pause_calls
+        pause_calls += 1
+        return orig_pause(events)
+
+    def count_shift(record):
+        nonlocal shift_calls
+        shift_calls += 1
+        return orig_shift(record)
+
+    monkeypatch.setattr(benchmark, "_collect_pause_hierarchy_samples", count_pause)
+    monkeypatch.setattr(benchmark, "_collect_shift_samples", count_shift)
+
+    seeds = 2
+    data = benchmark.collect_achieved(seeds, f"{benchmark.PROSE}\n\n{benchmark.PROSE}")
+    expected_calls = seeds * len(te.PROFILE_NAMES)
+    assert pause_calls == expected_calls
+    assert shift_calls == expected_calls
+    assert "paragraph_pause_over_2s_ok" in data["diagnostics"]
+
