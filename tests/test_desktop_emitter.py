@@ -146,8 +146,8 @@ def test_shift_wraps_the_press_only_and_does_not_bleed_into_rollover(fake_pynput
     [
         ("The Quick Brown Fox jumps over the lazy dog.", 3),
         # Seeds picked to exercise shifted-key rollover after timing calibration.
-        ("He laughed. She cried. Then They left.", 0),
-        ("A Big Cat sat There. Wow!", 3),
+        ("He laughed. She cried. Then They left.", 1),
+        ("A Big Cat sat There. Wow!", 2),
     ],
 )
 def test_real_records_reproduce_their_target_text(fake_pynput, text, seed):
