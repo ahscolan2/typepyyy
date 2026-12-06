@@ -47,8 +47,11 @@ by AST-parsing `__version__` from
 [src/typepyyy/__init__.py](../src/typepyyy/__init__.py) and converting it into
 a Win32 4-tuple (`FixedFileInfo`) and dotted 4-part `FileVersion` /
 `ProductVersion` strings (`VSVersionInfo`). Updating `__version__` in
-`__init__.py` (and `pyproject.toml`) automatically keeps the EXE version
-metadata in sync without editing `Typepyyy.spec`.
+`src/typepyyy/__init__.py`, `pyproject.toml`, and the `assemblyIdentity`
+`version` attribute in [Typepyyy.manifest](../Typepyyy.manifest) (e.g.,
+`2.3.0.0`) keeps all version metadata in sync without editing `Typepyyy.spec`
+(both `Typepyyy.spec` and `build_exe.py` verify that `Typepyyy.manifest`
+matches `<version>.0`).
 
 `build_exe.py` records Git provenance (`source_commit`, `source_modified`) in
 `build-info.json` using a `git` executable resolved strictly outside the
@@ -78,7 +81,9 @@ Get-Content .\Typepyyy.exe.sha256
 
 The executable runs without an existing Python environment via
 [src/typepyyy/launcher.py](../src/typepyyy/launcher.py). User data is stored
-under `%LOCALAPPDATA%\Typepyyy` (or an absolute path set in `TYPEPYYY_DATA_DIR`):
+under `%LOCALAPPDATA%\Typepyyy` (or `%TYPEPYYY_DATA_DIR%\Typepyyy` when
+`TYPEPYYY_DATA_DIR` is set to an absolute base directory; relative paths in
+`TYPEPYYY_DATA_DIR` are rejected):
 
 - `logs/` — Rotated standard output (`typepyyy-stdout.log`), error streams (`typepyyy-stderr.log`), timestamped crash logs (`crash.log`), and default `--self-test` reports (`self-test-result.json`).
 - `output/` — Default destination for generated datasets and records.
@@ -112,7 +117,7 @@ displays a native error dialog on fatal startup failures. Log writes enforce:
 - **5-Profile Self-Test**: Run `Typepyyy.exe --self-test report.json` (or omit the path to write `%LOCALAPPDATA%\Typepyyy\logs\self-test-result.json`) to verify:
   1. Runtime imports (`numpy`, `wcwidth`, `tkinter`, `pynput.keyboard`, `playwright.sync_api`).
   2. Playwright Node driver round trip without launching a browser or making network requests.
-  3. Offline generation and exact keystroke reconstruction across all **5 typing profiles** (`novice`, `slow`, `average`, `fast`, `expert`).
+  3. Offline generation and exact keystroke reconstruction across all **5 typing profiles** (`novice`, `slow`, `average`, `fast`, `expert`) plus `typo_model="rich"`, as well as `replay.render()`, `diagnostics.format_realism_report()`, and `emit_common.iter_execution_timeline()`.
   4. Tkinter initialization and parameter/emit validation across all **9 built-in GUI setups**.
 
 For more details on replay features and development workflows, see the

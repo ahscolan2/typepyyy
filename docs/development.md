@@ -38,16 +38,19 @@ Useful benchmark options:
 ## Continuous integration
 
 CI runs tests on Windows (Python 3.10–3.14), macOS (Python 3.12), and Linux
-(Python 3.12). It installs the built wheel before running `pytest`, verifies
-`sdist`/`wheel` packaging and optional extras resolution (`docs,desktop`),
-smoke-tests the `typepyyy` entry point and benchmark, runs Ruff
+(Python 3.12, under `xvfb-run` when available). It installs the built wheel
+before running `pytest`, verifies installing from the built `.tar.gz` sdist and
+optional extras resolution (`docs,desktop`), smoke-tests the `typepyyy` entry
+point and `python -m typepyyy.benchmark`, runs Ruff
 (`E4, E7, E9, F, B, S, RUF`), and compiles + self-tests `Typepyyy.exe` on
 `windows-latest`.
 
 The frozen `--self-test` verifies dependency imports, the Playwright Node
 driver round trip (offline, no browser launch), exact keystroke reconstruction
 across all **5 typing profiles** (`novice`, `slow`, `average`, `fast`,
-`expert`), and all **9 built-in GUI setups**.
+`expert`) plus `typo_model="rich"`, offline `replay.render()`,
+`diagnostics.format_realism_report()`, `emit_common.iter_execution_timeline()`,
+and all **9 built-in GUI setups**.
 
 Automated green tests confirm timing logic, protocol contracts, and validation,
 but do not prove live-editor correctness in Google Docs or Word. Local
@@ -100,10 +103,13 @@ correctness, and saved-document correctness.
 
 ## Packaging and version hygiene
 
-- Bump package version in both `src/typepyyy/__init__.py` and `pyproject.toml`.
-  `Typepyyy.spec` parses `__version__` from `src/typepyyy/__init__.py` via
-  Python's `ast` module automatically to populate the Win32 `VSVersionInfo`
-  resource, so the spec file never needs manual version edits.
+- Bump package version in `src/typepyyy/__init__.py`, `pyproject.toml`, and
+  the `assemblyIdentity` `version` attribute in `Typepyyy.manifest` (4-part
+  Win32 format, e.g. `2.3.0.0`). `Typepyyy.spec` parses `__version__` from
+  `src/typepyyy/__init__.py` via Python's `ast` module automatically to
+  populate the Win32 `VSVersionInfo` resource and asserts that
+  `Typepyyy.manifest` matches, so the spec file never needs manual version
+  edits.
 - Keep generated records in `datasets/` and browser login profiles out of
   commits.
 - If changing a schema, parameter, or emitter contract, update the relevant

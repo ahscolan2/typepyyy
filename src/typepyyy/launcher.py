@@ -35,7 +35,7 @@ _LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 def _ensure_owned_private_dir(path: Path, uid: int) -> bool:
     """Create or validate a non-symlink POSIX directory owned by `uid` with mode 0o700."""
     try:
-        if path.is_symlink():
+        if presets._is_link_or_junction(path):
             return False
         try:
             os.mkdir(path, 0o700)
@@ -67,36 +67,36 @@ def _ensure_owned_private_dir(path: Path, uid: int) -> bool:
 
 
 def _rotate_log(log_path: Path) -> None:
-    """Rotate `log_path` to `<name>.1`, refusing symlinks on source or backup."""
-    if log_path.is_symlink():
+    """Rotate `log_path` to `<name>.1`, refusing symlinks/junctions on source or backup."""
+    if presets._is_link_or_junction(log_path):
         raise OSError(f"Refusing to rotate symlink log file: {log_path}")
     backup = log_path.with_name(log_path.name + ".1")
-    if backup.is_symlink():
+    if presets._is_link_or_junction(backup):
         raise OSError(f"Refusing to rotate log onto symlink backup: {backup}")
     os.replace(log_path, backup)
 
 
 def _ensure_private_parent_dir(parent: Path) -> None:
-    """Create missing parent dirs without traversing symlinks and tighten POSIX mode."""
-    if parent.is_symlink():
-        raise OSError(f"Refusing symlink log directory: {parent}")
+    """Create missing parent dirs without traversing symlinks/junctions and tighten POSIX mode."""
+    if presets._is_link_or_junction(parent):
+        raise OSError(f"Refusing symlink or junction log directory: {parent}")
 
     missing: list[Path] = []
     cursor = parent
     while not cursor.exists():
-        if cursor.is_symlink():
-            raise OSError(f"Refusing symlink ancestor directory: {cursor}")
+        if presets._is_link_or_junction(cursor):
+            raise OSError(f"Refusing symlink or junction ancestor directory: {cursor}")
         missing.append(cursor)
         if cursor.parent == cursor:
             break
         cursor = cursor.parent
 
-    if cursor.is_symlink():
-        raise OSError(f"Refusing symlink ancestor directory: {cursor}")
+    if presets._is_link_or_junction(cursor):
+        raise OSError(f"Refusing symlink or junction ancestor directory: {cursor}")
     if not cursor.is_dir():
         raise OSError(f"Refusing non-directory ancestor: {cursor}")
 
-    # Reject symlinked non-root ancestor directories (e.g. link_dir/existing_sub)
+    # Reject symlinked/junctioned non-root ancestor directories (e.g. link_dir/existing_sub)
     # while still allowing OS top-level symlinks such as /var -> private/var on macOS.
     root_anchor = Path(cursor.anchor) if cursor.anchor else None
     for ancestor in cursor.parents:
@@ -104,8 +104,8 @@ def _ensure_private_parent_dir(parent: Path) -> None:
             continue
         if root_anchor is not None and ancestor.parent == root_anchor:
             continue
-        if ancestor.is_symlink():
-            raise OSError(f"Refusing symlink ancestor directory: {ancestor}")
+        if presets._is_link_or_junction(ancestor):
+            raise OSError(f"Refusing symlink or junction ancestor directory: {ancestor}")
 
     if os.name == "posix":
         uid = os.getuid()
@@ -123,29 +123,41 @@ def _ensure_private_parent_dir(parent: Path) -> None:
                     st_fd = os.fstat(fd)
                     if not stat.S_ISDIR(st_fd.st_mode):
                         raise OSError(f"Refusing non-directory log path: {parent}")
+                    if st_fd.st_uid != uid:
+                        raise OSError(
+                            f"Refusing log directory not owned by current user: {parent}"
+                        )
                     with contextlib.suppress(OSError):
                         os.fchmod(fd, 0o700)
                 finally:
                     os.close(fd)
             else:
+                st_dir = os.lstat(parent)
+                if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+                    raise OSError(f"Refusing non-directory or symlink log path: {parent}")
+                if st_dir.st_uid != uid:
+                    raise OSError(
+                        f"Refusing log directory not owned by current user: {parent}"
+                    )
                 with contextlib.suppress(OSError):
                     os.chmod(parent, 0o700)
     else:
         for part in reversed(missing):
             part.mkdir(exist_ok=True)
-            if part.is_symlink() or not part.is_dir():
-                raise OSError(f"Refusing symlink log directory: {part}")
+            if presets._is_link_or_junction(part) or not part.is_dir():
+                raise OSError(f"Refusing symlink or junction log directory: {part}")
 
 
-def _open_private_append(log_path: Path):
+def _open_private_append(log_path: Path, *, rotate: bool = True):
     """Open `log_path` for UTF-8 append, creating with 0o600 on POSIX.
 
-    Rejects symlinks on the log path, its parent/ancestor directories, and its
-    rotation backup, and passes ``O_NOFOLLOW`` on POSIX.
+    Rejects symlinks and Windows NTFS junctions on the log path, its
+    parent/ancestor directories, and its rotation backup, and passes
+    ``O_NOFOLLOW`` with UID ownership checks on POSIX.
     """
     _ensure_private_parent_dir(log_path.parent)
 
-    if log_path.is_symlink():
+    if presets._is_link_or_junction(log_path):
         raise OSError(f"Refusing to open symlink log file: {log_path}")
 
     try:
@@ -154,14 +166,20 @@ def _open_private_append(log_path: Path):
         st = None
 
     if st is not None:
-        if stat.S_ISLNK(st.st_mode):
+        if stat.S_ISLNK(st.st_mode) or presets._is_link_or_junction(log_path):
             raise OSError(f"Refusing to open symlink log file: {log_path}")
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"Refusing to open non-regular log path: {log_path}")
-        if st.st_size >= MAX_LOG_BYTES:
-            _rotate_log(log_path)
+        if rotate and st.st_size >= MAX_LOG_BYTES:
+            try:
+                _rotate_log(log_path)
+            except PermissionError:
+                # On Windows another instance may hold the log file open;
+                # fall back to appending instead of failing log initialization.
+                pass
 
     if os.name == "posix":
+        uid = os.getuid()
         flags = (
             os.O_WRONLY
             | os.O_CREAT
@@ -173,15 +191,26 @@ def _open_private_append(log_path: Path):
             st_fd = os.fstat(fd)
             if not stat.S_ISREG(st_fd.st_mode):
                 raise OSError(f"Refusing non-regular log descriptor: {log_path}")
+            if st_fd.st_uid != uid:
+                raise OSError(
+                    f"Refusing log file not owned by current user: {log_path}"
+                )
             if hasattr(os, "fchmod"):
                 with contextlib.suppress(OSError):
                     os.fchmod(fd, 0o600)
         except BaseException:
             os.close(fd)
             raise
-        return os.fdopen(fd, mode="a", encoding="utf-8", errors="replace")
+        handle = None
+        try:
+            handle = os.fdopen(fd, mode="a", encoding="utf-8", errors="replace")
+            return handle
+        except BaseException:
+            if handle is None:
+                os.close(fd)
+            raise
 
-    if log_path.is_symlink():
+    if presets._is_link_or_junction(log_path):
         raise OSError(f"Refusing to open symlink log file: {log_path}")
     return open(log_path, mode="a", encoding="utf-8", errors="replace")
 
@@ -221,6 +250,25 @@ class SafeStream(io.TextIOBase):
             self._file = None
         try:
             _rotate_log(self._log_path)
+        except PermissionError:
+            # On Windows another running instance may keep the log file locked;
+            # reopen in append mode instead of abandoning logging permanently.
+            try:
+                self._file = _open_private_append(self._log_path, rotate=False)
+                self._bytes_written = 0
+            except OSError:
+                self._file = None
+                self._bytes_written = 0
+            return
+        except FileNotFoundError:
+            # Another concurrent instance already rotated the log file; proceed
+            # to open a fresh log file in append mode below.
+            pass
+        except OSError:
+            self._file = None
+            self._bytes_written = 0
+            return
+        try:
             self._file = _open_private_append(self._log_path)
             self._bytes_written = self._current_file_size()
         except OSError:
@@ -300,8 +348,8 @@ def _resolve_log_dir() -> Optional[Path]:
     """Return a writable logs directory without crashing on read-only storage."""
     try:
         app_dir = presets.get_app_data_dir(create=False)
-        if app_dir.is_symlink():
-            raise OSError(f"Refusing symlink application data directory: {app_dir}")
+        if presets._is_link_or_junction(app_dir):
+            raise OSError(f"Refusing symlink or junction application data directory: {app_dir}")
         if not app_dir.parent.exists():
             app_dir.parent.mkdir(parents=True, exist_ok=True)
         if os.name == "posix":
@@ -309,22 +357,22 @@ def _resolve_log_dir() -> Optional[Path]:
             if not _ensure_owned_private_dir(app_dir, uid):
                 raise OSError(f"Unsafe application data directory: {app_dir}")
             log_dir = app_dir / "logs"
-            if log_dir.is_symlink():
-                raise OSError(f"Refusing symlink log directory: {log_dir}")
+            if presets._is_link_or_junction(log_dir):
+                raise OSError(f"Refusing symlink or junction log directory: {log_dir}")
             if not _ensure_owned_private_dir(log_dir, uid):
                 raise OSError(f"Unsafe log directory: {log_dir}")
         else:
             app_dir.mkdir(parents=True, exist_ok=True)
-            if app_dir.is_symlink() or not app_dir.is_dir():
-                raise OSError(f"Refusing symlink application data directory: {app_dir}")
+            if presets._is_link_or_junction(app_dir) or not app_dir.is_dir():
+                raise OSError(f"Refusing symlink or junction application data directory: {app_dir}")
             log_dir = app_dir / "logs"
-            if log_dir.is_symlink():
-                raise OSError(f"Refusing symlink log directory: {log_dir}")
+            if presets._is_link_or_junction(log_dir):
+                raise OSError(f"Refusing symlink or junction log directory: {log_dir}")
             log_dir.mkdir(parents=True, exist_ok=True)
-            if log_dir.is_symlink() or not log_dir.is_dir():
-                raise OSError(f"Refusing symlink log directory: {log_dir}")
+            if presets._is_link_or_junction(log_dir) or not log_dir.is_dir():
+                raise OSError(f"Refusing symlink or junction log directory: {log_dir}")
         return log_dir
-    except OSError:
+    except (OSError, ValueError):
         pass
 
     if os.name == "posix":
@@ -344,9 +392,7 @@ def _resolve_log_dir() -> Optional[Path]:
             return None
 
     try:
-        fallback = Path(tempfile.gettempdir()) / "Typepyyy" / "logs"
-        fallback.mkdir(parents=True, exist_ok=True)
-        return fallback
+        return Path(tempfile.mkdtemp(prefix="typepyyy-logs-"))
     except OSError:
         return None
 
@@ -444,6 +490,8 @@ def sanitize_frozen_environment() -> Optional[Path]:
         sys.stdin = io.StringIO("")
 
     def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is SystemExit:
+            return
         _write_crash_log(
             log_dir, (args.exc_type, args.exc_value, args.exc_traceback)
         )
@@ -575,6 +623,36 @@ def run_self_test(output_path: Path) -> int:
             success = False
             errors.append("Generation check found no typing profiles to verify")
 
+        # Also exercise the rich cognitive/motor error model.
+        rich_evidence: dict[str, Any] = {}
+        try:
+            rich_record = main_mod.generate_full_output(
+                sample_text, profile="average", seed=42, typo_model="rich"
+            )
+            rich_keystrokes = rich_record.get("keystrokes", [])
+            rich_reconstructed = _reconstruct_text(rich_keystrokes)
+            rich_matches = rich_reconstructed == sample_text
+            rich_evidence = {
+                "keystroke_count": len(rich_keystrokes),
+                "reconstructed_text_matches": rich_matches,
+                "error_kinds": rich_record.get("error_kinds", {}),
+            }
+            if not rich_matches:
+                all_profiles_match = False
+                success = False
+                errors.append(
+                    "Keystroke reconstruction mismatch for typo_model='rich': "
+                    f"produced {len(rich_reconstructed)} chars, expected {len(sample_text)}"
+                )
+        except Exception as exc:
+            all_profiles_match = False
+            success = False
+            rich_evidence = {
+                "error": str(exc),
+                "reconstructed_text_matches": False,
+            }
+            errors.append(f"Generation check failed for typo_model='rich': {exc}")
+
         evidence["generation"] = {
             "sample_text": sample_text,
             "keystroke_count": (
@@ -589,7 +667,68 @@ def run_self_test(output_path: Path) -> int:
                 else {}
             ),
             "profiles": profiles_evidence,
+            "rich_model": rich_evidence,
         }
+
+        # Verify offline replay rendering, realism diagnostics, and Shift execution timeline.
+        subsystems: dict[str, Any] = {}
+        if default_record is not None:
+            try:
+                from typepyyy import replay
+
+                rendered_replay = replay.render(default_record)
+                if not isinstance(rendered_replay, str) or not rendered_replay.strip():
+                    raise RuntimeError("replay.render() returned empty output")
+                subsystems["replay"] = {
+                    "ok": True,
+                    "length": len(rendered_replay),
+                }
+            except Exception as exc:
+                success = False
+                subsystems["replay"] = {"ok": False, "error": str(exc)}
+                errors.append(f"Replay render check failed: {exc}")
+
+            try:
+                from typepyyy import diagnostics
+
+                report = diagnostics.format_realism_report(default_record)
+                if not isinstance(report, str) or "Profile:" not in report:
+                    raise RuntimeError(
+                        "diagnostics.format_realism_report() returned invalid output"
+                    )
+                subsystems["diagnostics"] = {
+                    "ok": True,
+                    "length": len(report),
+                }
+            except Exception as exc:
+                success = False
+                subsystems["diagnostics"] = {"ok": False, "error": str(exc)}
+                errors.append(f"Diagnostics report check failed: {exc}")
+
+            try:
+                from typepyyy import emit_common
+
+                exec_events = list(emit_common.iter_execution_timeline(default_record))
+                if not exec_events:
+                    raise RuntimeError(
+                        "emit_common.iter_execution_timeline() produced no events"
+                    )
+                prev_t = -1.0
+                for offset_s, _kind, _payload in exec_events:
+                    if offset_s < prev_t:
+                        raise RuntimeError(
+                            f"Execution timeline went backwards: {offset_s} < {prev_t}"
+                        )
+                    prev_t = offset_s
+                subsystems["execution_timeline"] = {
+                    "ok": True,
+                    "event_count": len(exec_events),
+                }
+            except Exception as exc:
+                success = False
+                subsystems["execution_timeline"] = {"ok": False, "error": str(exc)}
+                errors.append(f"Execution timeline check failed: {exc}")
+        evidence["subsystems"] = subsystems
     except Exception as exc:
         success = False
         evidence["generation"] = {
@@ -691,6 +830,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             if log_dir is not None:
                 base = log_dir
+                used_fallback = False
             else:
                 try:
                     base = Path(tempfile.mkdtemp(prefix="typepyyy-selftest-"))
@@ -702,7 +842,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                         file=sys.stderr,
                     )
                     return 1
+                used_fallback = True
             output_json = base / "self-test-result.json"
+            if used_fallback and sys.stdout is not None:
+                print(f"Self-test report: {output_json}")
         return run_self_test(output_json)
 
     try:

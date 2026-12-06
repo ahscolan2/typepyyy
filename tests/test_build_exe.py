@@ -1,6 +1,7 @@
 """Tests for build_exe.py packaging checks, provenance, and metadata."""
 
 import importlib.machinery
+import importlib.metadata
 import importlib.util
 import json
 from pathlib import Path
@@ -210,13 +211,32 @@ def _read_pyproject_version() -> str:
     return tomllib.loads(raw)["project"]["version"]
 
 
-def _load_spec_module_for_win32(monkeypatch):
+def _load_spec_module_for_win32(
+    monkeypatch,
+    *,
+    spec_root: Path = REPO_ROOT,
+    copy_metadata_fn=None,
+    observed: dict | None = None,
+):
     """Load Typepyyy.spec with stubbed PyInstaller objects as if building on win32."""
+    monkeypatch.setattr(sys, "path", list(sys.path))
     pyinstaller_pkg = types.ModuleType("PyInstaller")
     utils_pkg = types.ModuleType("PyInstaller.utils")
     hooks_mod = types.ModuleType("PyInstaller.utils.hooks")
     hooks_mod.collect_data_files = lambda *_args, **_kwargs: []
-    hooks_mod.collect_submodules = lambda name: [name]
+
+    def fake_collect_submodules(name):
+        if observed is not None and name == "typepyyy":
+            observed["sys_path_0_on_typepyyy"] = sys.path[0]
+        return [name]
+
+    def default_copy_metadata(dist_name):
+        if observed is not None:
+            observed.setdefault("copy_metadata_calls", []).append(dist_name)
+        return [(f"/fake/{dist_name}.dist-info", f"{dist_name}.dist-info")]
+
+    hooks_mod.collect_submodules = fake_collect_submodules
+    hooks_mod.copy_metadata = copy_metadata_fn or default_copy_metadata
 
     win32_pkg = types.ModuleType("PyInstaller.utils.win32")
     versioninfo_mod = types.ModuleType("PyInstaller.utils.win32.versioninfo")
@@ -244,10 +264,14 @@ def _load_spec_module_for_win32(monkeypatch):
     )
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
-    module.SPECPATH = str(REPO_ROOT)
-    module.Analysis = lambda *args, **kwargs: types.SimpleNamespace(
-        pure=[], scripts=[], binaries=[], datas=[]
-    )
+    module.SPECPATH = str(spec_root)
+
+    def fake_analysis(*args, **kwargs):
+        if observed is not None:
+            observed["analysis_datas"] = list(kwargs.get("datas", []))
+        return types.SimpleNamespace(pure=[], scripts=[], binaries=[], datas=[])
+
+    module.Analysis = fake_analysis
     module.PYZ = lambda *args, **kwargs: types.SimpleNamespace()
     module.EXE = lambda *args, **kwargs: types.SimpleNamespace(**kwargs)
     module.COLLECT = lambda *args, **kwargs: types.SimpleNamespace(**kwargs)
@@ -341,3 +365,159 @@ def test_github_workflows_harden_runner_os_retention_and_checksum_before_attest(
     checksum_pos = release_text.index("Get-FileHash")
     attest_pos = release_text.index("attest-build-provenance")
     assert checksum_pos < attest_pos
+
+    # Neither workflow may use Start-Process -ArgumentList "--self-test", $report
+    # (which space-splits paths containing whitespace).
+    for workflow in (ci_text, release_text):
+        assert 'Start-Process -FilePath $exe -ArgumentList "--self-test", $report' not in workflow
+        assert "ProcessStartInfo" in workflow
+
+    # CI checks sdist install (verifying import resolves under target dir), Linux xvfb-run,
+    # and installed benchmark module.
+    assert "dist/*.tar.gz" in ci_text
+    assert "is_relative_to" in ci_text
+    assert "xvfb-run" in ci_text
+    assert "python -m typepyyy.benchmark" in ci_text
+    assert "python benchmark.py" not in ci_text
+
+    # Release workflow splits build-and-test (read-only) from release (write/attest),
+    # and passes GH_REPO so `gh release` works without actions/checkout.
+    assert "build-and-test:" in release_text
+    assert "needs: build-and-test" in release_text
+    assert "ruff check" in release_text
+    assert "python -m pytest" in release_text
+    assert "actions/download-artifact@" in release_text
+    assert "Typepyyy.manifest" in release_text
+    assert "GH_REPO: ${{ github.repository }}" in release_text
+
+
+def test_spec_prepends_src_root_bundles_pynput_metadata_and_checks_manifest(
+    monkeypatch, tmp_path
+):
+    observed: dict = {}
+    spec_mod = _load_spec_module_for_win32(monkeypatch, observed=observed)
+    expected_src = str((REPO_ROOT / "src").resolve())
+    assert observed["sys_path_0_on_typepyyy"] == expected_src
+    assert observed["copy_metadata_calls"] == ["pynput"]
+    assert any("pynput.dist-info" in dest for _src, dest in observed["analysis_datas"])
+    assert spec_mod.package_version == PACKAGE_VERSION
+
+    # Graceful fallback if pynput metadata isn't installed during minimal spec check.
+    def missing_pynput(name):
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    observed_fallback: dict = {}
+    _load_spec_module_for_win32(
+        monkeypatch,
+        copy_metadata_fn=missing_pynput,
+        observed=observed_fallback,
+    )
+    assert all("pynput.dist-info" not in dest for _src, dest in observed_fallback["analysis_datas"])
+
+    # Mismatched Typepyyy.manifest version must fail spec evaluation loudly.
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "src" / "typepyyy").mkdir(parents=True)
+    (fake_repo / "src" / "typepyyy" / "__init__.py").write_text(
+        '__version__ = "2.3.0"\n', encoding="utf-8"
+    )
+    (fake_repo / "Typepyyy.manifest").write_text(
+        '<assembly><assemblyIdentity version="1.0.0.0" name="Typepyyy"/></assembly>',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="Typepyyy.manifest"):
+        _load_spec_module_for_win32(monkeypatch, spec_root=fake_repo)
+
+
+def test_check_prerequisites_verifies_typepyyy_and_manifest_version_sync(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(build_exe.sys, "platform", "win32")
+    monkeypatch.setattr(build_exe.importlib.util, "find_spec", lambda _name: object())
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "src" / "typepyyy").mkdir(parents=True)
+    (fake_repo / "src" / "typepyyy" / "__init__.py").write_text(
+        '__version__ = "2.3.0"\n', encoding="utf-8"
+    )
+    (fake_repo / "Typepyyy.manifest").write_text(
+        '<assembly><assemblyIdentity version="2.3.0.0" name="Typepyyy"/></assembly>',
+        encoding="utf-8",
+    )
+
+    def import_matching(name):
+        if name == "typepyyy":
+            return types.SimpleNamespace(__version__="2.3.0")
+        return object()
+
+    monkeypatch.setattr(build_exe.importlib, "import_module", import_matching)
+    assert build_exe.check_prerequisites(repo_root=fake_repo) is True
+
+    # Stale installed typepyyy version must fail check_prerequisites.
+    def import_stale(name):
+        if name == "typepyyy":
+            return types.SimpleNamespace(__version__="2.2.0")
+        return object()
+
+    monkeypatch.setattr(build_exe.importlib, "import_module", import_stale)
+    assert build_exe.check_prerequisites(repo_root=fake_repo) is False
+    assert "2.2.0" in capsys.readouterr().err
+
+    # Mismatched Typepyyy.manifest version must fail check_prerequisites.
+    monkeypatch.setattr(build_exe.importlib, "import_module", import_matching)
+    (fake_repo / "Typepyyy.manifest").write_text(
+        '<assembly><assemblyIdentity version="2.2.0.0" name="Typepyyy"/></assembly>',
+        encoding="utf-8",
+    )
+    assert build_exe.check_prerequisites(repo_root=fake_repo) is False
+    assert "Typepyyy.manifest" in capsys.readouterr().err
+
+
+def test_build_exe_resolves_relative_paths_against_cwd_and_supports_custom_spec(
+    monkeypatch, tmp_path, capsys
+):
+    work = tmp_path / "caller_cwd"
+    work.mkdir()
+    custom_spec = work / "custom.spec"
+    custom_spec.write_text('exe = EXE(pyz, name="Typepyyy")\n', encoding="utf-8")
+
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(build_exe, "check_prerequisites", lambda: True)
+    monkeypatch.setattr(build_exe, "_git_provenance", lambda _root: ("abc123", False))
+
+    seen = {}
+
+    def fake_run(cmd, check=False, env=None, cwd=None):
+        seen["cmd"] = cmd
+        dist_out = Path(cmd[cmd.index("--distpath") + 1])
+        dist_out.mkdir(parents=True, exist_ok=True)
+        (dist_out / "Typepyyy.exe").write_bytes(b"MZ-custom")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(build_exe.subprocess, "run", fake_run)
+
+    rc = build_exe.main(
+        ["--spec", "custom.spec", "--dist-dir", "out_dist", "--work-dir", "out_work"]
+    )
+    assert rc == 0
+    assert seen["cmd"][3] == str(custom_spec.resolve())
+    assert seen["cmd"][seen["cmd"].index("--distpath") + 1] == str((work / "out_dist").resolve())
+    assert seen["cmd"][seen["cmd"].index("--workpath") + 1] == str((work / "out_work").resolve())
+    assert (work / "out_dist" / "Typepyyy.exe.sha256").exists()
+
+    stdout = capsys.readouterr().out
+    assert "typepyyy.launcher.main()" in stdout
+    assert "typepyyy.gui.main()" not in stdout
+
+
+def test_dependency_specs_aligned_across_pyproject_requirements_and_ci():
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
+    req_dev_text = (REPO_ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    for text in (pyproject_text, req_dev_text, ci_text):
+        assert "ruff>=0.6,<1" in text
+    assert "playwright>=1.62,<2" in pyproject_text
+    assert "playwright>=1.40" not in pyproject_text
+    assert "playwright>=1.62,<2" in req_text
+    assert "playwright>=1.40" not in req_text

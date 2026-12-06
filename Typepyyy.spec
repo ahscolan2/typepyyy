@@ -4,11 +4,16 @@
 # Licensed under the MIT License. See LICENSE and THIRD_PARTY_LICENSES.txt.
 
 import ast
+import importlib.metadata
 import os
 import re
 import sys
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_submodules,
+    copy_metadata,
+)
 
 
 def _parse_package_version(init_path):
@@ -49,12 +54,44 @@ def _version_to_win32(version_str):
     return parts, ".".join(str(part) for part in parts)
 
 
+def _parse_manifest_version(manifest_path):
+    """Extract `assemblyIdentity` version attribute from `Typepyyy.manifest`."""
+    with open(manifest_path, encoding="utf-8") as handle:
+        manifest_text = handle.read()
+    match = re.search(
+        r'<assemblyIdentity\b[^>]*\bversion="([^"]+)"', manifest_text
+    )
+    if not match:
+        raise RuntimeError(
+            f"Could not locate assemblyIdentity version in {manifest_path}"
+        )
+    return match.group(1)
+
+
 repo_root = os.path.abspath(SPECPATH)
 src_root = os.path.join(repo_root, "src")
+if src_root in sys.path:
+    if sys.path[0] != src_root:
+        sys.path.remove(src_root)
+        sys.path.insert(0, src_root)
+else:
+    sys.path.insert(0, src_root)
+
 package_version = _parse_package_version(
     os.path.join(src_root, "typepyyy", "__init__.py")
 )
 version_tuple, version_dotted = _version_to_win32(package_version)
+
+manifest_path = os.path.join(repo_root, "Typepyyy.manifest")
+if not os.path.exists(manifest_path):
+    raise RuntimeError(f"Required Windows manifest not found: {manifest_path}")
+manifest_version = _parse_manifest_version(manifest_path)
+if manifest_version != version_dotted:
+    raise RuntimeError(
+        f"Typepyyy.manifest assemblyIdentity version {manifest_version!r} "
+        f"does not match package version {version_dotted!r} "
+        f"(derived from {package_version!r})"
+    )
 
 # Data files bundled inside the executable / distribution directory.
 datas = [
@@ -63,6 +100,14 @@ datas = [
     (os.path.join(repo_root, "README.md"), "."),
 ]
 binaries = []
+
+# Bundle pynput's wheel metadata (which contains LGPL-3.0 / GPL-3.0 license
+# notices referenced by THIRD_PARTY_LICENSES.txt). Fall back gracefully only
+# when evaluating the spec without pynput installed (e.g., non-Windows checks).
+try:
+    datas.extend(copy_metadata("pynput"))
+except (importlib.metadata.PackageNotFoundError, ImportError):
+    pass
 
 # Playwright driver support: separate native binaries (.exe/.dll/.pyd/.so) from
 # non-binary driver scripts/resources so PyInstaller processes binaries properly.
@@ -128,7 +173,6 @@ onedir_mode = (
     os.environ.get("TYPEPYYY_ONEDIR", "0").strip().lower() in ("1", "true", "yes")
 )
 
-manifest_path = os.path.join(repo_root, "Typepyyy.manifest")
 version_info = None
 if sys.platform == "win32":
     from PyInstaller.utils.win32.versioninfo import (

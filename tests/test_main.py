@@ -8,7 +8,9 @@ neither playwright nor pynput importable, and the --emit flags must be wired
 through to the emitter modules only when they are requested.
 """
 
+import io
 import json
+import math
 import os
 import subprocess
 import sys
@@ -157,7 +159,9 @@ def test_the_model_flags_are_accepted(capsys):
     ],
 )
 def test_an_out_of_range_model_flag_is_rejected(flag, value, capsys):
-    assert main.main(["--text", "Hello.", flag, value]) == 1
+    with pytest.raises(SystemExit) as excinfo:
+        main.main(["--text", "Hello.", flag, value])
+    assert excinfo.value.code == 2
     assert "error" in capsys.readouterr().err
 
 
@@ -178,8 +182,9 @@ def _block_emitter_dependencies(monkeypatch):
 
 def test_the_core_modules_import():
     import importlib
+    import importlib.util
 
-    for name in (
+    modules = [
         "typepyyy.main",
         "typepyyy.pipeline",
         "typepyyy.macro_scripter",
@@ -188,11 +193,13 @@ def test_the_core_modules_import():
         "typepyyy.replay",
         "typepyyy.diagnostics",
         "typepyyy.gui_state",
-        "typepyyy.gui",
         "typepyyy.launcher",
         "typepyyy.presets",
         "typepyyy.benchmark",
-    ):
+    ]
+    if importlib.util.find_spec("_tkinter") is not None:
+        modules.append("typepyyy.gui")
+    for name in modules:
         importlib.import_module(name)
 
 
@@ -346,14 +353,28 @@ def test_main_creates_missing_output_directories(tmp_path):
     assert out.exists()
 
 
-def test_main_returns_one_for_an_invalid_parameter(capsys):
-    assert main.main(["--text", "Hello.", "--typo-rate", "5"]) == 1
-    assert "typo_rate" in capsys.readouterr().err
+def test_main_rejects_invalid_parameter_at_parse_time(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        main.main(["--text", "Hello.", "--typo-rate", "5"])
+    assert excinfo.value.code == 2
+    assert "--typo-rate" in capsys.readouterr().err
 
 
-def test_main_returns_one_for_an_unreachable_autocorrelation(capsys):
-    assert main.main(["--text", "Hello.", "--target-autocorrelation", "0.95"]) == 1
-    assert "target_autocorrelation" in capsys.readouterr().err
+def test_main_rejects_unreachable_autocorrelation_at_parse_time(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        main.main(["--text", "Hello.", "--target-autocorrelation", "0.95"])
+    assert excinfo.value.code == 2
+    assert "--target-autocorrelation" in capsys.readouterr().err
+
+
+def test_main_returns_one_on_runtime_value_error(monkeypatch, capsys):
+    monkeypatch.setattr(
+        main,
+        "generate_full_output",
+        lambda **_k: (_ for _ in ()).throw(ValueError("synthetic runtime error")),
+    )
+    assert main.main(["--text", "Hello."]) == 1
+    assert "error: synthetic runtime error" in capsys.readouterr().err
 
 
 def test_main_returns_130_on_interrupt(monkeypatch):
@@ -465,12 +486,12 @@ def test_stdout_json_is_utf8_even_when_the_console_is_not():
 
 
 def test_stderr_only_failures_carry_no_traceback():
-    for args in (
-        ("--text", "@no-such-file-café-测试.txt"),
-        ("--text", "Hello.", "--typo-rate", "5"),
+    for args, expected_rc in (
+        (("--text", "@no-such-file-café-测试.txt"), 1),
+        (("--text", "Hello.", "--typo-rate", "5"), 2),
     ):
         result = _run_cli(*args)
-        assert result.returncode == 1
+        assert result.returncode == expected_rc
         assert result.stdout == b""
         assert b"error:" in result.stderr
         assert b"Traceback" not in result.stderr
@@ -766,3 +787,259 @@ def test_write_exclusive_posix_uses_owner_only_mode(tmp_path):
     main._write_exclusive_posix(target, "{}\n")
     mode = target.stat().st_mode & 0o777
     assert mode == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX fdopen leak guard")
+def test_write_exclusive_posix_closes_fd_if_fdopen_fails(tmp_path, monkeypatch):
+    target = tmp_path / "leak_check.json"
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def spy_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(main.os, "close", spy_close)
+    monkeypatch.setattr(
+        main.os,
+        "fdopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("fdopen failed")),
+    )
+    with pytest.raises(RuntimeError, match="fdopen failed"):
+        main._write_exclusive_posix(target, "{}\n")
+    assert len(closed_fds) == 1
+    assert not target.exists()
+
+
+def test_python_m_typepyyy_runs_cli():
+    src_root = str(Path(__file__).resolve().parent.parent / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{src_root}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else src_root
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "typepyyy", "--text", "Module run.", "--seed", "3"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    record = json.loads(result.stdout)
+    assert record["target_text"] == "Module run."
+
+
+def test_tty_stdout_uses_ensure_ascii_json(monkeypatch):
+    buf = io.StringIO()
+    buf.isatty = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr(sys, "stdout", buf)
+
+    assert main.main(["--text", "Café 日本語 \u202e", "--seed", "1"]) == 0
+    raw = buf.getvalue()
+    assert raw.isascii()
+    assert json.loads(raw)["target_text"] == "Café 日本語 \u202e"
+
+
+def test_negative_seed_is_rejected_at_parse_time():
+    with pytest.raises(SystemExit) as excinfo:
+        build_parser().parse_args(["--text", "Hello.", "--seed", "-1"])
+    assert excinfo.value.code == 2
+
+
+def test_output_directory_returns_exit_code_one(tmp_path, capsys):
+    assert main.main(["--text", "Hello.", "--output", str(tmp_path)]) == 1
+    assert "directory" in capsys.readouterr().err.lower()
+
+
+@pytest.mark.parametrize("bad_profile", ["", "   "])
+def test_empty_browser_profile_with_emit_docs_returns_exit_code_one(
+    bad_profile, monkeypatch, capsys
+):
+    monkeypatch.setitem(
+        sys.modules,
+        "typepyyy.docs_emitter",
+        types.SimpleNamespace(
+            emit_to_google_docs=lambda *_a, **_k: {},
+            normalize_doc_id=lambda v: v,
+        ),
+    )
+    rc = main.main([
+        "--text", "Hello.",
+        "--emit", "docs",
+        "--doc-id", "abc123",
+        "--browser-profile", bad_profile,
+    ])
+    assert rc == 1
+    assert "--browser-profile" in capsys.readouterr().err
+
+
+def test_stdout_none_fails_cleanly_without_output_flag_and_succeeds_with_output(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(sys, "stdout", None)
+
+    assert main.main(["--list-presets"]) == 1
+    assert "stdout" in capsys.readouterr().err
+
+    assert main.main(["--text", "Hello.", "--seed", "1"]) == 1
+    assert "--output" in capsys.readouterr().err
+
+    out = tmp_path / "windowed.json"
+    assert main.main(["--text", "Hello.", "--seed", "1", "--output", str(out)]) == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["target_text"] == "Hello."
+
+
+def test_stderr_handles_cp1252_and_unicode_encode_errors_without_traceback(monkeypatch):
+    # Subprocess with cp1252 stderr encoding and Unicode filename error.
+    result = _run_cli("--text", "@missing-日本語-😀.txt")
+    assert result.returncode == 1
+    assert b"error:" in result.stderr
+    assert b"Traceback" not in result.stderr
+
+    # Strict ASCII stderr stream without reconfigure() raising UnicodeEncodeError.
+    written: list[str] = []
+
+    class _StrictAsciiStream:
+        encoding = "ascii"
+
+        def write(self, text: str) -> int:
+            text.encode("ascii")
+            written.append(text)
+            return len(text)
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(sys, "stderr", _StrictAsciiStream())
+    assert main.main(["--text", "@missing-日本語-😀.txt"]) == 1
+    joined = "".join(written)
+    assert "error:" in joined
+    assert joined.isascii()
+
+
+def test_preset_applies_emit_speed_and_max_gap_and_explicit_cli_flags_override(
+    monkeypatch, capsys
+):
+    seen: list[dict] = []
+
+    def fake_desktop(record, **kwargs):
+        seen.append(dict(kwargs))
+        return {"dispatched": 0, "aborted": False, "duration_s": 0.0}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "typepyyy.desktop_emitter",
+        types.SimpleNamespace(emit_to_desktop=fake_desktop),
+    )
+
+    # 1. `confirmed` sets emit_speed=2.5, emit_max_gap_s=None.
+    assert main.main(["--text", "Hi.", "--preset", "confirmed", "--emit", "desktop"]) == 0
+    assert seen[-1] == {"speed": 2.5, "max_gap_s": None}
+
+    # 2. `breaks` sets emit_speed=1.25, emit_max_gap_s=25.0.
+    assert main.main(["--text", "Hi.", "--preset", "breaks", "--emit", "desktop"]) == 0
+    assert seen[-1] == {"speed": 1.25, "max_gap_s": 25.0}
+
+    # 3. Explicit CLI flags override preset values (including library defaults like 1.0!).
+    assert main.main([
+        "--text", "Hi.",
+        "--preset", "breaks",
+        "--emit", "desktop",
+        "--emit-speed", "1.0",
+        "--emit-max-gap-s", "5.0",
+    ]) == 0
+    assert seen[-1] == {"speed": 1.0, "max_gap_s": 5.0}
+
+    # 4. --stats reflects preset emit_speed even without --emit.
+    capsys.readouterr()
+    assert main.main(["--text", "Hi there.", "--preset", "confirmed", "--stats"]) == 0
+    assert "2.5x" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "flag, bad_value",
+    [
+        ("--typo-rate", "nan"),
+        ("--typo-rate", "inf"),
+        ("--typo-rate", "-0.1"),
+        ("--typo-rate", "1.1"),
+        ("--r-burst-probability", "nan"),
+        ("--r-burst-probability", "-0.5"),
+        ("--r-burst-probability", "1.5"),
+        ("--structural-revision-rate", "inf"),
+        ("--structural-revision-rate", "-1"),
+        ("--session-chars", "0"),
+        ("--session-chars", "-10"),
+        ("--target-autocorrelation", "nan"),
+        ("--target-autocorrelation", "-0.1"),
+        ("--target-autocorrelation", "0.9"),
+        ("--fatigue-rate", "inf"),
+        ("--fatigue-rate", "100"),
+        ("--warmup-strength", "nan"),
+        ("--warmup-strength", "1.0"),
+        ("--familiarity-boost", "-inf"),
+        ("--familiarity-boost", "1.0"),
+        ("--emit-speed", "1e-310"),
+        ("--emit-speed", "1e306"),
+        ("--emit-max-gap-s", "1e306"),
+        ("--editor-timeout-s", "0.5"),
+        ("--editor-timeout-s", "1e-310"),
+        ("--editor-timeout-s", "1e306"),
+    ],
+)
+def test_numeric_cli_options_reject_non_finite_and_out_of_bounds_at_parse_time(
+    flag, bad_value
+):
+    with pytest.raises(SystemExit) as excinfo:
+        build_parser().parse_args(["--text", "Hi.", flag, bad_value])
+    assert excinfo.value.code == 2
+
+
+def test_negative_zero_is_normalized_to_positive_zero_at_parse_time():
+    args = build_parser().parse_args([
+        "--text", "Hi.",
+        "--typo-rate", "-0.0",
+        "--r-burst-probability", "-0.0",
+        "--structural-revision-rate", "-0.0",
+        "--target-autocorrelation", "-0.0",
+        "--fatigue-rate", "-0.0",
+        "--warmup-strength", "-0.0",
+        "--familiarity-boost", "-0.0",
+        "--emit-max-gap-s", "-0.0",
+    ])
+    for attr in (
+        "typo_rate",
+        "r_burst_probability",
+        "structural_revision_rate",
+        "target_autocorrelation",
+        "fatigue_rate",
+        "warmup_strength",
+        "familiarity_boost",
+        "emit_max_gap_s",
+    ):
+        val = getattr(args, attr)
+        assert val == 0.0
+        assert math.copysign(1.0, val) > 0.0
+
+
+def test_typo_model_help_describes_all_eleven_rich_error_kinds():
+    help_text = build_parser().format_help()
+    for term in (
+        "neighbor",
+        "omission",
+        "insertion",
+        "exchange",
+        "stutter",
+        "hand_mirror",
+        "anticipation",
+        "perseveration",
+        "shift_miss",
+        "shift_sticky",
+        "lexical_slip",
+        "spillover",
+        "false starts",
+        "word-boundary revisions",
+    ):
+        assert term in help_text

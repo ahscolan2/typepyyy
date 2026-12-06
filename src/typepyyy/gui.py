@@ -7,6 +7,7 @@ touches widgets. Launch with ``typepyyy-gui`` or ``python gui.py``.
 
 import argparse
 import contextlib
+from datetime import datetime, timezone
 import gc
 import importlib.util  # noqa: F401 - re-exported for test monkeypatching
 from pathlib import Path
@@ -35,6 +36,7 @@ from typepyyy.gui_state import (
     FORMAT_EXTENSIONS as FORMAT_EXTENSIONS,
     GENERATOR_FIELDS as GENERATOR_FIELDS,
     LARGE_FILE_CONFIRM_CHARS as LARGE_FILE_CONFIRM_CHARS,
+    MAX_LOG_LINES as MAX_LOG_LINES,
     MAX_PREVIEW_CHARS as MAX_PREVIEW_CHARS,
     MONO as MONO,
     OUTPUT_FORMATS as OUTPUT_FORMATS,
@@ -58,12 +60,15 @@ from typepyyy.gui_state import (
     _typo_model_name as _typo_model_name,
     collect_emit_options as collect_emit_options,
     collect_parameters as collect_parameters,
+    compute_window_geometry as compute_window_geometry,
     default_emit_options as default_emit_options,
     default_mono_font as default_mono_font,
     emit_support as emit_support,
+    estimate_duration_for_gui as estimate_duration_for_gui,
     format_char_count_status,
     format_emit_hint,
     format_profile_hint,
+    record_matches_inputs as record_matches_inputs,
     render_output as render_output,
     safe_emit_timing_options,
 )
@@ -187,6 +192,9 @@ class Application(ttk.Frame):
         self._record: Optional[dict[str, Any]] = None
         self._busy = False
         self._closing = False
+        self._withdrawn = False
+        self._suppress_traces = False
+        self._recovering_from_ui_error = False
         self._run_id = 0
         self._close_deadline: Optional[float] = None
         self._close_job: Optional[str] = None
@@ -195,6 +203,7 @@ class Application(ttk.Frame):
         self._support = emit_support()
         self._shortcut_sequences: list[str] = []
         self._text_shortcut_sequences: list[str] = []
+        self._traces: list[tuple[tk.Variable, str]] = []
 
         self._build_setups()
         self._settings = ttk.Notebook(self)
@@ -236,6 +245,25 @@ class Application(ttk.Frame):
                 pass
             setattr(self, attr, None)
 
+    @contextlib.contextmanager
+    def _suppressing_traces(self):
+        previous = self._suppress_traces
+        self._suppress_traces = True
+        try:
+            yield
+        finally:
+            self._suppress_traces = previous
+
+    def _add_trace(self, var: tk.Variable, callback: Any) -> None:
+        cbname = var.trace_add("write", callback)
+        self._traces.append((var, cbname))
+
+    def _remove_traces(self) -> None:
+        for var, cbname in self._traces:
+            with contextlib.suppress(tk.TclError):
+                var.trace_remove("write", cbname)
+        self._traces.clear()
+
     def _on_destroy(self, event: tk.Event) -> None:
         if event.widget is not self:
             return
@@ -244,6 +272,7 @@ class Application(ttk.Frame):
         self._stop_requested.set()
         self._cancel_timer("_drain_job")
         self._cancel_timer("_close_job")
+        self._remove_traces()
         self._unbind_shortcuts()
         self.rows.clear()
         gc.collect()
@@ -252,6 +281,7 @@ class Application(ttk.Frame):
         root = self.winfo_toplevel()
         bindings = [
             ("<Control-s>", self._shortcut_save),
+            ("<Control-S>", self._shortcut_save),
             ("<Control-Return>", self._shortcut_generate),
         ]
         text_generate_sequences = ["<Control-Return>"]
@@ -259,6 +289,7 @@ class Application(ttk.Frame):
             bindings.extend(
                 [
                     ("<Command-s>", self._shortcut_save),
+                    ("<Command-S>", self._shortcut_save),
                     ("<Command-Return>", self._shortcut_generate),
                 ]
             )
@@ -302,28 +333,22 @@ class Application(ttk.Frame):
 
     def _bind_live_traces(self) -> None:
         def _on_param_change(*_args: Any) -> None:
-            if self._closing or not self.winfo_exists():
+            if self._suppress_traces or self._closing or not self.winfo_exists():
                 return
             self._update_duration_estimates()
 
         def _on_emit_change(*_args: Any) -> None:
-            if self._closing or not self.winfo_exists():
+            if self._suppress_traces or self._closing or not self.winfo_exists():
                 return
             self._update_duration_estimates()
             if self._record is not None:
                 self._refresh_summary()
 
-        self.profile.trace_add("write", lambda *_a: self._on_profile_changed())
-        for key in (
-            "typo_rate",
-            "typo_model",
-            "r_burst_probability",
-            "structural_revision_rate",
-        ):
-            if key in self.rows:
-                self.rows[key].variable.trace_add("write", _on_param_change)
-        self.emit_speed.trace_add("write", _on_emit_change)
-        self.emit_max_gap.trace_add("write", _on_emit_change)
+        self._add_trace(self.profile, lambda *_a: self._on_profile_changed())
+        for row in self.rows.values():
+            self._add_trace(row.variable, _on_param_change)
+        self._add_trace(self.emit_speed, _on_emit_change)
+        self._add_trace(self.emit_max_gap, _on_emit_change)
 
     # -- layout --------------------------------------------------------------
 
@@ -353,18 +378,18 @@ class Application(ttk.Frame):
             return
         preset = get_preset(self.setup.get())
         parameters = preset.to_gui_parameters()
-        self.profile.set(parameters["profile"])
-        self.profile_hint.set(format_profile_hint(parameters["profile"]))
-        for key, row in self.rows.items():
-            row.variable.set(parameters[key])
         emit_opts = preset.to_gui_emit_options()
-        self.emit_enabled.set(emit_opts["enabled"])
-        self.emit_target.set(emit_opts["target"])
-        self.emit_speed.set(emit_opts["emit_speed"])
-        self.emit_max_gap.set(emit_opts["emit_max_gap_s"])
-        self.setup_description.set(preset.description)
+        with self._suppressing_traces():
+            self.profile.set(parameters["profile"])
+            self.profile_hint.set(format_profile_hint(parameters["profile"]))
+            for key, row in self.rows.items():
+                row.variable.set(parameters[key])
+            self.emit_enabled.set(emit_opts["enabled"])
+            self.emit_target.set(emit_opts["target"])
+            self.emit_speed.set(emit_opts["emit_speed"])
+            self.emit_max_gap.set(emit_opts["emit_max_gap_s"])
+            self.setup_description.set(preset.description)
         self._update_emit_state()
-        self._update_duration_estimates()
         self.status.set(f"{preset.name} selected. Your text is unchanged.")
 
     def _use_example(self) -> None:
@@ -373,6 +398,10 @@ class Application(ttk.Frame):
         self.text_input.delete("1.0", "end")
         self.text_input.insert("1.0", get_preset(self.setup.get()).sample_text)
         self._update_char_count()
+        if self._record is not None and not self._record_is_current():
+            self.status.set(
+                "Loaded example text. Previous record is out of date; regenerate to replay."
+            )
 
     def _build_input(self) -> None:
         frame = ttk.Frame(self._input_page)
@@ -423,7 +452,6 @@ class Application(ttk.Frame):
             width=14,
         )
         self._profile_combo.grid(row=0, column=1, sticky="w", pady=3)
-        self._profile_combo.bind("<<ComboboxSelected>>", self._on_profile_changed)
         self.profile_hint = tk.StringVar(value=format_profile_hint(PROFILE_DEFAULT))
         ttk.Label(
             frame,
@@ -449,7 +477,7 @@ class Application(ttk.Frame):
         )
 
     def _on_profile_changed(self, _event: Optional[tk.Event] = None) -> None:
-        if self._closing or not self.winfo_exists():
+        if self._suppress_traces or self._closing or not self.winfo_exists():
             return
         self.profile_hint.set(format_profile_hint(self.profile.get()))
         self._update_duration_estimates()
@@ -458,10 +486,11 @@ class Application(ttk.Frame):
         if self._busy:
             return
         defaults = default_parameter_strings()
-        self.profile.set(defaults["profile"])
-        self.profile_hint.set(format_profile_hint(defaults["profile"]))
-        for key, row in self.rows.items():
-            row.variable.set(defaults[key])
+        with self._suppressing_traces():
+            self.profile.set(defaults["profile"])
+            self.profile_hint.set(format_profile_hint(defaults["profile"]))
+            for key, row in self.rows.items():
+                row.variable.set(defaults[key])
         self._update_duration_estimates()
         self.status.set("Model parameters reset to defaults.")
 
@@ -779,10 +808,19 @@ class Application(ttk.Frame):
         for widget in widgets:
             widget.configure(state=state)
 
+    def _record_is_current(self) -> bool:
+        if self._record is None or not hasattr(self, "text_input"):
+            return False
+        return record_matches_inputs(
+            self._record, self._current_text(), self._raw_parameters()
+        )
+
     def _can_replay_existing(self) -> bool:
         if self._busy or self._record is None:
             return False
         if not self.emit_enabled.get():
+            return False
+        if not self._record_is_current():
             return False
         target = self.emit_target.get()
         available, _install = self._support.get(target, (False, ""))
@@ -860,15 +898,30 @@ class Application(ttk.Frame):
         text = self._current_text()
         raw_params = self._raw_parameters()
         raw_emit = self._raw_emit_options()
+        estimate = estimate_duration_for_gui(
+            text, raw_params, raw_emit, record=self._record
+        )
         self.char_count.set(
-            format_char_count_status(text, raw_params, raw_emit, record=self._record)
+            format_char_count_status(
+                text,
+                raw_params,
+                raw_emit,
+                record=self._record,
+                estimate=estimate,
+            )
         )
         if hasattr(self, "_emit_hint_var"):
             self._emit_hint_var.set(
                 format_emit_hint(
-                    raw_emit, self._support, text, raw_params, record=self._record
+                    raw_emit,
+                    self._support,
+                    text,
+                    raw_params,
+                    record=self._record,
+                    estimate=estimate,
                 )
             )
+        self._refresh_record_action_buttons()
 
     def _update_emit_state(self, _event: Optional[tk.Event] = None) -> None:
         if self._busy:
@@ -930,6 +983,10 @@ class Application(ttk.Frame):
             return
         self.text_input.delete("1.0", "end")
         self._update_char_count()
+        if self._record is not None:
+            self.status.set(
+                "Text cleared. Previous record is out of date; regenerate to replay."
+            )
 
     def _load_file(self) -> None:
         if self._busy:
@@ -960,7 +1017,14 @@ class Application(ttk.Frame):
         self.text_input.delete("1.0", "end")
         self.text_input.insert("1.0", content)
         self._update_char_count()
-        self.status.set(f"Loaded {len(content)} characters from {Path(path).name}")
+        stale_suffix = (
+            " (previous record is out of date; regenerate to replay)"
+            if self._record is not None and not self._record_is_current()
+            else ""
+        )
+        self.status.set(
+            f"Loaded {len(content)} characters from {Path(path).name}{stale_suffix}"
+        )
         self._log(f"loaded @{path}")
 
     def _worker_alive(self) -> bool:
@@ -1030,6 +1094,19 @@ class Application(ttk.Frame):
         if record is None:
             messagebox.showinfo("Nothing to replay", "Generate a record first.")
             return
+        if not self._record_is_current():
+            proceed = messagebox.askyesno(
+                "Record out of date",
+                (
+                    "The text or model parameters have changed since this record "
+                    "was generated. Replay the previously generated record anyway?"
+                ),
+            )
+            if not proceed:
+                self.status.set(
+                    "Replay cancelled. Generate a new record to match current inputs."
+                )
+                return
 
         try:
             emit_ns = collect_emit_options(self._raw_emit_options())
@@ -1104,7 +1181,9 @@ class Application(ttk.Frame):
             and self._close_deadline is not None
             and time.monotonic() < self._close_deadline
         ):
-            root.withdraw()
+            if not self._withdrawn:
+                root.withdraw()
+                self._withdrawn = True
             self._close_job = self.after(POLL_MS, self.close)
         else:
             self._worker_thread = None
@@ -1164,6 +1243,11 @@ class Application(ttk.Frame):
         if self._closing or not self.winfo_exists():
             return
         try:
+            if self._recovering_from_ui_error and not self._worker_alive():
+                self._worker_thread = None
+                self._recovering_from_ui_error = False
+                self._busy = False
+                self._set_busy_controls(False)
             while True:
                 item = self._results.get_nowait()
                 if len(item) == 4:
@@ -1191,16 +1275,16 @@ class Application(ttk.Frame):
                         state="disabled" if emission else "normal"
                     )
                     self.stop_button.configure(
-                        state="normal" if emission else "disabled"
+                        state=(
+                            "normal"
+                            if (emission and not self._stop_requested.is_set())
+                            else "disabled"
+                        )
                     )
                     line = summary_line(record)
                     self.status.set(line)
                     self._log(line)
                     continue
-                self._busy = False
-                if self._worker_thread is not None and not self._worker_thread.is_alive():
-                    self._worker_thread = None
-                self._set_busy_controls(False)
                 if status in ("error", "emission_error"):
                     title = (
                         "Replay failed"
@@ -1214,11 +1298,26 @@ class Application(ttk.Frame):
                     )
                     self.status.set(title + "." + detail)
                     self._log(f"error: {type(payload).__name__}: {payload}")
-                    if not self._closing and self.winfo_exists():
-                        messagebox.showerror(
-                            title, f"{type(payload).__name__}: {payload}{detail}",
-                        )
+                    try:
+                        # Keep `_busy` set until the modal dialog returns so
+                        # shortcuts cannot re-enter while messagebox pumps Tk.
+                        if not self._closing and self.winfo_exists():
+                            messagebox.showerror(
+                                title, f"{type(payload).__name__}: {payload}{detail}",
+                            )
+                    finally:
+                        if self._worker_alive():
+                            self._recovering_from_ui_error = True
+                        else:
+                            self._worker_thread = None
+                            self._busy = False
+                            if not self._closing and self.winfo_exists():
+                                self._set_busy_controls(False)
                     continue
+                self._busy = False
+                if self._worker_thread is not None and not self._worker_thread.is_alive():
+                    self._worker_thread = None
+                self._set_busy_controls(False)
                 if emission is not None:
                     reason = emission.get("reason")
                     if reason == "focus_changed":
@@ -1236,16 +1335,27 @@ class Application(ttk.Frame):
         except queue.Empty:
             pass
         except Exception as exc:
-            # Never allow an unexpected UI error to permanently kill polling or
-            # lock the application in the busy state.
+            # Never allow an unexpected UI error to permanently kill polling,
+            # while avoiding unlocking controls while a worker thread is alive.
             self._run_id += 1
             self._stop_requested.set()
-            self._busy = False
-            try:
-                self._set_busy_controls(False)
+            worker_alive = self._worker_alive()
+            if worker_alive:
+                self._recovering_from_ui_error = True
+            else:
+                self._worker_thread = None
+                self._recovering_from_ui_error = False
+                self._busy = False
+            with contextlib.suppress(Exception):
                 self._log(f"ui error: {type(exc).__name__}: {exc}")
-            except tk.TclError:
-                pass
+            if worker_alive:
+                with contextlib.suppress(Exception):
+                    self.stop_button.configure(state="disabled")
+                with contextlib.suppress(Exception):
+                    self.status.set("Stopping after UI error…")
+            else:
+                with contextlib.suppress(Exception):
+                    self._set_busy_controls(False)
         finally:
             if not self._closing and self.winfo_exists():
                 self._drain_job = self.after(POLL_MS, self._drain)
@@ -1298,11 +1408,14 @@ class Application(ttk.Frame):
             overwrite = True
         try:
             write_output(out_path, render_output(record, fmt), overwrite=overwrite)
-        except FileExistsError:
-            messagebox.showerror(
-                "Could not save",
-                f"{out_path.name} already exists. Enable 'Overwrite existing files' to replace it.",
-            )
+        except FileExistsError as exc:
+            if out_path.exists() or out_path.is_symlink():
+                messagebox.showerror(
+                    "Could not save",
+                    f"{out_path.name} already exists. Enable 'Overwrite existing files' to replace it.",
+                )
+            else:
+                messagebox.showerror("Could not save", str(exc))
             return
         except OSError as exc:
             messagebox.showerror("Could not save", str(exc))
@@ -1313,6 +1426,10 @@ class Application(ttk.Frame):
     def _log(self, line: str) -> None:
         self.log.configure(state="normal")
         self.log.insert("end", line + "\n")
+        num_lines = int(self.log.index("end-1c").split(".")[0]) - 1
+        excess = num_lines - MAX_LOG_LINES
+        if excess > 0:
+            self.log.delete("1.0", f"{excess + 1}.0")
         self.log.see("end")
         self.log.configure(state="disabled")
 
@@ -1321,7 +1438,13 @@ def _install_tk_exception_handler(root: tk.Tk) -> None:
     """Log unhandled Tk callback exceptions with timestamps to stderr."""
     def _report(exc_type, exc_value, exc_tb) -> None:
         if sys.stderr is not None:
-            traceback.print_exception(exc_type, exc_value, exc_tb, file=sys.stderr)
+            timestamp = datetime.now(timezone.utc).isoformat()
+            with contextlib.suppress(OSError):
+                sys.stderr.write(
+                    f"\n=== Unhandled Tk exception ({timestamp}) ===\n"
+                )
+                traceback.print_exception(exc_type, exc_value, exc_tb, file=sys.stderr)
+                sys.stderr.flush()
         with contextlib.suppress(Exception):
             messagebox.showerror(
                 "Unexpected error",
@@ -1335,11 +1458,10 @@ def main() -> int:
     root = tk.Tk()
     _install_tk_exception_handler(root)
     root.title(WINDOW_TITLE)
-    root.minsize(760, 620)
     screen_w = root.winfo_screenwidth()
     screen_h = root.winfo_screenheight()
-    width = min(screen_w, max(760, min(1000, screen_w - 80)))
-    height = min(screen_h, max(620, min(780, screen_h - 100)))
+    min_w, min_h, width, height = compute_window_geometry(screen_w, screen_h)
+    root.minsize(min_w, min_h)
     root.geometry(f"{width}x{height}")
     app = Application(root)
     root.protocol("WM_DELETE_WINDOW", app.close)

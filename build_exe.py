@@ -15,6 +15,7 @@ Usage:
 """
 
 import argparse
+import ast
 import hashlib
 import importlib
 import importlib.metadata
@@ -22,12 +23,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 from typing import Optional
 
 REQUIRED_MODULES = [
+    "typepyyy",
     "numpy",
     "wcwidth",
     "tkinter",
@@ -38,8 +41,81 @@ REQUIRED_MODULES = [
 TRACKED_PACKAGES = ("typepyyy", "numpy", "wcwidth", "pynput", "playwright", "pyinstaller")
 
 
-def check_prerequisites() -> bool:
-    """Verify Windows OS, interpreter version, Tk native bindings, and build deps."""
+def _parse_source_version(init_path: Path) -> str:
+    """Extract `__version__` string literal from `src/typepyyy/__init__.py`."""
+    tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "__version__"
+                    and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)
+                ):
+                    return node.value.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "__version__"
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            return node.value.value
+    raise RuntimeError(f"Could not locate __version__ in {init_path}")
+
+
+def _version_to_win32_dotted(version_str: str) -> str:
+    """Convert PEP 440 version string to a dotted 4-part Win32 version string."""
+    match = re.match(
+        r"^(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?", version_str.strip()
+    )
+    if not match:
+        raise ValueError(
+            f"Cannot derive Win32 version 4-tuple from {version_str!r}"
+        )
+    parts = tuple(int(part) if part is not None else 0 for part in match.groups())
+    return ".".join(str(part) for part in parts)
+
+
+def _parse_manifest_version(manifest_path: Path) -> str:
+    """Extract `assemblyIdentity` version attribute from `Typepyyy.manifest`."""
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+    match = re.search(
+        r'<assemblyIdentity\b[^>]*\bversion="([^"]+)"', manifest_text
+    )
+    if not match:
+        raise RuntimeError(
+            f"Could not locate assemblyIdentity version in {manifest_path}"
+        )
+    return match.group(1)
+
+
+def _infer_spec_artifact_name(spec_path: Path) -> Optional[str]:
+    """Parse literal `EXE(..., name=...)` from a PyInstaller spec if present."""
+    try:
+        tree = ast.parse(spec_path.read_text(encoding="utf-8"), filename=str(spec_path))
+    except (OSError, SyntaxError):
+        return None
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "EXE"
+        ):
+            for kw in node.keywords:
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                    and kw.value.value.strip()
+                ):
+                    return kw.value.value.strip()
+    return None
+
+
+def check_prerequisites(repo_root: Optional[Path] = None) -> bool:
+    """Verify Windows OS, interpreter version, Tk native bindings, version sync, and build deps."""
     print("=== Typepyyy Windows Build Diagnostics ===")
     print(f"Platform: {sys.platform}")
     print(f"Python interpreter: {sys.executable} (version {sys.version.split()[0]})")
@@ -72,6 +148,58 @@ def check_prerequisites() -> bool:
         )
         print('Install them via: python -m pip install -e ".[build]"', file=sys.stderr)
         return False
+
+    root = (repo_root or Path(__file__).parent).resolve()
+    init_path = root / "src" / "typepyyy" / "__init__.py"
+    manifest_path = root / "Typepyyy.manifest"
+    try:
+        typepyyy_mod = importlib.import_module("typepyyy")
+        imported_version = getattr(typepyyy_mod, "__version__", None)
+        if not isinstance(imported_version, str) or not imported_version.strip():
+            raise RuntimeError("imported 'typepyyy' module has no valid __version__")
+        source_version = _parse_source_version(init_path)
+    except Exception as exc:
+        print(
+            f"ERROR: Could not verify installed 'typepyyy' version against {init_path}: {exc}",
+            file=sys.stderr,
+        )
+        return False
+
+    if imported_version != source_version:
+        print(
+            f"ERROR: Imported typepyyy version ({imported_version!r}) does not match "
+            f"{init_path} ({source_version!r}). Reinstall with: "
+            'python -m pip install -e ".[build]"',
+            file=sys.stderr,
+        )
+        return False
+    print(f"  [OK] Installed 'typepyyy' {imported_version} matches source tree.")
+
+    if not manifest_path.is_file():
+        print(
+            f"ERROR: Windows manifest not found at {manifest_path}",
+            file=sys.stderr,
+        )
+        return False
+    try:
+        manifest_version = _parse_manifest_version(manifest_path)
+        expected_manifest_version = _version_to_win32_dotted(source_version)
+    except Exception as exc:
+        print(
+            f"ERROR: Could not verify {manifest_path}: {exc}",
+            file=sys.stderr,
+        )
+        return False
+
+    if manifest_version != expected_manifest_version:
+        print(
+            f"ERROR: {manifest_path.name} assemblyIdentity version "
+            f"({manifest_version!r}) does not match expected "
+            f"{expected_manifest_version!r} (from {source_version!r}).",
+            file=sys.stderr,
+        )
+        return False
+    print(f"  [OK] {manifest_path.name} version {manifest_version} matches source tree.")
 
     return True
 
@@ -202,13 +330,31 @@ def build_executable(
         )
         return result.returncode
 
-    artifact_name = spec_path.stem
+    inferred_name = _infer_spec_artifact_name(spec_path)
+    candidates: list[str] = []
+    for candidate in (inferred_name, spec_path.stem, "Typepyyy"):
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+
+    artifact_name = candidates[0]
     exe_name = f"{artifact_name}.exe"
     exe_path = (
         dist_dir / artifact_name / exe_name
         if onedir
         else dist_dir / exe_name
     )
+    for candidate in candidates:
+        cand_exe_name = f"{candidate}.exe"
+        cand_path = (
+            dist_dir / candidate / cand_exe_name
+            if onedir
+            else dist_dir / cand_exe_name
+        )
+        if cand_path.exists():
+            artifact_name = candidate
+            exe_name = cand_exe_name
+            exe_path = cand_path
+            break
     if not exe_path.exists():
         print(f"ERROR: Build completed but {exe_path} was not found.", file=sys.stderr)
         return 1
@@ -252,7 +398,7 @@ def build_executable(
     print(f"  SHA256:   {digest}")
     print(f"  Checksum: {checksum_path.resolve()}")
     print("\nRuntime Notes:")
-    print(f"  - Launching {exe_name} runs the Tkinter GUI (typepyyy.gui.main()).")
+    print(f"  - Launching {exe_name} runs the Tkinter GUI (typepyyy.launcher.main()).")
     print("  - Application logs, saved records, and browser profiles are stored in:")
     print(r"    %LOCALAPPDATA%\Typepyyy")
     return 0
@@ -279,10 +425,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--spec",
-        default="Typepyyy.spec",
+        default=None,
         help=(
-            "Path to a trusted PyInstaller spec file (default: Typepyyy.spec). "
-            "Must be an existing regular file; PyInstaller executes spec files as Python."
+            "Path to a trusted PyInstaller spec file (default: Typepyyy.spec in "
+            "the repository root; relative paths resolve against the current "
+            "working directory). Must be an existing regular file; PyInstaller "
+            "executes spec files as Python."
         ),
     )
     parser.add_argument(
@@ -314,9 +462,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     repo_root = Path(__file__).parent.resolve()
-    spec_path = (repo_root / args.spec).resolve()
-    dist_dir = (repo_root / args.dist_dir).resolve()
-    work_dir = (repo_root / args.work_dir).resolve()
+    spec_path = (
+        (repo_root / "Typepyyy.spec").resolve()
+        if args.spec is None
+        else Path(args.spec).resolve()
+    )
+    dist_dir = Path(args.dist_dir).resolve()
+    work_dir = Path(args.work_dir).resolve()
 
     return build_executable(
         spec_path=spec_path,

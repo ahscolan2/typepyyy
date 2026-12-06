@@ -13,7 +13,7 @@ import types
 
 import pytest
 
-from typepyyy import launcher, presets, timing_engine
+from typepyyy import gui_state, launcher, presets, timing_engine
 
 
 def test_safe_stream_implements_text_io_contract_and_writes(tmp_path):
@@ -118,6 +118,7 @@ def test_write_crash_log_includes_timestamp_and_version(tmp_path):
 
 @pytest.mark.gui
 def test_run_self_test_succeeds_without_optional_emitters(tmp_path):
+    pytest.importorskip("tkinter")
     # Run in an isolated subprocess so macOS/Windows Tk never shares a process
     # with test_gui's Tk interpreter, and verify the real CLI entrypoint.
     import subprocess
@@ -155,11 +156,9 @@ def test_launcher_main_logs_crash_and_shows_dialog_when_windowed(monkeypatch, tm
     monkeypatch.setattr(sys, "stdout", None)
     monkeypatch.setattr(sys, "stderr", None)
 
-    import typepyyy.gui as gui_mod
-
-    monkeypatch.setattr(
-        gui_mod, "main", lambda: (_ for _ in ()).throw(RuntimeError("tk init boom"))
-    )
+    fake_gui = types.ModuleType("typepyyy.gui")
+    fake_gui.main = lambda: (_ for _ in ()).throw(RuntimeError("tk init boom"))
+    monkeypatch.setitem(sys.modules, "typepyyy.gui", fake_gui)
 
     assert launcher.main([]) == 1
     assert shown and "tk init boom" in shown[0]
@@ -169,11 +168,7 @@ def test_launcher_main_logs_crash_and_shows_dialog_when_windowed(monkeypatch, tm
 
 
 def _stub_gui_and_tk(monkeypatch):
-    """Stub tkinter and gui.Application so run_self_test can run headlessly."""
-    import tkinter as tk
-
-    from typepyyy import gui
-
+    """Stub tkinter and typepyyy.gui so run_self_test can run without _tkinter."""
     class _DummyRoot:
         def withdraw(self):
             pass
@@ -211,8 +206,15 @@ def _stub_gui_and_tk(monkeypatch):
         def _raw_emit_options(self):
             return dict(self._emit)
 
-    monkeypatch.setattr(tk, "Tk", _DummyRoot)
-    monkeypatch.setattr(gui, "Application", _DummyApp)
+    fake_tk = types.ModuleType("tkinter")
+    fake_tk.Tk = _DummyRoot
+    fake_gui = types.ModuleType("typepyyy.gui")
+    fake_gui.Application = _DummyApp
+    fake_gui.collect_parameters = gui_state.collect_parameters
+    fake_gui.collect_emit_options = gui_state.collect_emit_options
+
+    monkeypatch.setitem(sys.modules, "tkinter", fake_tk)
+    monkeypatch.setitem(sys.modules, "typepyyy.gui", fake_gui)
 
 
 def test_run_self_test_verifies_all_five_profiles(monkeypatch, tmp_path):
@@ -606,3 +608,225 @@ def test_self_test_without_log_dir_uses_private_mkdtemp_directory(
     assert out.parent.name.startswith("typepyyy-selftest-")
     if os.name == "posix":
         assert (os.lstat(out.parent).st_mode & 0o777) == 0o700
+
+
+def test_self_test_without_log_dir_prints_fallback_report_path(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(launcher, "sanitize_frozen_environment", lambda: None)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(launcher, "run_self_test", lambda _path: 0)
+
+    assert launcher.main(["--self-test"]) == 0
+    captured = capsys.readouterr()
+    assert "self-test-result.json" in captured.out
+    assert "typepyyy-selftest-" in captured.out
+
+
+def test_run_self_test_exercises_rich_model_replay_diagnostics_and_timeline(
+    monkeypatch, tmp_path
+):
+    _stub_gui_and_tk(monkeypatch)
+    report_path = tmp_path / "self-test-full.json"
+
+    assert launcher.run_self_test(report_path) == 0
+    evidence = json.loads(report_path.read_text(encoding="utf-8"))
+    assert evidence["success"] is True
+
+    rich = evidence["generation"]["rich_model"]
+    assert rich["reconstructed_text_matches"] is True
+    assert rich["keystroke_count"] > 0
+
+    subsystems = evidence["subsystems"]
+    assert subsystems["replay"]["ok"] is True
+    assert subsystems["replay"]["length"] > 0
+    assert subsystems["diagnostics"]["ok"] is True
+    assert subsystems["diagnostics"]["length"] > 0
+    assert subsystems["execution_timeline"]["ok"] is True
+    assert subsystems["execution_timeline"]["event_count"] > 0
+
+
+def test_safe_stream_concurrent_rotation_permission_error_reopens_append(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(launcher, "MAX_LOG_BYTES", 16)
+    log_path = tmp_path / "shared.log"
+
+    stream = launcher.SafeStream(log_path, name="stdout")
+    try:
+        # Simulate Windows sharing violation when another process holds the log open.
+        monkeypatch.setattr(
+            launcher.os,
+            "replace",
+            lambda _src, _dst: (_ for _ in ()).throw(
+                PermissionError("file in use by another process")
+            ),
+        )
+        assert stream.write("a" * 20) == 20
+        assert stream._file is not None
+        assert stream._bytes_written == 0
+        # Subsequent writes continue appending to log_path instead of dropping logs.
+        assert stream.write("still-logged\n") == 13
+    finally:
+        stream.close()
+
+    content = log_path.read_text(encoding="utf-8")
+    assert "a" * 20 in content
+    assert "still-logged\n" in content
+
+
+def test_safe_stream_concurrent_rotation_file_not_found_opens_fresh_log(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(launcher, "MAX_LOG_BYTES", 16)
+    log_path = tmp_path / "raced.log"
+
+    stream = launcher.SafeStream(log_path, name="stdout")
+    try:
+        # Simulate another concurrent process rotating log_path away right before os.replace.
+        def fake_replace(src, _dst):
+            Path(src).unlink(missing_ok=True)
+            raise FileNotFoundError(str(src))
+
+        monkeypatch.setattr(launcher.os, "replace", fake_replace)
+        assert stream.write("b" * 20) == 20
+        assert stream._file is not None
+        assert stream.write("after-race\n") == 11
+    finally:
+        stream.close()
+
+    assert log_path.read_text(encoding="utf-8") == "after-race\n"
+
+
+def test_resolve_log_dir_catches_invalid_typepyyy_data_dir_value_error(
+    tmp_path, monkeypatch
+):
+    fallback_tmp = tmp_path / "tmp"
+    fallback_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(fallback_tmp))
+    monkeypatch.setenv("TMPDIR", str(fallback_tmp))
+
+    for bad_dir in ("relative/data/dir", "/tmp/bad\x00dir"):
+        monkeypatch.setattr(
+            presets.os, "environ", {**os.environ, "TYPEPYYY_DATA_DIR": bad_dir}
+        )
+        resolved = launcher._resolve_log_dir()
+        assert resolved is not None
+        assert resolved.is_dir()
+
+
+def test_resolve_log_dir_windows_temp_fallback_uses_mkdtemp(tmp_path, monkeypatch):
+    class _NtOsProxy:
+        name = "nt"
+
+        def __getattr__(self, attr):
+            return getattr(os, attr)
+
+    monkeypatch.setattr(launcher, "os", _NtOsProxy())
+    monkeypatch.setattr(
+        launcher.presets,
+        "get_app_data_dir",
+        lambda **kwargs: (_ for _ in ()).throw(PermissionError("read-only")),
+    )
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+
+    resolved = launcher._resolve_log_dir()
+    assert resolved is not None
+    assert resolved.parent == tmp_path
+    assert resolved.name.startswith("typepyyy-logs-")
+    assert not (tmp_path / "Typepyyy").exists()
+
+
+def test_launcher_rejects_windows_reparse_point_junctions(tmp_path, monkeypatch):
+    junction_dir = tmp_path / "junction_logs"
+    junction_dir.mkdir()
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if Path(path) == junction_dir:
+            return types.SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o700,
+                st_file_attributes=presets._FILE_ATTRIBUTE_REPARSE_POINT,
+            )
+        return st
+
+    monkeypatch.setattr(presets.os, "lstat", fake_lstat)
+    with pytest.raises(OSError, match="junction|symlink"):
+        launcher._ensure_private_parent_dir(junction_dir)
+    with pytest.raises(OSError, match="junction|symlink"):
+        launcher._open_private_append(junction_dir / "app.log")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX UID ownership semantics")
+def test_posix_ownership_enforced_on_existing_parent_dir_and_log_file(
+    tmp_path, monkeypatch
+):
+    uid = os.getuid()
+    existing_dir = tmp_path / "owned_check"
+    existing_dir.mkdir()
+    log_file = existing_dir / "app.log"
+    log_file.write_text("hi\n", encoding="utf-8")
+    dir_ino = existing_dir.stat().st_ino
+    file_ino = log_file.stat().st_ino
+
+    # 1. Existing parent directory owned by another UID is rejected.
+    real_fstat = os.fstat
+
+    def fake_fstat_dir(fd):
+        st = real_fstat(fd)
+        if st.st_ino == dir_ino:
+            return types.SimpleNamespace(
+                st_mode=st.st_mode, st_uid=uid + 1, st_size=st.st_size
+            )
+        return st
+
+    monkeypatch.setattr(launcher.os, "fstat", fake_fstat_dir)
+    with pytest.raises(OSError, match="not owned by current user"):
+        launcher._ensure_private_parent_dir(existing_dir)
+
+    # 2. Existing log file owned by another UID is rejected.
+    def fake_fstat_file(fd):
+        st = real_fstat(fd)
+        if st.st_ino == file_ino:
+            return types.SimpleNamespace(
+                st_mode=st.st_mode, st_uid=uid + 1, st_size=st.st_size
+            )
+        return st
+
+    monkeypatch.setattr(launcher.os, "fstat", fake_fstat_file)
+    with pytest.raises(OSError, match="not owned by current user"):
+        launcher._open_private_append(log_file)
+
+
+def test_thread_excepthook_skips_system_exit(tmp_path, monkeypatch):
+    monkeypatch.setenv("TYPEPYYY_DATA_DIR", str(tmp_path))
+    prev_hook = threading.excepthook
+    try:
+        log_dir = launcher.sanitize_frozen_environment()
+        assert log_dir is not None
+        crash_log = log_dir / "crash.log"
+        assert not crash_log.exists()
+
+        args = types.SimpleNamespace(
+            exc_type=SystemExit,
+            exc_value=SystemExit(0),
+            exc_traceback=None,
+            thread=threading.current_thread(),
+        )
+        threading.excepthook(args)
+        assert not crash_log.exists()
+
+        err_args = types.SimpleNamespace(
+            exc_type=RuntimeError,
+            exc_value=RuntimeError("worker failure"),
+            exc_traceback=None,
+            thread=threading.current_thread(),
+        )
+        threading.excepthook(err_args)
+        assert crash_log.exists()
+        assert "worker failure" in crash_log.read_text(encoding="utf-8")
+    finally:
+        threading.excepthook = prev_hook

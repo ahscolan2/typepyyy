@@ -2,26 +2,37 @@
 
 from itertools import pairwise
 import os
+from pathlib import Path
+import stat
+import types
 
 import pytest
 
-from typepyyy import gui
+from typepyyy import gui_state
 from typepyyy import main
 from typepyyy import presets
 from typepyyy.emit_common import iter_timeline
 
 
+def _reconstruct_keystrokes(keystrokes: list[dict]) -> str:
+    buffer: list[str] = []
+    for key in keystrokes:
+        if key["kind"] == "backspace":
+            if buffer:
+                buffer.pop()
+        else:
+            buffer.append(key["char"])
+    return "".join(buffer)
+
+
 @pytest.mark.parametrize("preset", presets.list_presets(), ids=lambda p: p.slug)
 def test_setup_generates_its_sample_and_valid_emission_options(preset):
-    record = main.generate_full_output(preset.sample_text, **gui.collect_parameters(preset.to_gui_parameters()))
-    text = []
-    for key in record["keystrokes"]:
-        if key["kind"] == "backspace":
-            text.pop()
-        else:
-            text.append(key["char"])
-    assert "".join(text) == preset.sample_text
-    options = gui.collect_emit_options(preset.to_gui_emit_options())
+    record = main.generate_full_output(
+        preset.sample_text,
+        **gui_state.collect_parameters(preset.to_gui_parameters()),
+    )
+    assert _reconstruct_keystrokes(record["keystrokes"]) == preset.sample_text
+    options = gui_state.collect_emit_options(preset.to_gui_emit_options())
     assert (options is not None) == preset.emit_enabled
     if options:
         assert options.emit == "desktop"
@@ -30,10 +41,20 @@ def test_setup_generates_its_sample_and_valid_emission_options(preset):
 
 def test_confirmed_paragraph_uses_the_successful_live_record_settings():
     preset = presets.get_preset("confirmed")
-    record = main.generate_full_output(preset.sample_text, **gui.collect_parameters(preset.to_gui_parameters()))
-    assert len(record["keystrokes"]) == 1023
-    assert sum(k["kind"] == "backspace" for k in record["keystrokes"]) == 134
+    params = gui_state.collect_parameters(preset.to_gui_parameters())
+    record = main.generate_full_output(preset.sample_text, **params)
+    repeat = main.generate_full_output(preset.sample_text, **params)
+
     assert record["target_text"] == "\n\n" + presets.PARAGRAPH
+    assert _reconstruct_keystrokes(record["keystrokes"]) == record["target_text"]
+    assert repeat["keystrokes"] == record["keystrokes"]
+
+    backspaces = sum(k["kind"] == "backspace" for k in record["keystrokes"])
+    assert backspaces > 0
+    assert len(record["keystrokes"]) == len(record["target_text"]) + 2 * backspaces
+
+    assert record["metadata"]["seed"] == 23
+    assert record["metadata"]["typo_rate"] == pytest.approx(0.06)
     assert preset.emit_speed == 2.5
     assert preset.emit_max_gap_s is None
 
@@ -41,7 +62,10 @@ def test_confirmed_paragraph_uses_the_successful_live_record_settings():
 def test_slow_profile_preserves_timing_but_takes_twice_as_long():
     quick = presets.get_preset("confirmed")
     slow = presets.get_preset("slower")
-    record = main.generate_full_output(presets.PARAGRAPH, **gui.collect_parameters(quick.to_gui_parameters()))
+    record = main.generate_full_output(
+        presets.PARAGRAPH,
+        **gui_state.collect_parameters(quick.to_gui_parameters()),
+    )
     fast_events = list(iter_timeline(record, speed=quick.emit_speed))
     slow_events = list(iter_timeline(record, speed=slow.emit_speed))
     assert slow_events[-1][0] == pytest.approx(2 * fast_events[-1][0])
@@ -49,7 +73,10 @@ def test_slow_profile_preserves_timing_but_takes_twice_as_long():
 
 def test_breaks_setup_adds_real_gaps_without_changing_text():
     preset = presets.get_preset("breaks")
-    record = main.generate_full_output(preset.sample_text, **gui.collect_parameters(preset.to_gui_parameters()))
+    record = main.generate_full_output(
+        preset.sample_text,
+        **gui_state.collect_parameters(preset.to_gui_parameters()),
+    )
     assert record["statistics"]["session_gaps"] >= 2
     events = list(iter_timeline(record, speed=preset.emit_speed, max_gap_s=preset.emit_max_gap_s))
     assert any(b[0] - a[0] >= 19.9 for a, b in pairwise(events))
@@ -156,7 +183,7 @@ def test_new_skill_paired_presets_have_expected_parameters():
         assert preset.name == spec["name"]
         assert preset.emit_enabled is False
         assert preset.to_gui_emit_options()["target"] == "desktop"
-        parsed = gui.collect_parameters(preset.to_gui_parameters())
+        parsed = gui_state.collect_parameters(preset.to_gui_parameters())
         for key, value in spec.items():
             if key == "name":
                 continue
@@ -181,12 +208,17 @@ def test_preset_rejects_unknown_parameter_key_and_unknown_profile():
 
 
 def test_default_emit_options_single_source_of_truth():
-    from typepyyy import gui_state
-
     base = presets.default_emit_options()
     assert gui_state.default_emit_options() == base
-    assert gui.default_emit_options() == base
     assert presets.get_preset("preview").to_gui_emit_options() == base
+
+
+@pytest.mark.gui
+def test_gui_default_emit_options_matches_presets():
+    pytest.importorskip("tkinter")
+    from typepyyy import gui
+
+    assert gui.default_emit_options() == presets.default_emit_options()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX symlink and permission semantics")
@@ -244,3 +276,79 @@ def test_ensure_private_dir_refuses_symlinks_without_mutating_target_mode(
     with pytest.raises(OSError, match="symlink"):
         presets.get_app_data_dir(create=True)
     assert not dangling_target.exists()
+
+
+def test_preset_parameters_are_immutable_and_normalized():
+    for preset in presets.BUILTIN_PRESETS:
+        assert isinstance(preset.parameters, types.MappingProxyType)
+        with pytest.raises(TypeError):
+            preset.parameters["seed"] = 999  # type: ignore[index]
+        for key, value in preset.parameters.items():
+            if key in ("profile", "typo_model"):
+                assert isinstance(value, str)
+            elif key in ("seed", "session_chars"):
+                assert isinstance(value, int) and not isinstance(value, bool)
+            else:
+                assert isinstance(value, float)
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"parameters": {"typo_model": "invalid"}}, "typo_model"),
+        ({"parameters": {"typo_model": 123}}, "typo_model"),
+        ({"parameters": {"seed": -1}}, "seed"),
+        ({"parameters": {"seed": True}}, "seed"),
+        ({"parameters": {"session_chars": 0}}, "session_chars"),
+        ({"parameters": {"typo_rate": 1.5}}, "typo_rate"),
+        ({"parameters": {"typo_rate": float("nan")}}, "typo_rate"),
+        ({"parameters": {"r_burst_probability": -0.1}}, "r_burst_probability"),
+        ({"parameters": {"structural_revision_rate": float("inf")}}, "structural_revision_rate"),
+        ({"parameters": {"target_autocorrelation": 0.9}}, "target_autocorrelation"),
+        ({"parameters": {"fatigue_rate": 99.0}}, "fatigue_rate"),
+        ({"parameters": {"warmup_strength": 1.0}}, "warmup_strength"),
+        ({"parameters": {"familiarity_boost": 1.0}}, "familiarity_boost"),
+        ({"emit_speed": 0.0}, "emit_speed"),
+        ({"emit_speed": -2.0}, "emit_speed"),
+        ({"emit_speed": 1e-310}, "emit_speed"),
+        ({"emit_speed": 1e306}, "emit_speed"),
+        ({"emit_speed": float("nan")}, "emit_speed"),
+        ({"emit_speed": float("inf")}, "emit_speed"),
+        ({"emit_speed": True}, "emit_speed"),
+        ({"emit_max_gap_s": -0.1}, "emit_max_gap_s"),
+        ({"emit_max_gap_s": 1e306}, "emit_max_gap_s"),
+        ({"emit_max_gap_s": float("nan")}, "emit_max_gap_s"),
+        ({"emit_max_gap_s": True}, "emit_max_gap_s"),
+    ],
+)
+def test_preset_validates_parameter_values_and_emit_timing(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        presets.Preset("bad", "Bad", "Should fail.", **kwargs)
+
+
+def test_typepyyy_data_dir_rejects_relative_path(monkeypatch):
+    monkeypatch.setenv("TYPEPYYY_DATA_DIR", "relative/path")
+    with pytest.raises(ValueError, match="absolute path"):
+        presets.get_app_data_dir()
+
+
+def test_ensure_private_dir_refuses_windows_reparse_point_junction(
+    tmp_path, monkeypatch
+):
+    junction_dir = tmp_path / "junction_target"
+    junction_dir.mkdir()
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if Path(path) == junction_dir:
+            return types.SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o700,
+                st_file_attributes=presets._FILE_ATTRIBUTE_REPARSE_POINT,
+            )
+        return st
+
+    monkeypatch.setattr(presets.os, "lstat", fake_lstat)
+    assert presets._is_link_or_junction(junction_dir) is True
+    with pytest.raises(OSError, match="junction|symlink"):
+        presets._ensure_private_dir(junction_dir)

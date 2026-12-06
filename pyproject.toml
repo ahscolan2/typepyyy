@@ -42,13 +42,13 @@ dependencies = [
 # requirements files. Keep the two in step.
 dev = [
     "pytest>=7.4.0",
-    "ruff>=0.6",
+    "ruff>=0.6,<1",
     "build>=1.2",
 ]
 # Optional emitters, used only by "typepyyy --emit ...". The generator
 # itself imports neither.
 docs = [
-    "playwright>=1.40,<2",
+    "playwright>=1.62,<2",
 ]
 desktop = [
     "pynput>=1.8,<2",
