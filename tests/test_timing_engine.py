@@ -429,10 +429,16 @@ def test_backspace_is_accepted_and_produces_a_plausible_interval():
 
 
 def test_backspace_is_a_right_hand_pinky_reach():
-    engine = TimingEngine(seed=1)
+    assert te.finger_of(BACKSPACE) == te.BACKSPACE_FINGER
+    engine = TimingEngine(profile="expert", seed=1)
     assert engine._hand(BACKSPACE) == "right"
     assert engine._finger(BACKSPACE) == te.BACKSPACE_FINGER
     assert not engine._needs_shift(BACKSPACE)
+    # Every skill tier keeps Backspace on the right hand without Shift.
+    for profile in te.PROFILE_NAMES:
+        eng = TimingEngine(profile=profile, seed=1)
+        assert eng._hand(BACKSPACE) == "right"
+        assert 7 <= eng._finger(BACKSPACE) <= 10
 
 
 def test_a_run_of_backspaces_is_a_same_finger_sequence():
@@ -441,7 +447,8 @@ def test_a_run_of_backspaces_is_a_same_finger_sequence():
 
 
 def test_newline_is_handled_like_a_key():
-    engine = TimingEngine(seed=1)
+    assert te.finger_of("\n") == te.ENTER_FINGER
+    engine = TimingEngine(profile="expert", seed=1)
     assert engine._hand("\n") == "right"
     assert engine._finger("\n") == te.ENTER_FINGER
     timing = type_out(engine, "a\nb")[-1]
@@ -452,25 +459,53 @@ def test_newline_is_handled_like_a_key():
 
 
 def test_rollover_only_happens_between_opposite_hands(prose):
-    engine = TimingEngine(seed=2)
-    engine.calibrate(prose * 4)
-    previous = None
-    for char in prose * 4:
-        timing = engine.next_keystroke(char)
-        if timing.rollover:
-            assert previous is not None
-            hands = {engine._hand(previous), engine._hand(char)}
-            assert len(hands) == 2
-            assert "unknown" not in hands
-        previous = char
+    # Novice/slow only roll over on opposite-hand or thumb transitions;
+    # average/fast/expert also permit same-hand different-finger rolls,
+    # while NEVER rolling over same-finger or unknown-hand transitions.
+    for profile in ("novice", "slow"):
+        engine = TimingEngine(profile=profile, seed=2)
+        engine.calibrate(prose * 4)
+        previous = None
+        for char in prose * 4:
+            timing = engine.next_keystroke(char)
+            if timing.rollover:
+                assert previous is not None
+                hands = {engine._hand(previous), engine._hand(char)}
+                assert len(hands) == 2
+                assert "unknown" not in hands
+            previous = char
+
+    for profile in ("average", "fast", "expert"):
+        engine = TimingEngine(profile=profile, seed=2)
+        engine.calibrate(prose * 4)
+        previous = None
+        for char in prose * 4:
+            timing = engine.next_keystroke(char)
+            if timing.rollover:
+                assert previous is not None
+                assert "unknown" not in {engine._hand(previous), engine._hand(char)}
+                pf, cf = engine._finger(previous), engine._finger(char)
+                assert pf != 0 and cf != 0 and pf != cf
+            previous = char
 
 
 def test_rollover_overlap_stays_within_the_documented_range(prose):
+    # Mechanistic co-articulation rollover extends previous dwell by at most
+    # a tiny bounded inertial lag (<= _MAX_INERTIAL_OVERLAP_MS) and never
+    # stretches previous dwell past engine._dwell_cap.
     engine = TimingEngine(seed=2)
-    low, high = te.ROLLOVER_OVERLAP_RANGE
+    prev_dwell = None
+    saw_rollover = False
     for timing in type_out(engine, prose * 4):
-        if timing.rollover:
-            assert low <= timing.prev_overlap_ms <= high
+        if timing.rollover and prev_dwell is not None:
+            saw_rollover = True
+            assert timing.iki_ms < prev_dwell
+            natural = prev_dwell - timing.iki_ms
+            inertia = timing.prev_overlap_ms - natural
+            assert -1e-9 <= inertia <= te._MAX_INERTIAL_OVERLAP_MS + 1e-9
+            assert prev_dwell + inertia <= engine._dwell_cap + 1e-6
+        prev_dwell = timing.dwell_ms
+    assert saw_rollover
 
 
 def test_key_timing_rollover_property():
@@ -557,14 +592,24 @@ def test_within_document_factor_at_the_clock():
     # At time zero the warmup is fully present and fatigue absent.
     assert engine._within_document_factor() == pytest.approx(1.10)
     engine._active_ms = 600_000.0  # ten minutes of active typing
+    engine._fatigue_ms = 600_000.0
+    expected_fatigue = 1.0 + (te._FATIGUE_SATURATION_MULT * 0.03) * (
+        1.0 - math.exp(-600_000.0 / te._FATIGUE_TAU_MS)
+    )
     assert engine._within_document_factor() == pytest.approx(
-        1.03 * (1.0 + 0.10 * math.exp(-24.0))
+        expected_fatigue * (1.0 + 0.10 * math.exp(-24.0))
+    )
+    # Over multi-hour typing fatigue saturates smoothly at 1 + cap.
+    engine._fatigue_ms = 1e9
+    assert engine._within_document_factor() == pytest.approx(
+        1.0 + te._FATIGUE_SATURATION_MULT * 0.03, abs=1e-4
     )
     # Both disabled: no factor and no clock dependence at all.
     plain = TimingEngine(
         seed=0, warmup_strength=0.0, fatigue_rate=0.0
     )
     plain._active_ms = 600_000.0
+    plain._fatigue_ms = 600_000.0
     assert plain._within_document_factor() == 1.0
 
 
@@ -1060,20 +1105,44 @@ def test_shift_continuity_and_lead_lag_timings():
 
 def test_backspace_burst_acceleration_autorepeat_braking_and_resume():
     initial_ikis = []
-    burst_ikis = []
+    tap_burst_ikis = []
+    hold_delay_ikis = []
     autorepeat_ikis = []
     brake_ikis = []
     initial_dwells = []
-    burst_dwells = []
+    tap_burst_dwells = []
     resume_ikis = []
     normal_ikis = []
 
     for seed in range(25):
-        eng = TimingEngine(profile="average", seed=seed, warmup_strength=0.0, fatigue_rate=0.0)
+        # Short 4-char tap-mode burst: verifies manual tap acceleration & lighter burst dwell.
+        tap_eng = TimingEngine(profile="average", seed=seed, warmup_strength=0.0, fatigue_rate=0.0)
+        for ch in "hello world ":
+            tap_eng.next_keystroke(ch)
+        for idx in range(4):
+            t = tap_eng.next_keystroke(
+                BACKSPACE,
+                is_backspace=True,
+                role="correction",
+                tag="typo_backspace",
+                run_index=idx,
+                run_length=4,
+            )
+            if idx == 0:
+                initial_ikis.append(t.iki_ms)
+                initial_dwells.append(t.dwell_ms)
+            else:
+                tap_burst_ikis.append(t.iki_ms)
+                tap_burst_dwells.append(t.dwell_ms)
+
+        # 12-char revision wipe on expert (90%+ held-repeat): idx 0 reach,
+        # idx 1 OS initial typematic delay (300-480ms), idx 2.. repeat ticks
+        # (42-55ms), optional visual braking tail, then post-correction resume.
+        eng = TimingEngine(profile="expert", seed=seed, warmup_strength=0.0, fatigue_rate=0.0)
         for ch in "hello world ":
             eng.next_keystroke(ch)
-        # 10-char revision wipe: idx 0 reach, 1..4 burst, 5..7 auto-repeat, 8..9 braking.
-        run_len = 10
+        run_len = 12
+        run_timings = []
         for idx in range(run_len):
             t = eng.next_keystroke(
                 BACKSPACE,
@@ -1083,31 +1152,35 @@ def test_backspace_burst_acceleration_autorepeat_braking_and_resume():
                 run_index=idx,
                 run_length=run_len,
             )
-            if idx == 0:
-                initial_ikis.append(t.iki_ms)
-                initial_dwells.append(t.dwell_ms)
-            elif 1 <= idx <= 4:
-                burst_ikis.append(t.iki_ms)
-                burst_dwells.append(t.dwell_ms)
-            elif 5 <= idx <= 7:
-                autorepeat_ikis.append(t.iki_ms)
-            else:
-                brake_ikis.append(t.iki_ms)
+            assert t.dwell_ms >= te.DWELL_FLOOR
+            run_timings.append(t)
+
+        if eng._bs_run_held:
+            hold_delay_ikis.append(run_timings[1].iki_ms)
+            repeat_end = run_len - eng._bs_brake_tail
+            for idx in range(2, repeat_end):
+                autorepeat_ikis.append(run_timings[idx].iki_ms)
+                # Zero self-clipping: repeat tick strictly exceeds prior dwell.
+                assert run_timings[idx].iki_ms > run_timings[idx - 1].dwell_ms
+            for idx in range(repeat_end, run_len):
+                brake_ikis.append(run_timings[idx].iki_ms)
 
         # First resumed char gets post-correction return-to-home slowing.
         t_resume = eng.next_keystroke("t")
         resume_ikis.append(t_resume.iki_ms)
 
         # Compare against a matched engine that never backspaced.
-        ctrl = TimingEngine(profile="average", seed=seed, warmup_strength=0.0, fatigue_rate=0.0)
+        ctrl = TimingEngine(profile="expert", seed=seed, warmup_strength=0.0, fatigue_rate=0.0)
         for ch in "hello world ":
             ctrl.next_keystroke(ch)
         normal_ikis.append(ctrl.next_keystroke("t").iki_ms)
 
-    assert statistics.mean(burst_ikis) < statistics.mean(initial_ikis)
-    assert statistics.mean(burst_dwells) < statistics.mean(initial_dwells)
-    assert all(40.0 <= v <= 50.0 for v in autorepeat_ikis)
-    assert statistics.mean(brake_ikis) > statistics.mean(autorepeat_ikis) * 2.0
+    assert statistics.mean(tap_burst_ikis) < statistics.mean(initial_ikis)
+    assert statistics.mean(tap_burst_dwells) < statistics.mean(initial_dwells)
+    assert len(hold_delay_ikis) >= 15
+    assert all(250.0 <= v <= 550.0 for v in hold_delay_ikis)
+    assert all(42.0 <= v <= 56.0 for v in autorepeat_ikis)
+    assert brake_ikis and statistics.mean(brake_ikis) > statistics.mean(autorepeat_ikis) * 2.0
     assert statistics.mean(resume_ikis) > statistics.mean(normal_ikis) * 1.15
 
 
@@ -1159,10 +1232,17 @@ def test_same_finger_non_repeat_enforces_physical_flight_floor():
 
 
 def test_public_finger_of_matches_engine_methods():
-    engine = TimingEngine(seed=0)
     samples = ["a", "A", "!", " ", "\t", "\n", "\r", BACKSPACE, "b", "n", "日"]
-    for ch in samples:
-        assert te.finger_of(ch) == engine.finger_of(ch) == engine._finger(ch)
+    # Touch-typing profiles (fast/expert) match the canonical 10-finger map exactly.
+    for prof in ("fast", "expert"):
+        engine = TimingEngine(profile=prof, seed=0)
+        for ch in samples:
+            assert te.finger_of(ch) == engine.finger_of(ch) == engine._finger(ch)
+    # Every profile agrees between engine.finger_of and engine._finger.
+    for prof in te.PROFILE_NAMES:
+        engine = TimingEngine(profile=prof, seed=0)
+        for ch in samples:
+            assert engine.finger_of(ch) == engine._finger(ch)
 
 
 # --- Additional validation edge cases ---------------------------------------
@@ -1336,15 +1416,16 @@ def test_needs_shift_is_ascii_only_us_qwerty():
 
 def test_backspace_burst_gumbel_cumulant_is_unbiased():
     engine = TimingEngine(profile="novice", seed=42)
-    burst_sigma = 0.45 * engine._sigma_e
-    expected_mu = (
-        math.lgamma(1.0 - burst_sigma) - burst_sigma * float(np.euler_gamma)
-    )
+    expected_mu = engine._noise_cumulant(0.45)
     assert engine._mu_e_burst == pytest.approx(expected_mu, rel=1e-12)
+    assert engine._mu_e == pytest.approx(engine._noise_cumulant(1.0), rel=1e-12)
 
-    # Monte Carlo verification: E[exp(0.45 * e - _mu_e_burst)] == 1.0.
-    draws = [math.exp(0.45 * engine._sample_noise() - engine._mu_e_burst) for _ in range(40_000)]
-    assert statistics.mean(draws) == pytest.approx(1.0, abs=0.015)
+    # Monte Carlo verification: E[exp(0.45 * e - _mu_e_burst)] == 1.0 and E[exp(e - _mu_e)] == 1.0.
+    raw_draws = [engine._sample_noise() for _ in range(50_000)]
+    burst_draws = [math.exp(0.45 * e - engine._mu_e_burst) for e in raw_draws]
+    full_draws = [math.exp(e - engine._mu_e) for e in raw_draws]
+    assert statistics.mean(burst_draws) == pytest.approx(1.0, abs=0.015)
+    assert statistics.mean(full_draws) == pytest.approx(1.0, abs=0.015)
 
 
 def test_dead_write_only_attributes_are_removed():
