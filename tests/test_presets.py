@@ -14,19 +14,24 @@ from typepyyy import presets
 from typepyyy.emit_common import iter_timeline
 
 
+def _reconstruct_keystrokes(keystrokes: list[dict]) -> str:
+    buffer: list[str] = []
+    for key in keystrokes:
+        if key["kind"] == "backspace":
+            if buffer:
+                buffer.pop()
+        else:
+            buffer.append(key["char"])
+    return "".join(buffer)
+
+
 @pytest.mark.parametrize("preset", presets.list_presets(), ids=lambda p: p.slug)
 def test_setup_generates_its_sample_and_valid_emission_options(preset):
     record = main.generate_full_output(
         preset.sample_text,
         **gui_state.collect_parameters(preset.to_gui_parameters()),
     )
-    text = []
-    for key in record["keystrokes"]:
-        if key["kind"] == "backspace":
-            text.pop()
-        else:
-            text.append(key["char"])
-    assert "".join(text) == preset.sample_text
+    assert _reconstruct_keystrokes(record["keystrokes"]) == preset.sample_text
     options = gui_state.collect_emit_options(preset.to_gui_emit_options())
     assert (options is not None) == preset.emit_enabled
     if options:
@@ -36,13 +41,20 @@ def test_setup_generates_its_sample_and_valid_emission_options(preset):
 
 def test_confirmed_paragraph_uses_the_successful_live_record_settings():
     preset = presets.get_preset("confirmed")
-    record = main.generate_full_output(
-        preset.sample_text,
-        **gui_state.collect_parameters(preset.to_gui_parameters()),
-    )
-    assert len(record["keystrokes"]) == 1023
-    assert sum(k["kind"] == "backspace" for k in record["keystrokes"]) == 134
+    params = gui_state.collect_parameters(preset.to_gui_parameters())
+    record = main.generate_full_output(preset.sample_text, **params)
+    repeat = main.generate_full_output(preset.sample_text, **params)
+
     assert record["target_text"] == "\n\n" + presets.PARAGRAPH
+    assert _reconstruct_keystrokes(record["keystrokes"]) == record["target_text"]
+    assert repeat["keystrokes"] == record["keystrokes"]
+
+    backspaces = sum(k["kind"] == "backspace" for k in record["keystrokes"])
+    assert backspaces > 0
+    assert len(record["keystrokes"]) == len(record["target_text"]) + 2 * backspaces
+
+    assert record["metadata"]["seed"] == 23
+    assert record["metadata"]["typo_rate"] == pytest.approx(0.06)
     assert preset.emit_speed == 2.5
     assert preset.emit_max_gap_s is None
 
