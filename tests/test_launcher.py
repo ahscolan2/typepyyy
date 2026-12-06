@@ -753,6 +753,7 @@ def test_launcher_rejects_windows_reparse_point_junctions(tmp_path, monkeypatch)
             return types.SimpleNamespace(
                 st_mode=stat.S_IFDIR | 0o700,
                 st_file_attributes=presets._FILE_ATTRIBUTE_REPARSE_POINT,
+                st_reparse_tag=0,
             )
         return st
 

@@ -345,6 +345,7 @@ def test_ensure_private_dir_refuses_windows_reparse_point_junction(
             return types.SimpleNamespace(
                 st_mode=stat.S_IFDIR | 0o700,
                 st_file_attributes=presets._FILE_ATTRIBUTE_REPARSE_POINT,
+                st_reparse_tag=0,
             )
         return st
 
