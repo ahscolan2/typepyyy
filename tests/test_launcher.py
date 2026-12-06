@@ -13,6 +13,7 @@ import types
 
 import pytest
 
+import typepyyy
 from typepyyy import gui_state, launcher, presets, timing_engine
 
 
@@ -159,6 +160,7 @@ def test_launcher_main_logs_crash_and_shows_dialog_when_windowed(monkeypatch, tm
     fake_gui = types.ModuleType("typepyyy.gui")
     fake_gui.main = lambda: (_ for _ in ()).throw(RuntimeError("tk init boom"))
     monkeypatch.setitem(sys.modules, "typepyyy.gui", fake_gui)
+    monkeypatch.setattr(typepyyy, "gui", fake_gui, raising=False)
 
     assert launcher.main([]) == 1
     assert shown and "tk init boom" in shown[0]
@@ -215,6 +217,7 @@ def _stub_gui_and_tk(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "tkinter", fake_tk)
     monkeypatch.setitem(sys.modules, "typepyyy.gui", fake_gui)
+    monkeypatch.setattr(typepyyy, "gui", fake_gui, raising=False)
 
 
 def test_run_self_test_verifies_all_five_profiles(monkeypatch, tmp_path):
