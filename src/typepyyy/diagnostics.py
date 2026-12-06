@@ -8,6 +8,7 @@ from collections.abc import Sequence
 import math
 from typing import Any, Optional
 
+from typepyyy import benchmark
 from typepyyy import macro_scripter as ms
 from typepyyy import pipeline
 from typepyyy import replay
@@ -385,7 +386,14 @@ def estimate_typing_duration_s(
     effective_session_chars = (
         session_chars
         if session_chars is not None
-        else int(0.5 * sum(ms.SESSION_MINUTES_RANGE) * ms.NOMINAL_COMPOSITION_CPM)
+        else max(
+            1,
+            int(
+                0.5
+                * sum(ms.SESSION_MINUTES_RANGE)
+                * ms.effective_composition_cpm(profile)
+            ),
+        )
     )
     expected_gaps = (
         int((chars - 1.0) // effective_session_chars)
@@ -875,6 +883,46 @@ def summarize_realism(
 
     emit_duration_s = round(emit_duration_s, 3) + 0.0
 
+    # Lightweight cognitive/forensic summary fields (computed directly from
+    # valid keystroke dicts without triggering legacy fallback scans).
+    valid_ks = [ev for ev in keystrokes if isinstance(ev, dict)]
+    if valid_ks:
+        verbatim_rev_rate = round(
+            _clean_float(benchmark.verbatim_revision_rate(valid_ks), 0.0), 4
+        ) + 0.0
+        raw_pb_cv, raw_pb_skew = benchmark.measure_p_burst_shape(valid_ks)
+        p_burst_cv = round(_clean_float(raw_pb_cv, 0.0), 4) + 0.0
+        p_burst_skew = round(_clean_float(raw_pb_skew, 0.0), 4) + 0.0
+        pause_hier = benchmark.measure_pause_hierarchy(valid_ks)
+        pause_hierarchy_medians_ms = {
+            k: round(_clean_float(pause_hier["medians_ms"].get(k), 0.0), 3) + 0.0
+            for k in ("between_word", "clause", "sentence", "paragraph")
+        }
+        pause_pct_over_2s = {
+            k: round(_clean_float(pause_hier["pct_over_2s"].get(k), 0.0), 2) + 0.0
+            for k in ("between_word", "clause", "sentence", "paragraph")
+        }
+        prose_segs = benchmark._prose_motor_segments(valid_ks)
+        prose_motor = [v for seg in prose_segs for v in seg]
+        dfa_val = round(_clean_float(benchmark.dfa_alpha(prose_motor), 0.0), 4) + 0.0
+    else:
+        verbatim_rev_rate = 0.0
+        p_burst_cv = 0.0
+        p_burst_skew = 0.0
+        pause_hierarchy_medians_ms = {
+            "between_word": 0.0,
+            "clause": 0.0,
+            "sentence": 0.0,
+            "paragraph": 0.0,
+        }
+        pause_pct_over_2s = {
+            "between_word": 0.0,
+            "clause": 0.0,
+            "sentence": 0.0,
+            "paragraph": 0.0,
+        }
+        dfa_val = 0.0
+
     return {
         "profile": profile,
         "profile_label": profile_label,
@@ -902,11 +950,13 @@ def summarize_realism(
         "rollover_rate": rollover_rate,
         "rollover_pct": round(rollover_rate * 100.0, 1) + 0.0,
         "lag1_autocorrelation": lag1_autocorrelation,
+        "dfa_alpha": dfa_val,
         "typo_keystrokes": typo_keystrokes,
         "correction_backspaces": correction_backspaces,
         "revision_deleted_chars": revision_deleted_chars,
         "deletion_ratio": deletion_ratio,
         "deletion_ratio_pct": round(deletion_ratio * 100.0, 1) + 0.0,
+        "verbatim_revision_rate": verbatim_rev_rate,
         "pauses": pauses,
         "thinking_pauses": thinking_pauses,
         "typo_pauses": typo_pauses,
@@ -914,8 +964,12 @@ def summarize_realism(
         "long_pauses_2s": long_pauses_2s,
         "total_pause_ms": total_pause_ms,
         "pause_time_ratio": pause_time_ratio,
+        "pause_hierarchy_medians_ms": pause_hierarchy_medians_ms,
+        "pause_pct_over_2s": pause_pct_over_2s,
         "burst_count": burst_count,
         "mean_burst_chars": mean_burst_chars,
+        "p_burst_cv": p_burst_cv,
+        "p_burst_skew": p_burst_skew,
         "error_kinds": error_kinds,
         "emit_speed": emit_speed,
         "emit_max_gap_s": emit_max_gap_s,
@@ -1139,6 +1193,28 @@ def format_realism_report(
             f"  |  Session gaps: {session_gaps}"
         )
     )
+
+    pb_cv = _clean_float(s.get("p_burst_cv"), 0.0)
+    pb_skew = _clean_float(s.get("p_burst_skew"), 0.0)
+    verb_rate = _clean_float(s.get("verbatim_revision_rate"), 0.0)
+    ph_meds = s.get("pause_hierarchy_medians_ms")
+    ph_sent = (
+        _clean_float(ph_meds.get("sentence"), 0.0)
+        if isinstance(ph_meds, dict)
+        else 0.0
+    )
+    if pb_cv > 0.0 or ph_sent > 0.0:
+        cog_parts = [f"Verbatim rev {100.0 * verb_rate:.1f}%"]
+        if pb_cv > 0.0:
+            cog_parts.append(f"P-burst CV {pb_cv:.2f} (skew {pb_skew:.2f})")
+        if isinstance(ph_meds, dict) and ph_sent > 0.0:
+            ph_word = _clean_float(ph_meds.get("between_word"), 0.0)
+            ph_clause = _clean_float(ph_meds.get("clause"), 0.0)
+            cog_parts.append(
+                f"Medians W/C/S {ph_word:.0f}/{ph_clause:.0f}/{ph_sent:.0f} ms"
+            )
+        lines.append(f"Cognitive:     {'  |  '.join(cog_parts)}")
+
     raw_emit_human = s.get("emit_duration_human")
     if raw_emit_human is None:
         raw_emit_human = format_duration_human(_clean_float(s.get("emit_duration_s"), 0.0))

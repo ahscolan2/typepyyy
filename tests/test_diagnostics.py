@@ -767,3 +767,100 @@ def test_estimate_typing_duration_validation_session_chars_and_max_gap_above_1s(
     assert with_capped_sessions > diagnostics.estimate_typing_duration_s(
         500, "average", emit_max_gap_s=2.0
     )
+
+
+def test_summarize_realism_exposes_cognitive_forensic_fields_and_report_line():
+    prose = f"{presets.PARAGRAPH}\n\n{presets.PARAGRAPH}"
+    record = main.generate_full_output(
+        prose,
+        profile="average",
+        seed=17,
+        typo_rate=0.05,
+        typo_model="rich",
+    )
+    summary = diagnostics.summarize_realism(record)
+    encoded = json.dumps(summary, allow_nan=False)
+    decoded = json.loads(encoded)
+
+    for key in (
+        "verbatim_revision_rate",
+        "p_burst_cv",
+        "p_burst_skew",
+        "pause_hierarchy_medians_ms",
+        "pause_pct_over_2s",
+        "dfa_alpha",
+    ):
+        assert key in decoded
+
+    assert 0.0 <= decoded["verbatim_revision_rate"] <= 1.0
+    assert decoded["p_burst_cv"] > 0.0
+    assert set(decoded["pause_hierarchy_medians_ms"].keys()) == {
+        "between_word", "clause", "sentence", "paragraph",
+    }
+    assert set(decoded["pause_pct_over_2s"].keys()) == {
+        "between_word", "clause", "sentence", "paragraph",
+    }
+    assert decoded["pause_hierarchy_medians_ms"]["paragraph"] > 0.0
+
+    report = diagnostics.format_realism_report(record)
+    assert "Cognitive:" in report
+    assert "Verbatim rev" in report
+    assert "P-burst CV" in report
+    assert diagnostics.format_realism_report(summary) == report
+
+    # Empty / minimal records omit the Cognitive line and stay finite JSON.
+    empty_summary = diagnostics.summarize_realism({})
+    assert empty_summary["verbatim_revision_rate"] == 0.0
+    assert empty_summary["p_burst_cv"] == 0.0
+    assert empty_summary["dfa_alpha"] == 0.0
+    assert "Cognitive:" not in diagnostics.format_realism_report({})
+
+
+def test_estimate_typing_duration_uses_profile_scaled_automatic_sessions():
+    # For a long document where novice crosses its lower automatic session budget
+    # while expert stays in a single session, novice accumulates session gaps earlier.
+    # Novice effective CPM = 71.5 -> mean budget ~3932 chars; expert CPM = 275 -> ~15125 chars.
+    novice_long = diagnostics.estimate_typing_duration_s(8_000, "novice")
+    expert_long = diagnostics.estimate_typing_duration_s(8_000, "expert")
+    assert novice_long > expert_long * 3.0
+
+
+def test_summarize_realism_handles_malformed_and_legacy_keystroke_fields():
+    malformed_cases = [
+        {
+            "keystrokes": [
+                {"kind": "key", "char": "a", "iki_ms": None, "motor_iki_ms": None, "role": "text"}
+            ]
+        },
+        {
+            "keystrokes": [
+                {
+                    "kind": "key",
+                    "char": "a",
+                    "iki_ms": "bad",
+                    "motor_iki_ms": "bad",
+                    "dwell_ms": "bad",
+                    "role": "text",
+                }
+            ]
+        },
+        {"keystrokes": None},
+        {
+            "keystrokes": [
+                None,
+                "bad",
+                {"kind": "key", "char": "a", "iki_ms": True, "motor_iki_ms": False, "role": "text"},
+                {"kind": "key", "char": " ", "iki_ms": float("nan"), "motor_iki_ms": float("inf"), "role": "text"},
+                {"kind": "key", "char": "b", "iki_ms": None, "motor_iki_ms": "bad", "role": "text"},
+            ]
+        },
+    ]
+    for rec in malformed_cases:
+        summary = diagnostics.summarize_realism(rec)
+        encoded = json.dumps(summary, allow_nan=False)
+        decoded = json.loads(encoded)
+        assert decoded["verbatim_revision_rate"] == 0.0
+        assert decoded["p_burst_cv"] == 0.0
+        assert decoded["dfa_alpha"] == 0.0
+        report = diagnostics.format_realism_report(summary)
+        assert report.isascii()
