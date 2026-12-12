@@ -966,8 +966,9 @@ class Application(ttk.Frame):
     def _browse_profile(self) -> None:
         if self._busy:
             return
+        run_id = self._run_id
         path = filedialog.askdirectory(title="Browser profile directory")
-        if path:
+        if path and self._dialog_current(run_id):
             self.browser_profile.set(path)
 
     def _update_char_count(self) -> None:
@@ -991,11 +992,12 @@ class Application(ttk.Frame):
     def _load_file(self) -> None:
         if self._busy:
             return
+        run_id = self._run_id
         path = filedialog.askopenfilename(
             title="Load text from a file",
             filetypes=[("Text files", "*.txt *.md"), ("All files", "*.*")],
         )
-        if not path:
+        if not path or not self._dialog_current(run_id):
             return
         try:
             content = load_text(f"@{path}", max_bytes=MAX_INPUT_BYTES)
@@ -1011,6 +1013,8 @@ class Application(ttk.Frame):
                     "files into the editor may feel slow. Continue?"
                 ),
             )
+            if not self._dialog_current(run_id):
+                return
             if not proceed:
                 self.status.set("Cancelled loading large file.")
                 return
@@ -1030,8 +1034,25 @@ class Application(ttk.Frame):
     def _worker_alive(self) -> bool:
         return self._worker_thread is not None and self._worker_thread.is_alive()
 
+    def _start_worker(self) -> None:
+        try:
+            self._worker_thread.start()
+        except (RuntimeError, OSError) as exc:
+            self._worker_thread = None
+            self._busy = False
+            self._set_busy_controls(False)
+            self.status.set("Worker could not start.")
+            messagebox.showerror("Worker could not start", str(exc))
+
+    def _dialog_current(self, run_id: int) -> bool:
+        """Modal dialogs pump Tk, so a run or shutdown may have intervened."""
+        return (
+            not self._closing and run_id == self._run_id
+            and not self._busy and not self._worker_alive() and bool(self.winfo_exists())
+        )
+
     def _generate(self) -> None:
-        if self._busy or self._worker_alive():
+        if self._closing or self._busy or self._worker_alive():
             return
 
         text = self._current_text()
@@ -1085,16 +1106,17 @@ class Application(ttk.Frame):
             ),
             daemon=True,
         )
-        self._worker_thread.start()
+        self._start_worker()
 
     def _replay_record(self) -> None:
-        if self._busy or self._worker_alive():
+        if self._closing or self._busy or self._worker_alive():
             return
         record = self._record
         if record is None:
             messagebox.showinfo("Nothing to replay", "Generate a record first.")
             return
         if not self._record_is_current():
+            run_id = self._run_id
             proceed = messagebox.askyesno(
                 "Record out of date",
                 (
@@ -1102,6 +1124,8 @@ class Application(ttk.Frame):
                     "was generated. Replay the previously generated record anyway?"
                 ),
             )
+            if not self._dialog_current(run_id):
+                return
             if not proceed:
                 self.status.set(
                     "Replay cancelled. Generate a new record to match current inputs."
@@ -1155,7 +1179,7 @@ class Application(ttk.Frame):
             ),
             daemon=True,
         )
-        self._worker_thread.start()
+        self._start_worker()
 
     def _stop(self) -> None:
         self._stop_requested.set()
@@ -1314,10 +1338,13 @@ class Application(ttk.Frame):
                             if not self._closing and self.winfo_exists():
                                 self._set_busy_controls(False)
                     continue
-                self._busy = False
-                if self._worker_thread is not None and not self._worker_thread.is_alive():
+                if self._worker_alive():
+                    # The terminal queue message can precede actual thread exit.
+                    self._recovering_from_ui_error = True
+                else:
+                    self._busy = False
                     self._worker_thread = None
-                self._set_busy_controls(False)
+                    self._set_busy_controls(False)
                 if emission is not None:
                     reason = emission.get("reason")
                     if reason == "focus_changed":
@@ -1326,6 +1353,10 @@ class Application(ttk.Frame):
                         msg = "Replay stopped: no target editor window was focused. Record available to save."
                     elif reason == "self_window":
                         msg = "Replay stopped: Typepyyy remained focused. Focus your editor first."
+                    elif reason == "url_changed":
+                        msg = "Replay stopped because the document changed. Check the original before retrying."
+                    elif reason == "modifiers_held":
+                        msg = "Replay stopped because a modifier key was held. Release it and try again."
                     elif emission.get("aborted"):
                         msg = "Replay stopped. Record available to save."
                     else:
@@ -1379,9 +1410,10 @@ class Application(ttk.Frame):
         extension = FORMAT_EXTENSIONS[fmt]
         try:
             initial_dir = str(get_default_output_dir(create=True))
-        except OSError:
+        except (OSError, ValueError):
             initial_dir = str(Path.home())
 
+        run_id = self._run_id
         path = filedialog.asksaveasfilename(
             title="Save output",
             defaultextension=extension,
@@ -1390,7 +1422,7 @@ class Application(ttk.Frame):
             filetypes=[(f"{fmt} output", f"*{extension}"), ("All files", "*.*")],
             confirmoverwrite=False,
         )
-        if not path:
+        if not path or not self._dialog_current(run_id):
             return
         out_path = Path(path)
         if out_path.is_dir():
@@ -1405,6 +1437,8 @@ class Application(ttk.Frame):
                 "File exists", f"{out_path.name} already exists. Overwrite it?"
             ):
                 return
+            if not self._dialog_current(run_id):
+                return
             overwrite = True
         try:
             write_output(out_path, render_output(record, fmt), overwrite=overwrite)
@@ -1417,7 +1451,7 @@ class Application(ttk.Frame):
             else:
                 messagebox.showerror("Could not save", str(exc))
             return
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             messagebox.showerror("Could not save", str(exc))
             return
         self.status.set(f"Saved to {out_path.name}")

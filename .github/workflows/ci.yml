@@ -208,7 +208,10 @@ jobs:
           $psi.ArgumentList.Add("--self-test")
           $psi.ArgumentList.Add($report)
           $proc = [System.Diagnostics.Process]::Start($psi)
-          $proc.WaitForExit()
+          if (-not $proc.WaitForExit(120000)) {
+            $proc.Kill($true)
+            throw "Frozen self-test exceeded two minutes"
+          }
           if (Test-Path $report) {
             Get-Content $report
           } else {
@@ -232,5 +235,6 @@ jobs:
             dist/Typepyyy.exe.sha256
             dist/build-info.json
             dist/THIRD_PARTY_LICENSES.txt
+            dist/LICENSE
             dist/self-test-result.json
           retention-days: 14

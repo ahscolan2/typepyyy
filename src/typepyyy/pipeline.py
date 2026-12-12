@@ -83,7 +83,7 @@ MIN_POLLING_HZ = 1.0
 MAX_POLLING_HZ = 100_000.0
 
 
-def _validate_polling_hz(polling_hz: object) -> float:
+def validate_polling_hz(polling_hz: object) -> float:
     """Validate optional USB HID polling frequency in Hz (0.0 disables)."""
     if isinstance(polling_hz, bool) or not isinstance(polling_hz, (int, float)):
         raise ValueError(
@@ -106,39 +106,46 @@ def _validate_polling_hz(polling_hz: object) -> float:
     return val
 
 
+def _surviving_indices(script: list[ScriptEvent]) -> list[int]:
+    """Map final text offsets back to the strokes that produced them."""
+    indices: list[int] = []
+    for i, event in enumerate(script):
+        if event.op == ms.OP_TYPE:
+            indices.append(i)
+        elif event.op == ms.OP_DELETE and event.count:
+            del indices[-event.count:]
+    return indices
+
+
 def _extract_script_word_contexts(
-    script: list[ScriptEvent],
+    script: list[ScriptEvent], survivors: Optional[list[int]] = None,
 ) -> list[tuple[Optional[str], Optional[int]]]:
-    """Pre-scan `script` to attach `(word_context, word_pos)` to each OP_TYPE event."""
-    n = len(script)
-    contexts: list[tuple[Optional[str], Optional[int]]] = [(None, None)] * n
-    i = 0
-    while i < n:
-        ev = script[i]
-        if (
-            ev.op != ms.OP_TYPE
-            or ev.char is None
-            or ev.char == BACKSPACE
-            or ev.char.isspace()
-        ):
-            i += 1
-            continue
-        start = i
-        chars: list[str] = []
-        while i < n:
-            cur = script[i]
-            if (
-                cur.op != ms.OP_TYPE
-                or cur.char is None
-                or cur.char == BACKSPACE
-                or cur.char.isspace()
-            ):
-                break
-            chars.append(cur.char)
-            i += 1
-        word = "".join(chars)
-        for pos in range(i - start):
-            contexts[start + pos] = (word, pos)
+    """Preserve word positions through mid-word corrections and hesitations."""
+    contexts: list[tuple[Optional[str], Optional[int]]] = [(None, None)] * len(script)
+
+    def annotate(indices: Sequence[int]) -> None:
+        token: list[int] = []
+
+        def flush() -> None:
+            if token:
+                word = "".join(script[i].char for i in token)
+                for pos, i in enumerate(token):
+                    contexts[i] = (word, pos)
+                token.clear()
+
+        for i in indices:
+            ev = script[i]
+            if ev.op != ms.OP_TYPE or not ev.char or ev.char == BACKSPACE or ev.char.isspace():
+                flush()
+            else:
+                token.append(i)
+        flush()
+
+    # Deleted drafts retain their own local context. Surviving characters
+    # get the completed word, including any prefix typed before the repair.
+    if any(ev.op == ms.OP_DELETE for ev in script):
+        annotate(range(len(script)))
+    annotate(_surviving_indices(script) if survivors is None else survivors)
     return contexts
 
 
@@ -182,7 +189,8 @@ def _quantize_timeline_hid(
     # per event: snap + fallback for keydown and keyup).
     n_events = len(events)
     jitter_arr = np.clip(
-        rng.normal(0.0, 0.35, size=4 * n_events + 16), -jitter_cap, jitter_cap
+        rng.normal(0.0, min(0.35, period * 0.15), size=4 * n_events + 16),
+        -jitter_cap, jitter_cap
     )
     jitters = jitter_arr.tolist()
     j_idx = 0
@@ -289,9 +297,10 @@ def _quantize_timeline_hid(
             if prev_f_up is not None and prev_f_up > min_kd:
                 min_kd = prev_f_up
 
+        # Propagate forced movement to subsequent targets, particularly
+        # when coarse polling forces a same-finger release onto a later tick.
+        clock_shift = max(clock_shift, min_kd - orig_kd)
         desired_kd = orig_kd + clock_shift
-        if desired_kd < min_kd:
-            desired_kd = min_kd
         new_kd = _snap(desired_kd)
         if new_kd < min_kd:
             new_kd = _next_tick_at_or_after(min_kd)
@@ -491,15 +500,20 @@ def build_timeline(
     polling_hz: float = 0.0,
 ) -> Timeline:
     """Place keys and silences on one clock, including leading/trailing waits."""
-    polling_hz = _validate_polling_hz(polling_hz)
+    polling_hz = validate_polling_hz(polling_hz)
     all_keys = script_key_sequence(script)
-    typed_chars = [e.char for e in script if e.op == ms.OP_TYPE]
+    survivors = _surviving_indices(script)
     # Calibrate on the typed character stream when long enough to form at least
     # MIN_CALIBRATION_DIGRAPHS digraphs so multi-char backspace bursts (which
     # execute in a separate burst/auto-repeat regime) do not distort the prose
     # digraph variance/autocorrelation estimate.
     min_typed_chars = te.MIN_CALIBRATION_DIGRAPHS + 1
-    cal_seq = typed_chars if len(typed_chars) >= min_typed_chars else all_keys
+    if len(survivors) >= min_typed_chars:
+        # Never fuse abandoned drafts with replacements into phantom words.
+        cal_seq = [script[i].char for i in survivors]
+    else:
+        typed_chars = [e.char for e in script if e.op == ms.OP_TYPE]
+        cal_seq = typed_chars if len(typed_chars) >= min_typed_chars else all_keys
     pass_context = _supports_keystroke_context(engine.next_keystroke)
     pass_word_context = (
         pass_context
@@ -512,7 +526,7 @@ def build_timeline(
         engine.calibrate(cal_seq)
 
     word_contexts = (
-        _extract_script_word_contexts(script) if pass_word_context else None
+        _extract_script_word_contexts(script, survivors) if pass_word_context else None
     )
     pass_pause_ms = _accepts_kwarg(engine.reset_context, "pause_ms")
     pass_gap_ms = _accepts_kwarg(engine.reset_speed, "gap_ms")
@@ -996,7 +1010,7 @@ def generate(
     if not isinstance(text, str):
         raise TypeError(f"text must be str, got {type(text).__name__}")
 
-    polling_hz = _validate_polling_hz(polling_hz)
+    polling_hz = validate_polling_hz(polling_hz)
     seed = validate_seed(seed)
     if seed is None:
         seed = secrets.randbelow(2**32)

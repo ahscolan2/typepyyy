@@ -1,5 +1,7 @@
 # Live editor checks
 
+## Earlier desktop tests recorded by the project
+
 Google Docs in a normal, logged-in Chrome window on Windows 11 accepted both
 desktop replay samples below. The paragraph output was visually confirmed,
 exercising real typing, mistakes, Backspace corrections, punctuation, and
@@ -20,7 +22,7 @@ variations to tune in your editor; four additional preview-only setups
 typist**, and **Expert speed typist**) exercise the 5-profile `rich` model and
 can be switched to live replay in the GUI.
 
-## Packaged Windows app
+### Packaged Windows app
 
 The one-file Windows executable was verified outside the source directory
 through its visible GUI. Preview generation and setup selection worked;
@@ -66,9 +68,43 @@ built into both emitters (see [editor replay](replay.md) for full details):
   typing via `pynput`; test under an X11/XWayland session or use `--emit docs`.
 - **Google Docs save confirmation:** After typing finishes, `docs_emitter`
   waits for Google Docs' 1.2 s debounce and polls up to 30 seconds for a
-  visible saved indicator or a fresh `2xx` `/document/.../save` response,
+  newly observed saved state or a fresh `2xx` `/document/.../save` response
+  for the requested document,
   raising an error if saving is not confirmed.
 
 Automated browser login was rejected by Google in the tested environment. The
-verified route uses desktop replay into a normal browser window. The direct
-browser backend and Microsoft Word have not been verified live.
+verified route uses desktop replay into a normal browser window. The Google
+Docs browser integration and Microsoft Word were outside the local Quill test.
+
+## Reproducible local browser test
+
+The opt-in test uses installed Chrome, a fresh profile, Playwright's Chromium
+sandbox and Quill 2.0.3. It serves the editor from local files, blocks other
+page requests and saves the Quill document in the test context's local storage.
+No Google account or operating-system keystrokes are involved.
+
+With the virtual environment active, run these PowerShell commands from the
+repository. The temporary directory keeps npm dependencies out of the source.
+
+```powershell
+python -m pip install -e ".[dev,docs]"
+$quill = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+npm.cmd install --prefix $quill --ignore-scripts --no-audit --no-fund quill@2.0.3
+$env:TYPEPYYY_QUILL_DIST = Join-Path $quill 'node_modules/quill/dist'
+python -m pytest -q -s tests/test_live_browser.py
+```
+
+On Windows with Chrome 158.0.8127.109 the rich sample at seed 3 and typo rate
+0.13 took about 15.5 seconds at 1x and 6.2 seconds at 2.5x. The test compared
+all 32 edits, including five Backspaces, and the reopened text in both runs.
+
+```text
+NASA! A café.
+Book 42?
+```
+
+The first correction went from `NZS` back to `N` and then to `NASA`.
+A separate cancellation during an uppercase chord left only `N` with no keys
+held. After reload the next replay appended `ext.`, and the saved document
+reopened as `Next.`. These results cover the browser dispatch path in
+`replay_in_page`. They do not verify Google sign-in or cloud persistence.

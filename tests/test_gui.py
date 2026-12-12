@@ -117,6 +117,7 @@ def test_defaults_match_the_cli_parser():
         "fatigue_rate": args.fatigue_rate,
         "warmup_strength": args.warmup_strength,
         "familiarity_boost": args.familiarity_boost,
+        "polling_hz": args.polling_hz,
     }
 
 
@@ -141,6 +142,7 @@ def test_collect_parameters_parses_every_field():
         "fatigue_rate": "0.1",
         "warmup_strength": "0.0",
         "familiarity_boost": "0.15",
+        "polling_hz": "125",
     })
     assert gui_state.collect_parameters(raw) == {
         "profile": "fast",
@@ -154,6 +156,7 @@ def test_collect_parameters_parses_every_field():
         "fatigue_rate": 0.1,
         "warmup_strength": 0.0,
         "familiarity_boost": 0.15,
+        "polling_hz": 125.0,
     }
 
 
@@ -161,6 +164,7 @@ def test_collect_parameters_parses_every_field():
     "key, bad, fragment",
     [
         ("seed", "four", "Seed"),
+        ("polling_hz", "0.01", "Keyboard polling"),
         ("typo_rate", "1.5", "Typo rate"),
         ("typo_rate", "-0.1", "Typo rate"),
         ("typo_rate", "often", "Typo rate"),
@@ -1115,6 +1119,7 @@ def test_record_matches_inputs_checks_text_and_all_eleven_generator_fields():
         ("fatigue_rate", "0.08"),
         ("warmup_strength", "0.25"),
         ("familiarity_boost", "0.20"),
+        ("polling_hz", "125"),
     )
     for key, value in edits:
         changed = dict(raw_params, **{key: value})
@@ -1506,3 +1511,57 @@ def test_gui_drain_keeps_busy_during_error_dialog_and_waits_for_live_worker_on_u
     finally:
         gate.set()
         worker.join(timeout=5.0)
+
+
+def test_session_setting_includes_capped_breaks_in_gui_estimate():
+    setup = gui_state.presets.get_preset("breaks")
+    params = setup.to_gui_parameters()
+    options = setup.to_gui_emit_options()
+    text = "word " * 140
+    estimate, _ = gui_state.estimate_duration_for_gui(text, params, options)
+    params["session_chars"] = ""
+    continuous, _ = gui_state.estimate_duration_for_gui(text, params, options)
+    assert estimate - continuous == pytest.approx(40.0)
+    options.update(emit_speed="1e-8", emit_max_gap_s="999999")
+    assert gui_state.safe_emit_timing_options(options)[:2] == (1.0, None)
+
+
+@pytest.mark.gui
+def test_save_dialog_ignores_superseded_record(app, monkeypatch, tmp_path):
+    app._record = main.generate_full_output("Old", seed=0)
+    destination = tmp_path / "saved.json"
+
+    def switch_record(**kwargs):
+        app._run_id += 1
+        app._record = main.generate_full_output("New", seed=42)
+        return str(destination)
+
+    monkeypatch.setattr(gui.filedialog, "asksaveasfilename", switch_record)
+    app._save()
+    assert not destination.exists()
+
+
+@pytest.mark.gui
+def test_replay_dialog_cannot_start_over_another_run(app, monkeypatch):
+    app._record = main.generate_full_output("Stale", seed=1)
+
+    def start_run(*args, **kwargs):
+        app._run_id += 1
+        app._busy = True
+        return True
+
+    monkeypatch.setattr(gui.messagebox, "askyesno", start_run)
+    monkeypatch.setattr(gui, "collect_emit_options", lambda _: pytest.fail("nested replay"))
+    app._replay_record()
+    assert app._busy and app._worker_thread is None
+
+
+@pytest.mark.gui
+def test_worker_start_failure_restores_controls(app, monkeypatch):
+    def fail(_self):
+        raise RuntimeError("cannot start thread")
+
+    monkeypatch.setattr(gui.threading.Thread, "start", fail)
+    app._generate()
+    assert not app._busy and app._worker_thread is None
+    assert "could not start" in app.status.get()

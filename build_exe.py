@@ -127,6 +127,10 @@ def check_prerequisites(repo_root: Optional[Path] = None) -> bool:
         )
         return False
 
+    if sys.version_info < (3, 10):
+        print("ERROR: Python 3.10 or newer is required.", file=sys.stderr)
+        return False
+
     missing = []
     for mod in REQUIRED_MODULES:
         if importlib.util.find_spec(mod) is None:
@@ -170,6 +174,14 @@ def check_prerequisites(repo_root: Optional[Path] = None) -> bool:
             f"ERROR: Imported typepyyy version ({imported_version!r}) does not match "
             f"{init_path} ({source_version!r}). Reinstall with: "
             'python -m pip install -e ".[build]"',
+            file=sys.stderr,
+        )
+        return False
+    installed_version = _package_version("typepyyy")
+    if installed_version != source_version:
+        print(
+            f"ERROR: Package metadata version {installed_version!r} differs from "
+            f"source version {source_version!r}. Reinstall the build environment.",
             file=sys.stderr,
         )
         return False
@@ -366,9 +378,8 @@ def build_executable(
         f"{digest} *{rel_target}\n", encoding="utf-8", newline="\n"
     )
 
-    licenses_src = repo_root / "THIRD_PARTY_LICENSES.txt"
-    if licenses_src.exists():
-        shutil.copy2(licenses_src, dist_dir / "THIRD_PARTY_LICENSES.txt")
+    for filename in ("LICENSE", "THIRD_PARTY_LICENSES.txt"):
+        shutil.copy2(repo_root / filename, dist_dir / filename)
 
     revision, dirty = _git_provenance(repo_root)
     build_info = {
@@ -457,16 +468,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not check_prerequisites():
         return 1
 
-    if args.check_only:
-        print("\nPrerequisites check completed successfully.")
-        return 0
-
     repo_root = Path(__file__).parent.resolve()
     spec_path = (
         (repo_root / "Typepyyy.spec").resolve()
         if args.spec is None
         else Path(args.spec).resolve()
     )
+    if args.check_only:
+        if not spec_path.is_file():
+            print(f"ERROR: Expected a regular spec file at {spec_path}", file=sys.stderr)
+            return 1
+        print("\nPrerequisites check completed successfully.")
+        return 0
     dist_dir = Path(args.dist_dir).resolve()
     work_dir = Path(args.work_dir).resolve()
 

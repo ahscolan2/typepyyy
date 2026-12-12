@@ -1569,3 +1569,22 @@ def test_summarize_counts_plain_revision_role_as_revision_pause():
     assert stats["revision_pauses"] == 1
     assert stats["thinking_pauses"] == 0
 
+
+def test_mid_word_repair_keeps_original_word_onset_and_calibration():
+    from typepyyy import pipeline
+
+    text = "The methodology works for several examples."
+    script = [ScriptEvent(ms.OP_TYPE, char=c) for c in "The metg"]
+    script += [ScriptEvent(ms.OP_PAUSE, duration_ms=350), ScriptEvent(ms.OP_DELETE, count=1)]
+    script.extend(ScriptEvent(ms.OP_TYPE, char=c) for c in text[len("The met"):])
+    contexts = pipeline._extract_script_word_contexts(script)
+    assert contexts[4] == ("methodology", 0)
+    assert contexts[7] == ("metg", 3)
+    assert contexts[10] == ("methodology", 3)
+
+    class CaptureEngine(te.TimingEngine):
+        def calibrate(self, keys, *, with_word_context=False):
+            assert "".join(keys) == text
+            super().calibrate(keys, with_word_context=with_word_context)
+
+    assert pipeline.reconstruct(build_timeline(script, CaptureEngine(seed=9)).events) == text

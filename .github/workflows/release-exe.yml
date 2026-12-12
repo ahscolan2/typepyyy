@@ -131,7 +131,10 @@ jobs:
           $psi.ArgumentList.Add("--self-test")
           $psi.ArgumentList.Add($report)
           $proc = [System.Diagnostics.Process]::Start($psi)
-          $proc.WaitForExit()
+          if (-not $proc.WaitForExit(120000)) {
+            $proc.Kill($true)
+            throw "Frozen self-test exceeded two minutes"
+          }
           if (Test-Path $report) {
             Get-Content $report
           } else {
@@ -155,11 +158,14 @@ jobs:
             dist/Typepyyy.exe.sha256
             dist/build-info.json
             dist/THIRD_PARTY_LICENSES.txt
+            dist/LICENSE
             dist/self-test-result.json
           retention-days: 14
 
   release:
     name: Attest and publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    concurrency: release-${{ github.ref }}
     needs: build-and-test
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -199,13 +205,19 @@ jobs:
               dist/Typepyyy.exe.sha256 \
               dist/build-info.json \
               dist/THIRD_PARTY_LICENSES.txt \
+              dist/LICENSE \
               --clobber
           else
-            gh release create "$TAG_NAME" \
+            flags=()
+            if [[ "$TAG_NAME" =~ [0-9][._-]?(a|b|rc|alpha|beta|dev|pre)[._-]?[0-9]* ]]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$TAG_NAME" "${flags[@]}" \
               dist/Typepyyy.exe \
               dist/Typepyyy.exe.sha256 \
               dist/build-info.json \
               dist/THIRD_PARTY_LICENSES.txt \
+              dist/LICENSE \
               --title "Typepyyy $TAG_NAME" \
               --generate-notes
           fi

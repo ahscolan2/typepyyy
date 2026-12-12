@@ -107,7 +107,8 @@ binaries = []
 try:
     datas.extend(copy_metadata("pynput"))
 except (importlib.metadata.PackageNotFoundError, ImportError):
-    pass
+    if sys.platform == "win32":
+        raise
 
 # Playwright driver support: separate native binaries (.exe/.dll/.pyd/.so) from
 # non-binary driver scripts/resources so PyInstaller processes binaries properly.

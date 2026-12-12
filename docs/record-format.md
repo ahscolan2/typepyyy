@@ -31,14 +31,18 @@ v2 records that omit `error_kinds`, `intervals`, or newer `statistics` keys.
 the record returned by `typepyyy.pipeline.generate()`. Use the former when
 generating records through Python.
 
+When keyboard polling is enabled, `metadata.polling_hz` records the simulated
+report frequency. Zero disables this simulation and omits the optional field.
+Reproduction requires the same generator revision, runtime and options.
+
 ## Error kinds
 
 `error_kinds` records how many typo *events* of each kind were injected by the
 macro scripter during generation. In default `neighbor` mode only `"neighbor"`
-appears; with `--typo-model rich`, keys come from the 11-kind taxonomy:
+appears. In rich mode, keys come from the 16-kind taxonomy.
 `neighbor`, `omission`, `insertion`, `exchange`, `stutter`, `hand_mirror`,
-`anticipation`, `perseveration`, `shift_miss`, `shift_sticky`, and
-`lexical_slip`.
+`anticipation`, `perseveration`, `shift_miss`, `shift_sticky`, `lexical_slip`,
+`space_swap`, `space_omit`, `punct_neighbor`, `digit_neighbor`, and `doubling_shift`.
 
 An entry in `error_kinds` counts error *events*, which can differ from
 `statistics.typo_keystrokes` (e.g., an `exchange` or `lexical_slip` counts as

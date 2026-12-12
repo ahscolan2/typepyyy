@@ -628,6 +628,9 @@ class MacroScripter:
             )
 
         self._rng = random.Random(seed)
+        # Independent placement draws keep the content and number of edits
+        # independent of which side of a space receives the planning delay.
+        self._placement_rng = random.Random(None if seed is None else seed ^ 0x53504143)
         self.typo_rate = typo_rate
         self.r_burst_probability = r_burst_probability
         self.structural_revision_rate = structural_revision_rate
@@ -756,12 +759,22 @@ class MacroScripter:
             return None
         char = text[index]
         em = self._error_models
+        weights_table = _RICH_KIND_WEIGHTS[self.profile]
+        # These positions only offer one kind of error. Normalizing a
+        # singleton candidate pool cancels its profile weight, so scale the
+        # occurrence probability relative to the average profile instead.
+        special = None
         if char == " ":
-            rate = min(1.0, base_rate * _SPACE_OMIT_RATE_SCALE)
-        elif char in em.PUNCT_NEIGHBOR_MAP or char in em.DIGIT_NEIGHBOR_MAP:
-            rate = min(1.0, base_rate * _SYMBOL_ERROR_RATE_SCALE)
-        else:
-            rate = base_rate
+            special = em.KIND_SPACE_OMIT
+        elif char in em.PUNCT_NEIGHBOR_MAP:
+            special = em.KIND_PUNCT_NEIGHBOR
+        elif char in em.DIGIT_NEIGHBOR_MAP:
+            special = em.KIND_DIGIT_NEIGHBOR
+        rate = base_rate
+        if special is not None:
+            scale = _SPACE_OMIT_RATE_SCALE if char == " " else _SYMBOL_ERROR_RATE_SCALE
+            relative = weights_table[special] / _RICH_KIND_WEIGHTS["average"][special]
+            rate = min(1.0, base_rate * scale * relative)
         if self._rng.random() >= rate:
             return None
         candidates = em.extended_candidate_edits(
@@ -789,9 +802,6 @@ class MacroScripter:
         for edit in candidates:
             by_kind.setdefault(edit.kind, []).append(edit)
 
-        weights_table = _RICH_KIND_WEIGHTS.get(
-            self.profile, _RICH_KIND_WEIGHTS["average"]
-        )
         kinds = list(by_kind)
         kind_weights = [weights_table.get(kind, 0.05) for kind in kinds]
         chosen_kind = self._rng.choices(kinds, weights=kind_weights, k=1)[0]
@@ -1593,6 +1603,24 @@ class MacroScripter:
             "extra_chars": len(draft_typed) - (draft_end - draft_start),
         }
 
+    def _place_boundary_pauses(self, events: list[ScriptEvent]) -> None:
+        """Place rich-mode planning pauses on either side of a single space."""
+        # A bounded per-writer tendency, not an empirical population estimate.
+        after_space = 0.20 + 0.60 * self._placement_rng.betavariate(2.0, 2.0)
+        for i in range(1, len(events) - 2):
+            pause = events[i]
+            if pause.op != OP_PAUSE or pause.tag not in ("boundary_clause", "boundary_sentence"):
+                continue
+            space, following = events[i + 1], events[i + 2]
+            if (
+                space.op == OP_TYPE and space.char == " "
+                and following.op == OP_TYPE and following.char
+                and not following.char.isspace()
+                and following.role == ROLE_TEXT
+                and self._placement_rng.random() < after_space
+            ):
+                events[i], events[i + 1] = space, pause
+
     # -- script construction -------------------------------------------------
 
     def generate_script(self, text: str) -> list[ScriptEvent]:
@@ -1639,7 +1667,9 @@ class MacroScripter:
         sentence_spans: list[tuple[int, int]] = []
         current_sentence_start: Optional[int] = None
         sentence_opens = True
-        sentence_structural_rolled = False
+        # None means no decision yet. True schedules a retrospective
+        # revision, False means no revision or an already planned draft.
+        structural_retype: Optional[bool] = None
         active_sentence_draft: Optional[dict] = None
 
         # Non-zero when a cross-space error (space_swap/space_omit/word-final
@@ -1682,7 +1712,7 @@ class MacroScripter:
                     # A blank line ends any unpunctuated heading/line above it
                     # and keeps R-bursts from deleting back across paragraphs.
                     sentence_opens = True
-                    sentence_structural_rolled = False
+                    structural_retype = None
                     pending_burst_start = True
 
                 # Rich-mode space omission between two plain words ("the cat" -> "thec").
@@ -1811,7 +1841,7 @@ class MacroScripter:
                 sentence_spans.clear()
                 current_sentence_start = None
                 sentence_opens = True
-                sentence_structural_rolled = False
+                structural_retype = None
 
             newlines_since_word = 0
             paragraph_paused = False
@@ -1825,7 +1855,7 @@ class MacroScripter:
             if word_opens_sentence:
                 current_sentence_start = committed
                 sentence_opens = False
-                sentence_structural_rolled = False
+                structural_retype = None
 
             just_paused_or_revised = just_paused_boundary or just_had_session_gap
             if (
@@ -1956,7 +1986,7 @@ class MacroScripter:
                                     (current_sentence_start, committed)
                                 )
                             sentence_opens = True
-                            sentence_structural_rolled = False
+                            structural_retype = None
                         token_index += consumed_toks
                         continue
 
@@ -1979,33 +2009,26 @@ class MacroScripter:
 
             just_paused_boundary = False
 
-            # In rich mode, plan non-verbatim sentence-level revisions upfront
-            # so structural deletions repair genuine draft/typo divergences.
+            # Decide once per sentence. If the draft is too short or has
+            # no safe alternative, keep the original decision for the fallback.
             if (
                 self.typo_model == "rich"
                 and word_opens_sentence
-                and not sentence_structural_rolled
                 and active_sentence_draft is None
                 and self.structural_revision_rate > 0.0
             ):
-                sentence_structural_rolled = True
-                if self._rng.random() < self.structural_revision_rate:
-                    if self._rng.random() >= _RICH_VERBATIM_STRUCTURAL_PROB:
-                        active_sentence_draft = self._plan_structural_draft(
-                            text,
-                            tokens,
-                            token_index,
-                            committed,
-                            chars_this_session,
-                            session_limit,
-                            use_typographic_apostrophe=doc_typographic_apostrophe,
-                        )
-                        if active_sentence_draft is None:
-                            # Fallback to retrospective verbatim only if unable to plan.
-                            sentence_structural_rolled = False
-                    else:
-                        # Rare ~5% verbatim structural revision allowed at sentence end.
-                        sentence_structural_rolled = False
+                structural_retype = self._rng.random() < self.structural_revision_rate
+                if structural_retype and self._rng.random() >= _RICH_VERBATIM_STRUCTURAL_PROB:
+                    active_sentence_draft = self._plan_structural_draft(
+                        text,
+                        tokens,
+                        token_index,
+                        committed,
+                        chars_this_session,
+                        session_limit,
+                        use_typographic_apostrophe=doc_typographic_apostrophe,
+                    )
+                    structural_retype = active_sentence_draft is None
 
             # Smooth continuous lexical-load pre-word hesitation in rich mode.
             _, piece_core, _ = self._split_word_core(piece)
@@ -2030,6 +2053,7 @@ class MacroScripter:
 
             word_start = committed - start_pos
             word_end = word_start + len(piece)
+            word_context = self._context_after(piece)
             consumed_trailing_space = False
             consumed_next_word_chars = 0
             pos = start_pos
@@ -2078,7 +2102,7 @@ class MacroScripter:
                                 active_sentence_draft is None
                                 and token_index + 1 < len(tokens)
                                 and tokens[token_index + 1] == " "
-                                and self._context_after(piece) == "word"
+                                and word_context == "word"
                                 and chars_this_session + 2 < session_limit
                             ),
                         )
@@ -2089,7 +2113,7 @@ class MacroScripter:
                             active_sentence_draft is None
                             and token_index + 1 < len(tokens)
                             and tokens[token_index + 1] == " "
-                            and self._context_after(piece) == "word"
+                            and word_context == "word"
                         )
                         next_word_end: Optional[int] = None
                         if (
@@ -2188,7 +2212,7 @@ class MacroScripter:
                 token_index += 2
                 continue
 
-            pending_context = self._context_after(piece)
+            pending_context = word_context
             if pending_context == "sentence":
                 if current_sentence_start is not None:
                     sentence_spans.append((current_sentence_start, committed))
@@ -2223,17 +2247,20 @@ class MacroScripter:
                     burst_start = committed
                     pending_burst_start = True
                 active_sentence_draft = None
-                sentence_structural_rolled = False
+                structural_retype = None
                 token_index += 1
                 continue
 
             if (
                 pending_context == "sentence"
-                and not sentence_structural_rolled
                 and self.structural_revision_rate > 0.0
                 and sentence_spans
                 and committed > sentence_spans[-1][0]
-                and self._rng.random() < self.structural_revision_rate
+                and (
+                    structural_retype
+                    if structural_retype is not None
+                    else self._rng.random() < self.structural_revision_rate
+                )
             ):
                 curr_start, _curr_end = sentence_spans[-1]
                 span_start = curr_start
@@ -2242,6 +2269,7 @@ class MacroScripter:
                     if (
                         self._paragraph_trailing(text, prev_end, curr_start)
                         and self._rng.random() < STRUCTURAL_BACK_ACROSS_PARAGRAPH
+                        and self._grapheme_safe_fn()(text, prev_start, committed)
                     ):
                         span_start = prev_start
                 rev_events = self._revise(
@@ -2261,6 +2289,8 @@ class MacroScripter:
 
             token_index += 1
 
+        if self.typo_model == "rich":
+            self._place_boundary_pauses(events)
         return events
 
     def _sample_session_gap_ms(self) -> float:

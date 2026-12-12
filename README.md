@@ -104,7 +104,8 @@ Useful options:
 | `--profile novice`, `slow`, `average`, `fast`, or `expert` | Choose typing skill tier (~26 to ~100 WPM); default `average` |
 | `--preset SLUG_OR_NAME` | Load generator and replay-timing defaults (`--emit-speed`, `--emit-max-gap-s`) from one of the 9 built-in setups without auto-enabling `--emit`; explicit CLI flags take precedence |
 | `--list-presets` | Print all 9 built-in presets with slug, name, profile, and description, then exit |
-| `--typo-model rich` | Enable 11 cognitive/motor error kinds, delayed spillover, false starts, and word-boundary revisions |
+| `--typo-model rich` | Enable 16 cognitive/motor error kinds, delayed spillover, false starts, and word-boundary revisions |
+| `--polling-hz 125` | Simulate keyboard reports every 8 ms with jitter. The default of 0 disables this model. |
 | `--session-chars 500` | Insert session boundaries in a short sample |
 | `--output PATH` | Save output; add `--force` to replace an existing file |
 | `--verbose` | Print a one-line summary to stderr |
@@ -183,7 +184,7 @@ results.
 ## Reference and development
 
 - [Record format](docs/record-format.md): schema, timing fields, `error_kinds`, and 43 statistics keys.
-- [Model](docs/model.md): 5 skill tiers, biomechanical timing, 11-kind rich errors, and benchmarking.
+- [Model](docs/model.md): 5 skill tiers, biomechanical timing, 16-kind rich errors, and benchmarking.
 - [Editor replay](docs/replay.md): text replay diagnostics, Google Docs/desktop replay, and troubleshooting.
 - [Live-test results](docs/live-testing.md): verified editor runs, runtime guards, and frozen self-test checks.
 - [Windows EXE build](docs/windows-build.md): compiling, verifying, and running `Typepyyy.exe`.

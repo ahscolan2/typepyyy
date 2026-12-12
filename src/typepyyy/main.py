@@ -142,6 +142,7 @@ def generate_full_output(
     warmup_strength: float = te.WARMUP_STRENGTH,
     familiarity_boost: float = te.FAMILIARITY_BOOST,
     typo_model: str = ms.TYPO_MODEL_DEFAULT,
+    polling_hz: float = 0.0,
 ) -> dict:
     """Generate one watermarked synthetic record for `text`."""
     record = pipeline.generate(
@@ -157,6 +158,7 @@ def generate_full_output(
         warmup_strength=warmup_strength,
         familiarity_boost=familiarity_boost,
         typo_model=typo_model,
+        polling_hz=polling_hz,
     )
     return {**WATERMARK, **record}
 
@@ -262,6 +264,13 @@ def write_output(path: Path, payload: str, *, overwrite: bool = False) -> None:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def _polling_hz(value: str) -> float:
+    try:
+        return pipeline.validate_polling_hz(float(value))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 def _positive_float(value: str) -> float:
@@ -527,6 +536,13 @@ Examples:
         ),
     )
     parser.add_argument(
+        "--polling-hz",
+        action=_TrackingStoreAction,
+        type=_polling_hz,
+        default=0.0,
+        help="Simulate a keyboard reporting clock in Hz (e.g. 125 or 1000, default 0 disables)",
+    )
+    parser.add_argument(
         "--target-autocorrelation",
         action=_TrackingStoreAction,
         type=_bounded_float(low=0.0, high=te.AR1_PHI, high_inclusive=False),
@@ -726,15 +742,15 @@ def main(argv: Optional[list] = None) -> int:
             pass
     args = build_parser().parse_args(argv)
 
-    if args.list_presets:
-        if sys.stdout is None:
-            _write_stderr("error: stdout is not available")
-            return 1
-        sys.stdout.write(format_preset_list())
-        sys.stdout.flush()
-        return 0
-
     try:
+        if args.list_presets:
+            if sys.stdout is None:
+                _write_stderr("error: stdout is not available")
+                return 1
+            sys.stdout.write(format_preset_list())
+            sys.stdout.flush()
+            return 0
+
         apply_preset_to_args(args)
 
         if args.emit == "docs":
@@ -774,6 +790,7 @@ def main(argv: Optional[list] = None) -> int:
             seed=args.seed,
             typo_rate=args.typo_rate,
             typo_model=args.typo_model,
+            polling_hz=args.polling_hz,
             r_burst_probability=args.r_burst_probability,
             session_chars=args.session_chars,
             target_autocorrelation=args.target_autocorrelation,

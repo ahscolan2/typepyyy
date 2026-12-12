@@ -17,7 +17,7 @@ reports is what the CLI produces. It writes nothing.
 """
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from itertools import pairwise
 import json
 import math
@@ -173,13 +173,30 @@ def _floor_bin_density(
     return float(count / len(values))
 
 
-def _event_finger(event: dict) -> int:
+def _record_finger_of(record: Any) -> Callable[[str], int]:
+    """Recover the seeded finger strategy, using touch typing for legacy data."""
+    meta = record.get("metadata") if isinstance(record, Mapping) else None
+    if isinstance(meta, Mapping):
+        profile = meta.get("profile")
+        seed = meta.get("seed")
+        if (
+            isinstance(profile, str)
+            and profile in te.PROFILES
+            and isinstance(seed, int)
+            and not isinstance(seed, bool)
+            and seed >= 0
+        ):
+            return te.TimingEngine(profile=profile, seed=seed).finger_of
+    return te.finger_of
+
+
+def _event_finger(event: dict, finger_of: Callable[[str], int]) -> int:
     if event.get("kind") == pipeline.KIND_BACKSPACE:
-        return te.BACKSPACE_FINGER
+        return finger_of(te.BACKSPACE)
     char = event.get("char")
     if not isinstance(char, str) or not char or char == te.BACKSPACE:
         return 0
-    return te.finger_of(char)
+    return finger_of(char)
 
 
 def _event_hand(char: str) -> str:
@@ -214,7 +231,7 @@ def _clean_finite_float(
         return default
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if not math.isfinite(num):
         return default
@@ -345,7 +362,9 @@ def flight_cliff_ratio_40ms(events: Sequence[dict]) -> float:
     return float(in_lo / in_hi) if in_hi > 0 else 0.0
 
 
-def _shdf_rollover_counts(events: Sequence[dict]) -> tuple[int, int]:
+def _shdf_rollover_counts(
+    events: Sequence[dict], *, finger_of: Callable[[str], int] = te.finger_of
+) -> tuple[int, int]:
     """Count (rollovers, transitions) on same-hand different-finger motor pairs."""
     clean = _sanitize_events(events)
     rollovers = 0
@@ -363,8 +382,8 @@ def _shdf_rollover_counts(events: Sequence[dict]) -> tuple[int, int]:
         c_hand = _event_hand(c_ch)
         if p_hand not in ("left", "right") or p_hand != c_hand:
             continue
-        pf = te.finger_of(p_ch)
-        cf = te.finger_of(c_ch)
+        pf = finger_of(p_ch)
+        cf = finger_of(c_ch)
         if pf == 0 or cf == 0 or pf == cf:
             continue
         transitions += 1
@@ -374,7 +393,7 @@ def _shdf_rollover_counts(events: Sequence[dict]) -> tuple[int, int]:
 
 
 def same_hand_diff_finger_rollover_rate(events: Sequence[dict]) -> float:
-    """Rollover fraction on same-hand different-finger transitions."""
+    """Same-hand different-finger rollover assuming canonical touch typing."""
     rollovers, transitions = _shdf_rollover_counts(events)
     return float(rollovers / transitions) if transitions > 0 else 0.0
 
@@ -467,7 +486,9 @@ def _collect_pause_hierarchy_samples(
             i += 1
             continue
         ch = ev.get("char")
-        if not isinstance(ch, str) or len(ch) != 1:
+        # The whitespace loop below only consumes key events. Skip malformed
+        # kinds here so a stray space can never leave the cursor stationary.
+        if kind != pipeline.KIND_KEY or not isinstance(ch, str) or len(ch) != 1:
             i += 1
             continue
 
@@ -850,10 +871,12 @@ def _collect_shift_samples(
     try:
         timeline = list(
             emit_common.iter_execution_timeline(
-                {"keystrokes": clean_ks}, speed=1.0, realistic_shift=True
+                {"keystrokes": clean_ks, "metadata": record.get("metadata")},
+                speed=1.0,
+                realistic_shift=True,
             )
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return left_sides, right_sides, leads_ms
 
     active_shift_t: float | None = None
@@ -930,7 +953,10 @@ def _prose_motor_segments(events: Sequence[dict]) -> list[list[float]]:
 
 
 def _collect_raw_forensic_samples(
-    record: Any, *, prose_segments: list[list[float]] | None = None
+    record: Any,
+    *,
+    finger_of: Callable[[str], int],
+    prose_segments: list[list[float]] | None = None,
 ) -> dict[str, Any]:
     """Single-pass collection of raw per-record forensic samples and scalars."""
     clean = _sanitize_events(record.get("keystrokes")) if isinstance(record, Mapping) else []
@@ -938,7 +964,7 @@ def _collect_raw_forensic_samples(
     prose_motor = [v for seg in segs for v in seg]
 
     cliff_lo, cliff_hi = _flight_cliff_counts(clean)
-    shdf_ro, shdf_tr = _shdf_rollover_counts(clean)
+    shdf_ro, shdf_tr = _shdf_rollover_counts(clean, finger_of=finger_of)
     rev_verb, rev_tot = _revision_verbatim_counts(clean)
     p_bursts = _extract_p_burst_word_lengths(clean)
     pause_buckets = _collect_pause_hierarchy_samples(clean)
@@ -946,9 +972,7 @@ def _collect_raw_forensic_samples(
     corr_ikis, base_ikis = _post_error_samples(clean)
     content_ikis, func_ikis = _lexical_onset_samples(clean)
     ar_valid = bool(autorepeat_delay_valid(clean))
-    left_sides, right_sides, shift_leads = _collect_shift_samples(
-        {"keystrokes": clean}
-    )
+    left_sides, right_sides, shift_leads = _collect_shift_samples(record)
 
     return {
         "dfa_alpha": dfa_alpha(prose_motor),
@@ -1026,7 +1050,8 @@ def _summarize_raw_forensics(raw: dict[str, Any]) -> dict[str, Any]:
 
 def measure_forensic_realism(record: Any) -> dict[str, Any]:
     """Compute all 12 forensic realism metrics for a single generated record."""
-    return _summarize_raw_forensics(_collect_raw_forensic_samples(record))
+    raw = _collect_raw_forensic_samples(record, finger_of=_record_finger_of(record))
+    return _summarize_raw_forensics(raw)
 
 
 def keystroke_wpm(text: str, profile: str, seed: int) -> float:
@@ -1050,7 +1075,7 @@ def keystroke_wpm(text: str, profile: str, seed: int) -> float:
 
 
 def _measure_record_base(
-    record: Any,
+    record: Any, *, finger_of: Callable[[str], int]
 ) -> tuple[dict[str, float], list[list[float]]]:
     """Compute core per-record realism metrics and prose motor segments safely."""
     rec = record if isinstance(record, Mapping) else {}
@@ -1081,7 +1106,7 @@ def _measure_record_base(
     same_finger_rollovers = 0
     last_release_by_finger: dict[int, float] = {}
     for ev in events:
-        cf = _event_finger(ev)
+        cf = _event_finger(ev, finger_of)
         keydown = _clean_finite_float(ev.get("keydown_ms"))
         keyup = _clean_finite_float(ev.get("keyup_ms"))
         if cf != 0 and keydown is not None and keyup is not None:
@@ -1163,12 +1188,20 @@ def _measure_record_base(
     return base, prose_segments
 
 
+def _measure_record_parts(record: Any) -> tuple[dict[str, float], dict[str, Any]]:
+    """Share one seeded finger strategy and prose segmentation across metrics."""
+    finger_of = _record_finger_of(record)
+    base, prose_segments = _measure_record_base(record, finger_of=finger_of)
+    raw = _collect_raw_forensic_samples(
+        record, finger_of=finger_of, prose_segments=prose_segments
+    )
+    return base, raw
+
+
 def measure_record_realism(record: dict) -> dict[str, float]:
     """Compute per-record statistical and forensic realism diagnostics as finite floats."""
-    base, prose_segments = _measure_record_base(record)
-    forensic = _summarize_raw_forensics(
-        _collect_raw_forensic_samples(record, prose_segments=prose_segments)
-    )
+    base, raw = _measure_record_parts(record)
+    forensic = _summarize_raw_forensics(raw)
     p_meds = forensic["pause_hierarchy_medians_ms"]
     p_2s = forensic["pause_pct_over_2s"]
 
@@ -1295,10 +1328,7 @@ def collect_achieved(
             record = pipeline.generate(
                 text, profile=profile, seed=seed, typo_model=typo_model
             )
-            base, prose_segments = _measure_record_base(record)
-            raw_f = _collect_raw_forensic_samples(
-                record, prose_segments=prose_segments
-            )
+            base, raw_f = _measure_record_parts(record)
             rows["keystroke_wpm"].append(keystroke_wpm(text, profile, seed))
             for name in metric_names:
                 if name == "keystroke_wpm":

@@ -305,6 +305,7 @@ def test_preset_parameters_are_immutable_and_normalized():
         ({"parameters": {"r_burst_probability": -0.1}}, "r_burst_probability"),
         ({"parameters": {"structural_revision_rate": float("inf")}}, "structural_revision_rate"),
         ({"parameters": {"target_autocorrelation": 0.9}}, "target_autocorrelation"),
+        ({"parameters": {"polling_hz": 0.1}}, "polling_hz"),
         ({"parameters": {"fatigue_rate": 99.0}}, "fatigue_rate"),
         ({"parameters": {"warmup_strength": 1.0}}, "warmup_strength"),
         ({"parameters": {"familiarity_boost": 1.0}}, "familiarity_boost"),

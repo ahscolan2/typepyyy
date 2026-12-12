@@ -21,6 +21,7 @@ them onto a single monotonic clock while verifying exact text reconstruction.
 | `--typo-model` | `neighbor` | `neighbor` for adjacent-key slips, or `rich` for the 16-kind cognitive/motor repertoire |
 | `--r-burst-probability` | `0.20` | Chance a burst ends in a revision burst; 0–1 |
 | `--structural-revision-rate` | `0.08` | Chance of sentence-level delete-and-retype at a completed sentence; 0–1 |
+| `--polling-hz` | `0` | Simulated reporting rate in Hz. Use zero to disable or 1 through 100,000 to enable. |
 | `--session-chars` | automatic | Positive integer character budget per writing session |
 | `--target-autocorrelation` | `0.35` | Target lag-1 autocorrelation of log motor intervals; `0 <= value < 0.9` |
 | `--fatigue-rate` | `0.03` | Fractional motor interval increase per 10 minutes of active motor time; 0–10 |
@@ -55,8 +56,8 @@ reach sensitivity, fluent burst length, and delayed-detection spillover:
 | Target WPM (keystroke clock) | ~26 | ~35 | ~52 | ~74 | ~100 |
 | `iki_multiplier` | 2.00 | 1.50 | 1.00 | 0.70 | 0.52 |
 | Dwell mean ± SD (ms, floor 40) | 128 ± 28 | 122 ± 23 | 116 ± 20 | 106 ± 17 | 96 ± 15 |
-| Motor noise `sigma_e` (Gumbel) | 0.30 | 0.26 | 0.22 | 0.19 | 0.16 |
-| Rollover prob / overlap (ms) | 5% (5–18) | 15% (5–24) | 30% (5–30) | 50% (8–42) | 66% (12–56) |
+| Motor noise `sigma_e` | 0.30 | 0.26 | 0.22 | 0.19 | 0.16 |
+| Coarticulation strength | 0.12 | 0.18 | 0.21 | 0.23 | 0.27 |
 | Bigram boost scale | 0.40 | 0.70 | 1.00 | 1.15 | 1.25 |
 | Hand-alternation factor | 1.06 | 1.00 | 0.98 | 0.94 | 0.90 |
 | Row-reach scale | 1.50 | 1.25 | 1.00 | 0.85 | 0.70 |
@@ -71,7 +72,7 @@ reach sensitivity, fluent burst length, and delayed-detection spillover:
 
 ### Bursts and revisions
 
-Fluent P-burst word lengths are drawn from a **right-skewed shifted discrete-lognormal**
+In `rich` mode, fluent P-burst word lengths are drawn from a **right-skewed shifted discrete-lognormal**
 distribution matched to each skill tier's empirical mean (`novice` ~5.5 words
 `[1, 16]`, `slow` ~7.5 `[1, 20]`, `average` ~10.5 `[2, 28]`, `fast` ~13.0
 `[2, 34]`, `expert` ~15.5 `[3, 40]`), producing realistic burst-length dispersion
@@ -248,7 +249,7 @@ and space (120 ms) — `_effective_base()` applies:
 
 - **Spacebar word-onset asymmetry:** Word-to-space transitions run faster
   (`0.94x`), double spaces run slightly faster (`0.90x`), and space-to-word
-  onsets run slower (`1.28x`) to capture word-initiation overhead.
+  onsets scale with lexical complexity (`1.08x` to `1.42x`, with `1.28x` as a fallback).
 - **Hand alternation & same-hand roll asymmetry:** Opposite-hand pairs scale by
   `profile.hand_alt_factor` (`1.06` novice → `0.90` expert). Same-hand
   different-finger pairs favor inward rolls toward the index finger (`0.94x`)
@@ -283,12 +284,14 @@ Consecutive Backspace actions do not use prose digraph timing:
 - **Rhythmic tapping burst:** From the second Backspace onward (`bs_index >= 1`),
   intervals switch to `BASE_DELAY_SAME_FINGER * WPM_CALIBRATION * profile.backspace_burst_factor`
   with tighter motor variance and shorter dwells (`0.68x`).
-- **Hardware key-repeat regime:** For long deletions (`run_length >= 7`),
-  strokes from index 5 up to the final 1–2 characters enter a steady `41–49 ms`
-  OS auto-repeat cadence with holds just above the 40 ms dwell floor, followed
-  by a 1–2 stroke deceleration brake (`1.14x` / `1.32x`) at the end of the wipe.
-- **Return-to-home slowing:** The first resumed character after any Backspace
-  run pays a return-to-home multiplier (`1.22 + 0.10 * profile.row_reach_scale`).
+- **Long deletions.** For seven or more Backspaces, the model can choose a
+  held-key rhythm. The first repeat follows a writer-specific delay near
+  300–480 ms. Later repeats follow a period near 43.5–48.5 ms. Up to two final
+  strokes may slow down as the writer stops. Replay sends individual Backspace
+  actions to keep deletion counts independent of the user's OS settings.
+- **Recovery.** Resuming after an error can slow the next few keystrokes.
+  The model handles the motor cost of leaving Backspace separately from
+  explicit pauses to reread the text.
 - **Physical same-finger clearance:** Both adjacent and non-adjacent presses on
   the same finger (including thumb finger 11) enforce physical release clearance
   via per-finger (`_finger_release_ms`) and per-key (`_key_release_ms`) tracking
@@ -296,64 +299,65 @@ Consecutive Backspace actions do not use prose digraph timing:
   clearance for same-key vertical rebounds) so same-finger clipping in the
   pipeline never collapses a key's dwell below the 40 ms floor.
 
-### Two-timescale AR(1) and WPM-drift compensation
+### Tempo, hold time and rollover
 
-Per keystroke `i`, motor intervals are sampled in log space:
+Four correlated tempo components evolve at different rates, with base time
+constants of 1.8, 8.5, 42 and 220 keystrokes. Log motor intervals combine the
+base interval, this changing tempo, Gaussian noise and occasional hesitations.
+The engine subtracts the log-moment of the noise and half the latent variance
+to compensate for drift in expected speed before applying physical constraints.
 
-```text
-log(iki_i) = log(effective_base_i) + (a_i - 0.5 * var_a) + (e_i - mu_e)
-a_i = a_fast_i + a_slow_i
-```
+When there are at least 31 surviving characters, calibration uses the final
+text so abandoned drafts cannot merge with corrected words. Shorter records
+fall back to all typed characters or the full key sequence. A correction in
+the middle of a word keeps the position of the corrected letter within the
+completed word. The deleted draft retains its local context.
 
-- **Two-timescale latent tempo (`a_i`):** Combines a fast keystroke-momentum
-  AR(1) component (`phi_fast = 0.70 * phi`) and a slow arousal/flow-wave AR(1)
-  component (`phi_slow = 1 - 0.75 * (1 - phi)`), weighted so exact lag-1
-  persistence equals `phi` (default `AR1_PHI = 0.90`) while sustaining natural
-  slower decay across lags 2 and 5.
-- **Right-skewed motor noise (`e_i`):** Centered Gumbel noise with scale
-  `profile.sigma_e` (Migdal & Rosenberger 2019).
-- **WPM-drift compensation:** Subtracting `0.5 * var_a` (for the Gaussian
-  latent state) and `mu_e = lgamma(1 - sigma_e) - sigma_e * euler_gamma` (for
-  the Gumbel noise) keeps `E[iki_i]` invariant to `--target-autocorrelation`
-  and `sigma_e` so raising autocorrelation does not inflate or deflate WPM.
-- **Sequence calibration:** `TimingEngine.calibrate()` runs in O(1) memory over
-  the typed character stream (when ≥ 30 characters) so multi-character
-  backspace bursts do not bias prose autocorrelation calibration.
+Requested autocorrelation is a target. As it approaches the 0.9 model limit,
+unconstrained variance grows without bound. The engine caps log-tempo variance
+at 0.90. This engineering limit trades off tracking of extreme targets against
+unrealistically short intervals. Inspect the achieved value in the record.
 
-### Shifted-Gamma dwell, weak AR(1), and rollover
-
-Key holds are sampled from a **shifted Gamma distribution** above
-`dwell_floor_ms` (40 ms), shape/scale matched to each profile's
-`(dwell_mean_ms, dwell_std_ms)` and capped at
-`dwell_mean_ms + 4.2 * dwell_std_ms`. Excess dwell above the floor is modulated
-by:
-
-- **Key-class biomechanics:** Home-row center (`0.96x`), top/bottom alpha
-  (`1.02x`), initial Backspace (`1.06x`, burst Backspace `0.68x`), Space
-  (`1.07x`), pinky keys (`1.08x`), number/shifted symbol keys (`1.10x`), and
-  Enter (`1.15x`).
-- **Weak dwell AR(1) and mild pace coupling:** A stationary dwell AR(1) state
-  (`phi = 0.55`, `sigma = 0.11`) plus `0.30 * clamp(a_i, -0.8, 0.8)` with
-  variance-drift compensation, creating a realistic mild positive dwell–IKI
-  correlation without forcing dwell to collapse at high WPM.
-- **Cross-hand rollover:** When `0 < iki - prev_dwell <= 40 ms` across
-  opposite-hand or thumb transitions, rollover fires with probability
-  `profile.rollover_prob`, extending the previous key's hold by
-  `profile.rollover_overlap_range`. Both same-key and same-finger overlaps are
-  clipped in the pipeline so one finger never holds two keys simultaneously.
+Key holds use a shifted Gamma distribution with a 40 ms floor, modulated by
+key class, per-writer preferences, pace and two correlated dwell components
+with persistence 0.55 and 0.985. Overlap emerges from a smooth advance in
+press time on compatible finger transitions and up to 10 ms of additional
+release lag. The pipeline prevents a finger or physical key from being held
+twice at once. For generated records the benchmark derives finger assignments
+and Shift timing from the recorded profile and seed. Legacy streams without
+that information fall back to the canonical finger map.
 
 ### Within-document dynamics
 
-Warmup decays exponentially with a 25-second time constant (`WARMUP_TAU_MS`).
-Fatigue grows linearly with motor time (within-document multiplier capped at
-100x). Both reset after a session gap, while physical digraph, Shift, and
-backspace-burst context reset after pauses and session gaps. Digraph
-familiarity persists across sessions within the same document, approaching
-`familiarity_boost` smoothly via `familiarity_boost * (1 - 0.5**count)`.
+Warmup decays with a 25-second time constant. Fatigue grows towards a maximum
+slowdown of five times the selected fatigue rate over a 50-minute time
+constant. It also affects timing variability. Breaks reduce fatigue with a
+15-minute recovery time constant. Physical key context resets after pauses
+and breaks. Digraph familiarity persists across sessions in a document.
 
-These constants describe this implementation. They are modeling and calibration
-choices, not guarantees of human realism or independently validated population
-estimates.
+### Research basis and limits
+
+- [Dhakal et al., CHI 2018](https://userinterfaces.aalto.fi/136Mkeystrokes/resources/chi-18-analysis.pdf)
+  measured variation across typists and greater rollover at higher speeds.
+  The five profiles approximate a range of behaviors. The source study
+  used transcription, so its speed measurements cannot directly establish
+  the realism of pauses during composition.
+- [Research on measuring pauses around spaces](https://link.springer.com/article/10.1007/s11145-022-10284-4)
+  distinguishes delays on either side of a space. Rich mode distributes
+  eligible clause and sentence pauses across both positions. Each writer
+  draws a preference between 20% and 80% for the position after the space.
+  That range is a modeling choice. An independent random stream controls
+  placement without adding pauses or changing edit decisions.
+- [The effect of clock resolution](https://www.cs.cmu.edu/~maxion/pubs/KillourhyMaxion08a.pdf)
+  and [keyboard measurement research](https://www.uv.es/mperea/keyboardRT.pdf)
+  motivate a separate observation clock. Select **Keyboard polling (Hz)**
+  or `--polling-hz 125` for an 8 ms grid with seeded phase and bounded
+  jitter. This changes timestamps in the generated record. It leaves the
+  machine's hardware settings alone. Very low rates can group keydowns
+  onto one tick and are most useful for stress tests.
+
+The English vocabulary, US-QWERTY layout, probabilities and thresholds are
+simulation assumptions. Use matched human samples for population claims.
 
 ## Measure current behavior
 

@@ -121,7 +121,10 @@ Playwright's bundled Chromium (`--browser-channel chromium`).
   `Saved` aria-label and without saving/offline/error classes, or `Saved to
   Drive` / `All changes saved` selectors) while no saving, offline,
   reconnecting, or error indicator is visible and no post-typing `/save`
-  request is still in-flight. The summary dictionary reports `"saved":
+  request is still in-flight. A badge already visible before typing must pass
+  through a saving state to count as a new confirmation. A later failed write
+  invalidates an earlier success. Leaving the document while waiting aborts
+  confirmation. The summary dictionary reports `"saved":
   true|false`; if saving is not confirmed within 30 seconds,
   `emit_to_google_docs()` raises a `RuntimeError` advising you to inspect the
   document before replaying again to avoid duplicate text.
@@ -173,10 +176,9 @@ Platform-specific safety guards and notes:
   between two windows of the same application is detected, and avoiding stale
   `NSWorkspace` state in CLI processes without an `NSRunLoop`), falling back to
   AppKit `NSWorkspace` inside an Objective-C autorelease pool when available.
-  Focus polling is throttled to ~25 ms (`_FOCUS_POLL_INTERVAL_S`) during rapid
-  keystrokes while re-verifying focus on keydowns (including Shift) after
-  pauses, and checks parent process PID on macOS to catch leaving focus on the
-  CLI terminal.
+  On macOS and Windows the emitter rechecks foreground focus before every
+  keydown, including Shift. It throttles idle polling to about 25 ms.
+  The macOS check also recognizes the parent process of a CLI session.
   Requires macOS Accessibility / Input Monitoring permissions; Typepyyy warns
   if the `Esc` listener fails to start.
 - **Linux (Wayland note):** When `WAYLAND_DISPLAY` is set, Typepyyy prints a

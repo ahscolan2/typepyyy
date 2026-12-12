@@ -254,6 +254,60 @@ def test_unused_interval_helper_is_removed():
     assert not hasattr(benchmark, "interval")
 
 
+@pytest.mark.parametrize(
+    ("meta", "same_finger"),
+    [
+        ({"profile": "novice", "seed": 0}, True),   # 2 fingers
+        ({"profile": "novice", "seed": 2}, False),  # 4 fingers
+        ({"profile": "novice", "seed": False}, False),
+        ({}, False),
+    ],
+)
+def test_record_rollovers_follow_seeded_finger_strategy(meta, same_finger):
+    # The a/f overlap is only possible with separate fingers. Legacy records
+    # without a usable seed fall back to canonical ten-finger typing.
+    events = [
+        {"kind": "key", "char": "a", "keydown_ms": 0.0, "keyup_ms": 100.0},
+        {
+            "kind": "key", "char": "f", "keydown_ms": 80.0, "keyup_ms": 150.0,
+            "motor_iki_ms": 80.0, "flight_ms": -20.0,
+        },
+    ]
+    record = {"metadata": meta, "keystrokes": events}
+    flat = benchmark.measure_record_realism(record)
+    nested = benchmark.measure_forensic_realism(record)
+    assert flat["same_finger_rollover_rate"] == float(same_finger)
+    for result in (flat, nested):
+        assert result["same_hand_diff_finger_rollover_rate"] == float(not same_finger)
+    assert benchmark.same_hand_diff_finger_rollover_rate(events) == 1.0
+
+
+@pytest.mark.parametrize("profile", ["novice", "expert"])
+def test_shift_metrics_match_seeded_execution_timeline(profile):
+    from typepyyy import emit_common, pipeline
+
+    record = pipeline.generate(
+        "A kB cJ mY zN gE xR", profile=profile, seed=42,
+        typo_rate=0, r_burst_probability=0, structural_revision_rate=0,
+    )
+    downs = [
+        (offset, payload)
+        for offset, edge, payload in emit_common.iter_execution_timeline(record)
+        if edge == "down"
+    ]
+    leads = [
+        (downs[i + 1][0] - offset) * 1000
+        for i, (offset, payload) in enumerate(downs)
+        if payload["kind"] == "modifier"
+    ]
+    assert len(leads) == 7
+    assert benchmark._collect_shift_samples(record)[2] == pytest.approx(leads)
+    expected = benchmark._skewness(leads)
+    assert benchmark.measure_shift_kinematics(record)[1] == pytest.approx(expected)
+    assert benchmark.measure_forensic_realism(record)["shift_lead_skew"] == round(expected, 4)
+    assert benchmark.measure_record_realism(record)["shift_lead_skew"] == round(expected, 4)
+
+
 def test_benchmark_stdout_and_json_include_forensic_telemetry(capsys):
     rc = benchmark.main(
         ["--seeds", "2", "--repeat", "2", "--typo-model", "rich", "--skip-tracking"]
@@ -368,6 +422,10 @@ def test_forensic_calculators_sanitize_malformed_legacy_and_non_finite_inputs():
     bad_records = [
         {"keystrokes": None},
         {"keystrokes": "not-a-list"},
+        {"keystrokes": [{
+            "kind": "key", "char": "A", "keydown_ms": 0,
+            "keyup_ms": 10**400, "dwell_ms": 10**400,
+        }]},
         {"keystrokes": malformed_events},
         {"keystrokes": malformed_events, "statistics": {"wpm_active": "bad", "mean_dwell_ms": None}},
         None,
@@ -428,6 +486,22 @@ def test_pause_hierarchy_backward_scan_matches_reference_and_scales_linearly():
     elapsed_s = time.perf_counter() - t0
     assert elapsed_s < 0.5, f"pause hierarchy took {elapsed_s:.3f}s (expected O(N))"
     assert res["medians_ms"]["paragraph"] > 0.0
+
+
+def test_pause_hierarchy_skips_non_key_whitespace_and_keeps_scanning():
+    from typepyyy import diagnostics
+
+    events = [
+        {"char": " "},
+        {"kind": "other", "char": "\n"},
+        {"kind": "key", "char": "a", "role": "text"},
+        {"kind": "key", "char": " ", "role": "text", "iki_ms": 150, "motor_iki_ms": 150},
+        {"kind": "key", "char": "b", "role": "text", "iki_ms": 220, "motor_iki_ms": 200},
+    ]
+    hierarchy = benchmark.measure_pause_hierarchy(events)
+    assert hierarchy["medians_ms"]["between_word"] == 220
+    summary = diagnostics.summarize_realism({"keystrokes": events})
+    assert summary["pause_hierarchy_medians_ms"]["between_word"] == 220
 
 
 def test_collect_achieved_does_not_duplicate_forensic_passes(monkeypatch):

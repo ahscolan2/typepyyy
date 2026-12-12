@@ -62,6 +62,7 @@ The build outputs:
 - `dist\Typepyyy.exe` — Self-contained windowed application (with embedded `asInvoker` UAC/DPI manifest and dynamically derived version resource).
 - `dist\Typepyyy.exe.sha256` — SHA-256 checksum file alongside the executable.
 - `dist\build-info.json` — Package version, source revision, dirty-tree status (including untracked files), build flags, SHA-256 digest, and exact dependency versions.
+- `dist\LICENSE` — Project license.
 - `dist\THIRD_PARTY_LICENSES.txt` — Third-party software notices, including LGPL-3.0 relinking instructions for `pynput`.
 
 ## Automated CI Builds & Verification

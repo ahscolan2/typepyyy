@@ -13,7 +13,7 @@ from typepyyy import macro_scripter as ms
 from typepyyy import pipeline
 from typepyyy import replay
 from typepyyy import timing_engine as te
-from typepyyy.emit_common import finite_number, physical_key
+from typepyyy.emit_common import execution_duration_s, finite_number
 
 # Default pre-typing focus countdown used by desktop_emitter.emit_to_desktop().
 DESKTOP_INITIAL_DELAY_S = 5.0
@@ -129,21 +129,6 @@ def format_duration_human(seconds: float) -> str:
     return f"{days}d {rem_hours:02d}h"
 
 
-def _adjusted_up_ms(
-    down_ms: float,
-    orig_down: float,
-    orig_up: float,
-    removed_ms: float,
-    was_capped: bool,
-) -> float:
-    """Compute adjusted keyup matching emit_common._normalize_keystrokes()."""
-    if was_capped:
-        return down_ms + (orig_up - orig_down)
-    if removed_ms == 0.0:
-        return orig_up
-    return max(down_ms, orig_up - removed_ms)
-
-
 def estimate_replay_duration_s(
     record: dict[str, Any],
     *,
@@ -151,12 +136,10 @@ def estimate_replay_duration_s(
     max_gap_s: Optional[float] = None,
     initial_delay_s: float = 0.0,
 ) -> float:
-    """Compute exact replay duration in seconds in O(N) time and O(1) memory.
+    """Measure the planned live schedule, including Shift and any countdown.
 
-    Mirrors ``emit_common.iter_timeline()`` physical-repeat clamping,
-    ``max_gap_s`` silence capping, and ``speed`` scaling without materializing
-    the 2N merged event list, then adds ``initial_delay_s`` for non-empty
-    records.
+    Shares gap capping, repeat handling and modifier timing with both emitters.
+    No launch time, external stalls or editor save time are included.
     """
     speed = finite_number(speed, "speed", positive=True) + 0.0
     if max_gap_s is not None:
@@ -173,132 +156,7 @@ def estimate_replay_duration_s(
     if not keystrokes:
         return 0.0
 
-    # Active physical keys whose original or adjusted keyup may still interact
-    # with a subsequent keystroke:
-    # identity -> (adjusted_down_ms, orig_down_ms, orig_up_ms, removed_ms, was_capped).
-    # Bounded by simultaneously held keys (O(1) on real typing).
-    active_by_key: dict[tuple[str, str], tuple[float, float, float, float, bool]] = {}
-    retired_max_up: Optional[float] = None
-    origin_ms: Optional[float] = None
-    removed_ms = 0.0
-    previous_down_ms = -1.0
-    previous_adjusted_down_ms: Optional[float] = None
-    gap_cap_ms: Optional[float] = None
-    if max_gap_s is not None:
-        raw_cap = max_gap_s * 1000.0
-        if math.isfinite(raw_cap):
-            gap_cap_ms = raw_cap
-
-    for keystroke in keystrokes:
-        if not isinstance(keystroke, dict) or keystroke.get("kind") not in (
-            "key",
-            "backspace",
-        ):
-            raise ValueError("each keystroke must have kind 'key' or 'backspace'")
-        if keystroke["kind"] == "key" and (
-            not isinstance(keystroke.get("char"), str) or len(keystroke["char"]) != 1
-        ):
-            raise ValueError("each key must contain a single-character char")
-        down = finite_number(keystroke.get("keydown_ms"), "keydown_ms")
-        up = finite_number(keystroke.get("keyup_ms"), "keyup_ms")
-        if down < previous_down_ms or up < down:
-            raise ValueError(
-                "keystrokes must have ordered keydowns and keyup >= keydown"
-            )
-        previous_down_ms = down
-
-        identity = (
-            ("backspace", "")
-            if keystroke["kind"] == "backspace"
-            else ("key", physical_key(keystroke["char"]))
-        )
-
-        # Pass-1 equivalent raw repeat clamp on the same physical key before
-        # computing `previous_keyup_ms` for silence capping.
-        prev_same = active_by_key.get(identity)
-        if prev_same is not None:
-            a_down_ms, a_down, a_up, a_rem, a_capped = prev_same
-            if a_up > down:
-                active_by_key[identity] = (a_down_ms, a_down, down, a_rem, a_capped)
-
-        previous_keyup_ms = retired_max_up
-        if active_by_key:
-            for entry in active_by_key.values():
-                cand_up = _adjusted_up_ms(*entry)
-                previous_keyup_ms = (
-                    cand_up
-                    if previous_keyup_ms is None
-                    else max(previous_keyup_ms, cand_up)
-                )
-
-        if removed_ms == 0.0:
-            down_ms = down
-        else:
-            down_ms = down - removed_ms
-            if (
-                previous_adjusted_down_ms is not None
-                and down_ms < previous_adjusted_down_ms
-            ):
-                down_ms = previous_adjusted_down_ms
-
-        was_capped = False
-        if previous_keyup_ms is not None and gap_cap_ms is not None:
-            target_down_ms = previous_keyup_ms + gap_cap_ms
-            if down_ms > target_down_ms:
-                removed_ms = down - target_down_ms
-                down_ms = target_down_ms
-                if (
-                    previous_adjusted_down_ms is not None
-                    and down_ms < previous_adjusted_down_ms
-                ):
-                    down_ms = previous_adjusted_down_ms
-                was_capped = True
-        previous_adjusted_down_ms = down_ms
-
-        # Post-subtraction same-physical-key repeat clamp: if 1-ULP float
-        # rounding leaves the prior press's adjusted keyup past `down_ms`,
-        # clamp it to `down_ms` before retiring it.
-        prev_same = active_by_key.pop(identity, None)
-        if prev_same is not None:
-            cand_up = min(_adjusted_up_ms(*prev_same), down_ms)
-            retired_max_up = (
-                cand_up if retired_max_up is None else max(retired_max_up, cand_up)
-            )
-
-        # Retire keys that have finished in both raw and adjusted clocks (no
-        # later same-key repeat can clamp them because both clocks are
-        # non-decreasing).
-        if active_by_key:
-            finished_keys = [
-                k
-                for k, entry in active_by_key.items()
-                if entry[2] <= down and _adjusted_up_ms(*entry) <= down_ms
-            ]
-            for k in finished_keys:
-                cand_up = _adjusted_up_ms(*active_by_key.pop(k))
-                retired_max_up = (
-                    cand_up
-                    if retired_max_up is None
-                    else max(retired_max_up, cand_up)
-                )
-
-        if origin_ms is None:
-            origin_ms = down_ms
-        active_by_key[identity] = (down_ms, down, up, removed_ms, was_capped)
-
-    for entry in active_by_key.values():
-        cand_up = _adjusted_up_ms(*entry)
-        retired_max_up = (
-            cand_up if retired_max_up is None else max(retired_max_up, cand_up)
-        )
-
-    if origin_ms is None or retired_max_up is None:
-        return 0.0
-    scale = 1000.0 * speed
-    if not math.isfinite(scale) or scale <= 0.0:
-        raise ValueError("speed overflows or underflows finite float")
-    span_ms = max(0.0, retired_max_up - origin_ms)
-    typing_s = span_ms / scale if span_ms > 0.0 else 0.0
+    typing_s = execution_duration_s(record, speed=speed, max_gap_s=max_gap_s)
     total_s = typing_s + initial_delay_s
     if not math.isfinite(total_s):
         raise ValueError("replay duration overflows finite float")

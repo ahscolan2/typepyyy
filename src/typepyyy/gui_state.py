@@ -14,7 +14,7 @@ from typing import Any, Callable, Optional
 
 from typepyyy import diagnostics
 from typepyyy import macro_scripter as ms
-from typepyyy import presets
+from typepyyy import pipeline, presets
 from typepyyy import timing_engine as te
 from typepyyy.presets import (
     DEFAULT_GUI_BROWSER_CHANNEL,
@@ -267,6 +267,14 @@ GENERATOR_FIELDS: tuple[Field, ...] = (
         check=_autocorrelation,
     ),
     Field(
+        key="polling_hz",
+        label="Keyboard polling (Hz)",
+        default="0",
+        hint="0 disables the simulated clock. Try 125 or 1000 Hz.",
+        parse=lambda raw: pipeline.validate_polling_hz(_number(raw)),
+        blank_is_default=True,
+    ),
+    Field(
         key="fatigue_rate",
         label="Fatigue rate",
         default=str(te.FATIGUE_RATE),
@@ -306,7 +314,7 @@ def collect_parameters(raw: dict[str, str]) -> dict[str, Any]:
         )
     kwargs: dict[str, Any] = {"profile": raw["profile"]}
     for field in GENERATOR_FIELDS:
-        text = raw[field.key].strip()
+        text = raw.get(field.key, field.default).strip()
         if not text:
             if not field.blank_is_default:
                 kwargs[field.key] = None
@@ -508,11 +516,13 @@ def safe_emit_timing_options(
     target = raw_emit.get("target")
     if target not in EMIT_TARGETS:
         target = None
-    speed = _safe_float(raw_emit.get("emit_speed"), 1.0, low=1e-9)
+    speed = _safe_float(
+        raw_emit.get("emit_speed"), 1.0, low=MIN_EMIT_SPEED, high=MAX_EMIT_SPEED
+    )
     gap_text = str(raw_emit.get("emit_max_gap_s", "")).strip()
     max_gap_s: Optional[float] = None
     if gap_text:
-        parsed_gap = _safe_float(gap_text, -1.0, low=0.0)
+        parsed_gap = _safe_float(gap_text, -1.0, low=0.0, high=MAX_EMIT_MAX_GAP_S)
         if parsed_gap >= 0.0:
             max_gap_s = parsed_gap
     initial_delay_s = (
@@ -536,7 +546,7 @@ def record_matches_inputs(
     text: str,
     raw_params: dict[str, str],
 ) -> bool:
-    """True when `record` matches `text` and all 11 generator input fields."""
+    """True when `record` matches `text` and all generator input fields."""
     if not isinstance(record, dict):
         return False
     if record.get("target_text") != text:
@@ -577,6 +587,8 @@ def record_matches_inputs(
         parsed.get("familiarity_boost", te.FAMILIARITY_BOOST)
     )
 
+    if not _float_matches(meta.get("polling_hz", 0.0), parsed.get("polling_hz", 0.0)):
+        return False
     if meta.get("profile") != expected_profile:
         return False
 
@@ -665,6 +677,10 @@ def estimate_duration_for_gui(
     profile = selected_profile
     if profile not in PROFILES:
         profile = PROFILE_DEFAULT
+    try:
+        session_chars = int(str(raw_params.get("session_chars", "")).strip())
+    except ValueError:
+        session_chars = 0
     est = diagnostics.estimate_typing_duration_s(
         len(text),
         profile,
@@ -673,6 +689,7 @@ def estimate_duration_for_gui(
         typo_rate=typo_rate,
         r_burst_probability=r_burst,
         structural_revision_rate=struct_rev,
+        session_chars=session_chars if session_chars > 0 else None,
         initial_delay_s=initial_delay_s,
     )
     return est, False

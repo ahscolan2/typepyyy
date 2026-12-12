@@ -13,6 +13,7 @@ from typing import Any
 
 from typepyyy import __version__
 from typepyyy import macro_scripter as ms
+from typepyyy import pipeline
 from typepyyy import timing_engine as te
 
 APP_NAME = "Typepyyy"
@@ -180,6 +181,7 @@ def default_parameter_strings() -> dict[str, str]:
         "fatigue_rate": str(te.FATIGUE_RATE),
         "warmup_strength": str(te.WARMUP_STRENGTH),
         "familiarity_boost": str(te.FAMILIARITY_BOOST),
+        "polling_hz": "0",
     }
 
 
@@ -301,6 +303,10 @@ def _validate_preset_parameters(slug: str, parameters: Mapping[str, Any]) -> Non
             high=te.AR1_PHI,
             high_inclusive=False,
         )
+    if "polling_hz" in parameters and parameters["polling_hz"] not in (None, ""):
+        pipeline.validate_polling_hz(_parse_preset_float(
+            slug, "polling_hz", parameters["polling_hz"], low=0.0, high=pipeline.MAX_POLLING_HZ
+        ))
     if "fatigue_rate" in parameters and parameters["fatigue_rate"] not in (None, ""):
         _parse_preset_float(
             slug,

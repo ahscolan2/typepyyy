@@ -1043,3 +1043,31 @@ def test_typo_model_help_describes_all_eleven_rich_error_kinds():
         "word-boundary revisions",
     ):
         assert term in help_text
+
+
+@pytest.mark.parametrize("hz", ["nan", "0.5", "-1", "100001"])
+def test_invalid_polling_frequency(hz):
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["-t", "Hi", "--polling-hz", hz])
+
+
+def test_polling_clock_reaches_watermarked_output_with_preset(tmp_path):
+    path = tmp_path / "scan.json"
+    text = "Hello, clock!"
+    opts = ["--preset", "natural-essay", "--seed", "42", "-t", text, "-o", str(path)]
+    assert main.main([*opts, "--polling-hz", "125"]) == 0
+    sampled = json.loads(path.read_text(encoding="utf8"))
+    assert sampled["metadata"]["polling_hz"] == 125
+    assert sampled["synthetic_research_data"] is True
+    assert main.main([*opts, "--force"]) == 0
+    default = json.loads(path.read_text(encoding="utf8"))
+    assert "polling_hz" not in default["metadata"]
+    assert sampled["macro_script"] == default["macro_script"]
+    assert sampled["keystrokes"] != default["keystrokes"]
+
+
+def test_preset_listing_handles_a_closed_pipe(monkeypatch):
+    out = io.StringIO()
+    out.close()
+    monkeypatch.setattr(sys, "stdout", out)
+    assert main.main(["--list-presets"]) == 1
