@@ -385,7 +385,7 @@ class Application(ttk.Frame):
             for key, row in self.rows.items():
                 row.variable.set(parameters[key])
             self.emit_enabled.set(emit_opts["enabled"])
-            self.emit_target.set(emit_opts["target"])
+            # Setups configure timing. Preserve the user's editor and document.
             self.emit_speed.set(emit_opts["emit_speed"])
             self.emit_max_gap.set(emit_opts["emit_max_gap_s"])
             self.setup_description.set(preset.description)
@@ -759,6 +759,20 @@ class Application(ttk.Frame):
             "editor_timeout_s": self.editor_timeout.get(),
         }
 
+    def _available_emit_options(self, *, required: bool = False) -> dict[str, Any]:
+        """Do not validate or estimate from fields disabled by a missing backend."""
+        raw = self._raw_emit_options()
+        target = raw["target"]
+        available, install = self._support.get(target, (False, ""))
+        if raw["enabled"] and target in EMIT_TARGETS and not available:
+            if required:
+                raise ParameterValidationError(
+                    f"'{target}' emission is not installed. Enable it with: {install}",
+                    tab="replay", field_key="target",
+                )
+            raw["enabled"] = False
+        return raw
+
     def _focus_validation_error(self, exc: ValueError) -> None:
         """Select the offending settings tab and focus the failing control."""
         tab = getattr(exc, "tab", None)
@@ -897,7 +911,7 @@ class Application(ttk.Frame):
             return
         text = self._current_text()
         raw_params = self._raw_parameters()
-        raw_emit = self._raw_emit_options()
+        raw_emit = self._available_emit_options()
         estimate = estimate_duration_for_gui(
             text, raw_params, raw_emit, record=self._record
         )
@@ -913,7 +927,7 @@ class Application(ttk.Frame):
         if hasattr(self, "_emit_hint_var"):
             self._emit_hint_var.set(
                 format_emit_hint(
-                    raw_emit,
+                    self._raw_emit_options(),
                     self._support,
                     text,
                     raw_params,
@@ -1062,18 +1076,7 @@ class Application(ttk.Frame):
 
         try:
             kwargs = collect_parameters(self._raw_parameters())
-            emit_ns = collect_emit_options(self._raw_emit_options())
-            if emit_ns is not None:
-                available, install = self._support.get(
-                    emit_ns.emit, (False, "")
-                )
-                if not available:
-                    raise ParameterValidationError(
-                        f"'{emit_ns.emit}' emission is not installed. "
-                        f"Enable it with: {install}",
-                        tab="replay",
-                        field_key="target",
-                    )
+            emit_ns = collect_emit_options(self._available_emit_options(required=True))
         except ValueError as exc:
             self._focus_validation_error(exc)
             messagebox.showerror("Check the parameters", str(exc))
@@ -1133,18 +1136,10 @@ class Application(ttk.Frame):
                 return
 
         try:
-            emit_ns = collect_emit_options(self._raw_emit_options())
+            emit_ns = collect_emit_options(self._available_emit_options(required=True))
             if emit_ns is None:
                 raise ParameterValidationError(
                     "Enable live replay before replaying an existing record.",
-                    tab="replay",
-                    field_key="target",
-                )
-            available, install = self._support.get(emit_ns.emit, (False, ""))
-            if not available:
-                raise ParameterValidationError(
-                    f"'{emit_ns.emit}' emission is not installed. "
-                    f"Enable it with: {install}",
                     tab="replay",
                     field_key="target",
                 )
@@ -1233,7 +1228,7 @@ class Application(ttk.Frame):
             self._set_summary_text("")
             return
         speed, max_gap_s, target, _delay = safe_emit_timing_options(
-            self._raw_emit_options()
+            self._available_emit_options()
         )
         report = diagnostics.format_realism_report(
             record,

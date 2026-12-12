@@ -195,6 +195,27 @@ def test_repeat_releases_the_physical_key_before_pressing_its_shifted_form(fake_
     assert keyboard.text == "aA"
 
 
+def test_failed_listener_startup_does_not_wait_forever(fake_pynput, monkeypatch):
+    class DeadListener(_FakeListener):
+        _ready = False
+
+        def wait(self):
+            pytest.fail("listener failed before signalling readiness")
+
+        def is_alive(self):
+            return False
+
+    monkeypatch.setattr(sys.modules["pynput.keyboard"], "Listener", DeadListener)
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: 123)
+    monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda _: False)
+    messages = []
+    desktop_emitter.emit_to_desktop(
+        {"keystrokes": [_keystroke(0, "a", 0, 10)]},
+        initial_delay_s=0, on_status=messages.append,
+    )
+    assert any("listener did not start" in msg for msg in messages)
+
+
 def test_countdown_ctrl_c_cleans_up_without_dispatching(fake_pynput, monkeypatch):
     def interrupt(_delay):
         raise KeyboardInterrupt()
@@ -870,9 +891,30 @@ def test_windows_chord_uses_same_key_code_for_down_and_up(monkeypatch):
     )
     monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: 123)
     monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda _: False)
-    monkeypatch.setattr(desktop_emitter, "_win32_any_modifier_down", lambda: False)
+    monkeypatch.setattr(desktop_emitter, "_win32_any_modifier_down", lambda *_: False)
     record = {"keystrokes": [_keystroke(0, "T", 0, 130), _keystroke(1, "h", 50, 150)]}
     desktop_emitter.emit_to_desktop(record, speed=1000, initial_delay_s=0)
     assert [(k.char, down) for k, down in keys if k.char] == [
         ("t", True), ("h", True), ("t", False), ("h", False)
     ]
+
+
+@pytest.mark.parametrize("modifier", [0x11, 0x12, 0x5B, 0x5C])
+def test_modifier_between_shift_and_letter_stops_shortcut(fake_pynput, monkeypatch, modifier):
+    monkeypatch.setattr(desktop_emitter.sys, "platform", "win32")
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: 123)
+    monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda _: False)
+    user32 = types.SimpleNamespace(
+        GetKeyState=lambda _: 0,
+        GetAsyncKeyState=lambda vk: (
+            0x8000 if fake_pynput.instances[-1].shift_level and vk == modifier else 0
+        ),
+    )
+    monkeypatch.setattr(desktop_emitter, "_get_win32_user32", lambda: user32)
+    result = desktop_emitter.emit_to_desktop(
+        {"keystrokes": [_keystroke(0, "A", 0, 110)]}, initial_delay_s=0, speed=1000,
+    )
+    assert result["aborted"] and result["reason"] == "shortcut_modifier"
+    assert result["dispatched"] == 0
+    keyboard = fake_pynput.instances[-1]
+    assert keyboard.text == "" and keyboard.shift_level == 0

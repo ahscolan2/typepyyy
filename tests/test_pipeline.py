@@ -597,8 +597,8 @@ def test_metadata_carries_every_argument_that_shapes_the_record(long_prose):
 
     Six of the ten generation parameters used to be dropped, so a dataset
     produced with non-default dynamics could not be reproduced from the file
-    that recorded it. Optional opt-in `polling_hz` is omitted when disabled
-    (0.0) to preserve the 13-key v2 metadata schema, and recorded when > 0.
+    that recorded it. Disabled polling and standard composition are omitted
+    to preserve the 13-key v2 metadata schema.
     """
     import inspect
 
@@ -608,11 +608,13 @@ def test_metadata_carries_every_argument_that_shapes_the_record(long_prose):
         if name != "text"
     }
     default_meta = generate(long_prose, seed=3)["metadata"]
-    assert (shaping - {"polling_hz"}) <= set(default_meta)
+    assert (shaping - {"polling_hz", "composition"}) <= set(default_meta)
     assert "polling_hz" not in default_meta
+    assert "composition" not in default_meta
 
-    quantized = generate(long_prose, seed=3, polling_hz=125.0)
+    quantized = generate(long_prose, seed=3, polling_hz=125.0, composition="essay")
     assert shaping <= set(quantized["metadata"])
+    assert quantized["metadata"]["composition"] == "essay"
     assert quantized["metadata"]["polling_hz"] == 125.0
     meta = dict(quantized["metadata"])
     meta.pop("input_chars")
@@ -1512,6 +1514,20 @@ def test_submicrosecond_silence_rounds_to_zero_without_interval_or_reset(op):
     assert resets == []
     assert timeline.events[1].motor_iki_ms == 120.0
     assert timeline.events[1].keydown_ms == 120.0
+
+
+def test_simultaneous_chord_shares_one_scan_report_despite_jitter():
+    for seed in range(20):
+        chord = Timeline(events=[
+            KeyEvent(
+                index=i, kind=KIND_KEY, char=ch, keydown_ms=500,
+                keyup_ms=600, dwell_ms=100, iki_ms=0, motor_iki_ms=0,
+                flight_ms=0, role=ms.ROLE_TEXT,
+            )
+            for i, ch in enumerate("aj")
+        ])
+        pipeline._quantize_timeline_hid(chord, te.TimingEngine(seed=seed), 10, [])
+        assert chord.events[0].keydown_ms == chord.events[1].keydown_ms
 
 
 def test_pause_interval_ends_seamlessly_at_next_keydown():

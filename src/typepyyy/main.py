@@ -143,6 +143,7 @@ def generate_full_output(
     familiarity_boost: float = te.FAMILIARITY_BOOST,
     typo_model: str = ms.TYPO_MODEL_DEFAULT,
     polling_hz: float = 0.0,
+    composition: str = ms.COMPOSITION_DEFAULT,
 ) -> dict:
     """Generate one watermarked synthetic record for `text`."""
     record = pipeline.generate(
@@ -159,6 +160,7 @@ def generate_full_output(
         familiarity_boost=familiarity_boost,
         typo_model=typo_model,
         polling_hz=polling_hz,
+        composition=composition,
     )
     return {**WATERMARK, **record}
 
@@ -420,7 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
 Examples:
   typepyyy --text "Hello world."
   typepyyy --text "@essay.txt" --profile fast --seed 42
-  typepyyy --text "@essay.txt" --preset natural-essay --stats
+  typepyyy --text "@essay.txt" --preset essay --format replay --stats
   typepyyy --list-presets
   typepyyy --text "@essay.txt" --output record.json
   typepyyy --text "@essay.txt" --emit docs --doc-id 1AbCdEfGh
@@ -496,12 +498,20 @@ Examples:
         default=ms.TYPO_MODEL_DEFAULT,
         help=(
             "Error repertoire the typo budget is spent on: 'neighbor' is the "
-            "single-character neighbour-key slip; 'rich' enables all 11 error "
+            "single-character neighbour-key slip; 'rich' enables all 16 error "
             "kinds (neighbor, omission, insertion, exchange, stutter, "
             "hand_mirror, anticipation, perseveration, shift_miss, "
-            "shift_sticky, lexical_slip) plus delayed spillover, false starts, "
+            "shift_sticky, lexical_slip, space_swap, space_omit, punct_neighbor, "
+            "digit_neighbor, doubling_shift) plus delayed spillover, false starts, "
             f"and word-boundary revisions (default: {ms.TYPO_MODEL_DEFAULT})"
         ),
+    )
+    parser.add_argument(
+        "--composition",
+        action=_TrackingStoreAction,
+        choices=ms.COMPOSITIONS,
+        default=ms.COMPOSITION_DEFAULT,
+        help="Use 'essay' to pause and reconsider wording every 2-4 sentences (default: standard)",
     )
     parser.add_argument(
         "--r-burst-probability",
@@ -519,9 +529,8 @@ Examples:
         type=_bounded_float(low=0.0, high=1.0),
         default=ms.STRUCTURAL_REVISION_RATE,
         help=(
-            "Probability at each completed sentence of deleting the whole "
-            "sentence - possibly across burst and paragraph boundaries - and "
-            f"retyping it (default: {ms.STRUCTURAL_REVISION_RATE}; 0 disables)"
+            "Chance of a rewrite per sentence in standard mode or per review "
+            f"in essay mode (default: {ms.STRUCTURAL_REVISION_RATE}; 0 disables)"
         ),
     )
     parser.add_argument(
@@ -790,6 +799,7 @@ def main(argv: Optional[list] = None) -> int:
             seed=args.seed,
             typo_rate=args.typo_rate,
             typo_model=args.typo_model,
+            composition=args.composition,
             polling_hz=args.polling_hz,
             r_burst_probability=args.r_burst_probability,
             session_chars=args.session_chars,

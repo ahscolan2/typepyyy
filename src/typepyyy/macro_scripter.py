@@ -36,6 +36,7 @@ ROLE_TYPO = "typo"
 ROLE_CORRECTION = "correction"
 ROLE_REVISION_DELETE = "revision_delete"
 ROLE_REVISION_RETYPE = "revision_retype"
+ROLE_REVIEW = "review"
 
 # Chenoweth & Hayes burst lengths, in words.
 P_BURST_RANGE = (8, 13)
@@ -126,6 +127,8 @@ TYPO_RATE = 0.03
 
 TYPO_MODELS = ("neighbor", "rich")
 TYPO_MODEL_DEFAULT = "neighbor"
+COMPOSITIONS = ("standard", "essay")
+COMPOSITION_DEFAULT = "standard"
 
 KIND_NEIGHBOR = "neighbor"
 
@@ -604,8 +607,13 @@ class MacroScripter:
         structural_revision_rate: float = STRUCTURAL_REVISION_RATE,
         typo_model: str = TYPO_MODEL_DEFAULT,
         profile: str = "average",
+        composition: str = COMPOSITION_DEFAULT,
     ):
         seed = validate_seed(seed)
+        if composition not in COMPOSITIONS:
+            raise ValueError(f"composition must be one of {COMPOSITIONS}, got {composition!r}")
+        self.composition = composition
+        self._essay_seed = seed
         typo_rate = _validate_probability(typo_rate, "typo_rate")
         if typo_model not in TYPO_MODELS:
             raise ValueError(
@@ -978,7 +986,7 @@ class MacroScripter:
         if not raw.isspace():
             return False
         between = raw.replace("\r\n", "\n").replace("\r", "\n")
-        return "\n\n" in between or "\u2029" in between
+        return between.count("\n") + between.count("\u2028") >= 2 or "\u2029" in between
 
     @staticmethod
     def _split_word_core(piece: str) -> tuple[str, str, str]:
@@ -1636,6 +1644,11 @@ class MacroScripter:
             return events
 
         tokens = tokenize(text)
+        essay = None
+        if self.composition == "essay":
+            from typepyyy.essay import EssayPlanner
+
+            essay = EssayPlanner(self._essay_seed, self.structural_revision_rate)
         doc_typographic_apostrophe = (
             self._error_models.TYPOGRAPHIC_APOSTROPHE in text and "'" not in text
             if self._error_models is not None
@@ -1704,6 +1717,17 @@ class MacroScripter:
                     pending_context = None
                 else:
                     context = "word"
+
+                if essay and context == "sentence" and essay.review(
+                    text, current_sentence_start, committed, events
+                ):
+                    # One review replaces the regular sentence/paragraph pause.
+                    context = "word"
+                    just_paused_boundary = True
+                    paragraph_paused = True
+                    pending_burst_start = True
+                    words_in_burst = 0
+                    burst_limit, is_r_burst = self._burst_limit()
 
                 is_paragraph_break = unit_is_newline and (
                     newlines_since_word >= 2 or piece == "\u2029"
@@ -1943,7 +1967,7 @@ class MacroScripter:
                                 )
                                 if rev_events:
                                     break
-                            else:
+                            elif essay is None:
                                 rev_events = self._revise(
                                     text,
                                     burst_start,
@@ -1952,6 +1976,10 @@ class MacroScripter:
                                 )
                                 if rev_events:
                                     break
+                    elif essay:
+                        rev_events = self._false_start_revision(
+                            piece, sentence_opens=word_opens_sentence
+                        )
                     else:
                         rev_events = self._revise(
                             text, burst_start, committed, min_cut=para_floor
@@ -1980,6 +2008,10 @@ class MacroScripter:
                         burst_start = committed
                         just_paused_boundary = False
                         pending_context = self._context_after(last_piece)
+                        if word_opens_sentence:
+                            # This sentence already opened with a planned draft.
+                            # Don't fall back to a second, verbatim structural wipe.
+                            structural_retype = False
                         if pending_context == "sentence":
                             if current_sentence_start is not None:
                                 sentence_spans.append(
@@ -2012,7 +2044,8 @@ class MacroScripter:
             # Decide once per sentence. If the draft is too short or has
             # no safe alternative, keep the original decision for the fallback.
             if (
-                self.typo_model == "rich"
+                essay is None
+                and self.typo_model == "rich"
                 and word_opens_sentence
                 and active_sentence_draft is None
                 and self.structural_revision_rate > 0.0
@@ -2252,7 +2285,8 @@ class MacroScripter:
                 continue
 
             if (
-                pending_context == "sentence"
+                essay is None
+                and pending_context == "sentence"
                 and self.structural_revision_rate > 0.0
                 and sentence_spans
                 and committed > sentence_spans[-1][0]
@@ -2289,6 +2323,8 @@ class MacroScripter:
 
             token_index += 1
 
+        if essay and pending_context == "sentence":
+            essay.review(text, current_sentence_start, committed, events)
         if self.typo_model == "rich":
             self._place_boundary_pauses(events)
         return events

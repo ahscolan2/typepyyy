@@ -348,29 +348,10 @@ def _resolve_log_dir() -> Optional[Path]:
     """Return a writable logs directory without crashing on read-only storage."""
     try:
         app_dir = presets.get_app_data_dir(create=False)
-        if presets._is_link_or_junction(app_dir):
-            raise OSError(f"Refusing symlink or junction application data directory: {app_dir}")
-        if not app_dir.parent.exists():
-            app_dir.parent.mkdir(parents=True, exist_ok=True)
-        if os.name == "posix":
-            uid = os.getuid()
-            if not _ensure_owned_private_dir(app_dir, uid):
-                raise OSError(f"Unsafe application data directory: {app_dir}")
-            log_dir = app_dir / "logs"
-            if presets._is_link_or_junction(log_dir):
-                raise OSError(f"Refusing symlink or junction log directory: {log_dir}")
-            if not _ensure_owned_private_dir(log_dir, uid):
-                raise OSError(f"Unsafe log directory: {log_dir}")
-        else:
-            app_dir.mkdir(parents=True, exist_ok=True)
-            if presets._is_link_or_junction(app_dir) or not app_dir.is_dir():
-                raise OSError(f"Refusing symlink or junction application data directory: {app_dir}")
-            log_dir = app_dir / "logs"
-            if presets._is_link_or_junction(log_dir):
-                raise OSError(f"Refusing symlink or junction log directory: {log_dir}")
-            log_dir.mkdir(parents=True, exist_ok=True)
-            if presets._is_link_or_junction(log_dir) or not log_dir.is_dir():
-                raise OSError(f"Refusing symlink or junction log directory: {log_dir}")
+        # Apply the same ancestor checks here and when opening the stream.
+        _ensure_private_parent_dir(app_dir)
+        log_dir = app_dir / "logs"
+        _ensure_private_parent_dir(log_dir)
         return log_dir
     except (OSError, ValueError):
         pass
@@ -752,8 +733,16 @@ def run_self_test(output_path: Path) -> int:
         for preset in presets.list_presets():
             app.setup.set(preset.name)
             app._apply_setup()
-            gui.collect_parameters(app._raw_parameters())
+            params = gui.collect_parameters(app._raw_parameters())
             gui.collect_emit_options(app._raw_emit_options())
+            if preset.slug == "essay":
+                params["seed"] = 42
+                essay = main_mod.generate_full_output(preset.sample_text, **params)
+                reviews = sum(iv["role"] == "review" for iv in essay["intervals"])
+                matches = _reconstruct_text(essay["keystrokes"]) == preset.sample_text
+                evidence["essay"] = {"reviews": reviews, "reconstructed_text_matches": matches}
+                if not matches or not reviews:
+                    raise RuntimeError("Essay preset failed review or reconstruction check")
             evidence["setups"].append(preset.slug)
         root.update_idletasks()
         root.destroy()

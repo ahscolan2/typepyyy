@@ -50,7 +50,7 @@ driver round trip (offline, no browser launch), exact keystroke reconstruction
 across all **5 typing profiles** (`novice`, `slow`, `average`, `fast`,
 `expert`) plus `typo_model="rich"`, offline `replay.render()`,
 `diagnostics.format_realism_report()`, `emit_common.iter_execution_timeline()`,
-and all **9 built-in GUI setups**.
+and all **10 built-in GUI setups**.
 
 Automated green tests confirm timing logic, protocol contracts, and validation,
 but do not prove live-editor correctness in Google Docs or Word. Local
@@ -86,11 +86,12 @@ correctness, and saved-document correctness.
 | --- | --- |
 | `src/typepyyy/__init__.py` | Single source of truth for `__version__` (also dynamically parsed by `Typepyyy.spec`) |
 | `src/typepyyy/main.py`, `src/typepyyy/__main__.py` | CLI parser (`--profile`, `--preset`, `--list-presets`, `--stats`, `--emit`), watermarking, and atomic file output |
-| `src/typepyyy/gui.py` | Tkinter desktop app (9 setups, 5 profiles, Preview/Summary/Log tabs, Replay record, Reset defaults, worker queue) |
+| `src/typepyyy/gui.py` | Tkinter desktop app (10 setups, 5 profiles, Preview/Summary/Log tabs, Replay record, Reset defaults, worker queue) |
+| `src/typepyyy/essay.py` | Seeded sentence groups, rereading pauses and bounded changes to draft wording |
 | `src/typepyyy/gui_state.py` | Tk-free GUI parameter schema, field validation (`ParameterValidationError`), and live replay-duration formatting (shared with CLI presets) |
 | `src/typepyyy/diagnostics.py` | Tk-free realism summary (`summarize_realism`, `format_realism_report`) and linear-time replay-duration estimators using the shared normalized timeline shared by `--stats` and GUI |
 | `src/typepyyy/launcher.py` | Packaged app entry point (`typepyyy-gui`), windowed stream sanitization, 2 MiB symlink-safe log rotation, crash logging, and 5-profile / 9-setup `--self-test` |
-| `src/typepyyy/presets.py` | 9 built-in writing setups and per-user data/profile/output paths (`TYPEPYYY_DATA_DIR`, `%LOCALAPPDATA%`, macOS/XDG paths) |
+| `src/typepyyy/presets.py` | 10 built-in writing setups and per-user data/profile/output paths (`TYPEPYYY_DATA_DIR`, `%LOCALAPPDATA%`, macOS/XDG paths) |
 | `src/typepyyy/macro_scripter.py`, `src/typepyyy/error_models.py` | Editing actions, P/R-bursts, false starts, word-boundary revisions, and 16-kind cognitive/motor errors (`neighbor` and `rich`) |
 | `src/typepyyy/timing_engine.py` | 5 `TypingProfile` tiers, QWERTY geometry, shifted-Gamma dwell, four-component AR(1) motor intervals, Shift lead/lag, backspace bursts and auto-repeat |
 | `src/typepyyy/pipeline.py` | Absolute timeline, reconstruction checks, 43-key `statistics`, and top-level `error_kinds` |

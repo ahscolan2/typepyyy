@@ -30,6 +30,7 @@ Open `Typepyyy.exe`, enter your text, and choose a writing setup. Python is incl
 | Writing with breaks (`breaks`) | `average` | Slower writing (1.25x) with breaks after ~240 characters; gaps capped at 25 s (20 s playback) |
 | Quick editor check (`quick-verify`) | `average` | Short punctuation, symbol, and typo-correction sample at 2.5x for checking live editors |
 | Novice careful draft (`novice-draft`) | `novice` | Beginner or careful draft (~26 WPM): rich errors, frequent revisions, higher fatigue (preview-only) |
+| Essay drafting (`essay`) | `average` | Pause every 2–4 sentences, reread and sometimes replace a word or phrase. Starts in preview at 1×. |
 | Natural essay (average, rich) (`natural-essay`) | `average` | Everyday adult essay drafting (~52 WPM): balanced rhythm with rich errors and revisions (preview-only) |
 | Fast touch typist (`fast-composer`) | `fast` | Proficient touch typist (~74 WPM): rich errors, steady bursts, stronger digraph familiarity (preview-only) |
 | Expert speed typist (`expert-sprint`) | `expert` | High-speed touch typist (~100 WPM): rich errors, rapid flow, light warmup, strong familiarity (preview-only) |
@@ -46,6 +47,30 @@ normal browser to use your existing login. See [build instructions](docs/windows
 to compile the EXE, [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) for
 bundled library notices (including LGPL-3.0 relinking details for `pynput`), and
 [live-test results](docs/live-testing.md) for what was checked.
+
+## Try essay drafting
+
+Choose **Writing setup → Essay drafting**. Enter a few sentences or click
+**Use example text**, then **Generate preview**. Look for `(review)` in the
+replay. The **Summary** tab shows how fast the whole piece will play, including
+time spent thinking and correcting mistakes. Enable **Live replay** to send it
+to a blank document.
+
+```sh
+typepyyy --preset essay --seed 42 -t "We walked. This is a good example. We waited." --format replay --stats
+```
+
+This run types “We walked. This is a good case.”, pauses for about 4.3 seconds,
+backspaces over “case.” and finishes with “example. We waited.” The simulator
+works offline. Its English wording rules can change the end of the most recent
+sentence. It leaves earlier paragraphs alone. The older `natural-essay` setup
+keeps its original rhythm with scattered edits.
+
+Profile speeds describe uninterrupted typing. For example, the 123-word
+workshop paragraph took a median 4 min 12 s in the essay setup at 1× over
+seeds 0–19. That is about 36 WPM using five characters per word, or 29 actual
+words per minute. Choose **slow** for longer typing intervals or reduce the
+replay speed to stretch both the typing and the pauses.
 
 ## Install
 
@@ -102,8 +127,9 @@ Useful options:
 | Option | Use |
 | --- | --- |
 | `--profile novice`, `slow`, `average`, `fast`, or `expert` | Choose typing skill tier (~26 to ~100 WPM); default `average` |
-| `--preset SLUG_OR_NAME` | Load generator and replay-timing defaults (`--emit-speed`, `--emit-max-gap-s`) from one of the 9 built-in setups without auto-enabling `--emit`; explicit CLI flags take precedence |
-| `--list-presets` | Print all 9 built-in presets with slug, name, profile, and description, then exit |
+| `--preset SLUG_OR_NAME` | Load generator and replay-timing defaults from one of the 10 built-in setups. Explicit options override defaults. Live typing requires `--emit`. |
+| `--list-presets` | Print all 10 built-in presets with slug, name, profile, and description, then exit |
+| `--composition essay` | Add grouped rereading to custom settings. See [how essay reviews work](docs/model.md#essay-drafting). |
 | `--typo-model rich` | Enable 16 cognitive/motor error kinds, delayed spillover, false starts, and word-boundary revisions |
 | `--polling-hz 125` | Simulate keyboard reports every 8 ms with jitter. The default of 0 disables this model. |
 | `--session-chars 500` | Insert session boundaries in a short sample |
@@ -129,7 +155,7 @@ It requires Tk (`python -m tkinter` checks whether your Python includes it).
 
 Key GUI capabilities:
 
-- **9 built-in setups & 5 skill profiles** with live profile descriptions.
+- **10 built-in setups & 5 skill profiles** with live profile descriptions.
 - **Estimated replay time** displayed live in the **Text** footer and **Live replay**
   tab as you edit text or change parameters (switching to the exact duration once
   a record is generated).

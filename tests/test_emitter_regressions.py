@@ -1601,3 +1601,91 @@ def test_newer_success_survives_older_late_failure_even_in_same_clock_tick():
 ])
 def test_save_requires_unambiguous_destination(url, expected):
     assert docs_emitter._is_matching_save_url(url, "Target") is expected
+
+
+@pytest.mark.parametrize("suffix", ["copy", "view", "mobilebasic", "edit/../preview", "EDIT", "edit;p"])
+def test_input_and_navigation_agree_about_non_edit_links(suffix):
+    url = f"https://docs.google.com/document/d/Scratch/{suffix}"
+    assert not docs_emitter.is_expected_doc_url(url, "Scratch")
+    with pytest.raises(ValueError, match="non-edit"):
+        docs_emitter.parse_doc_target(url)
+
+
+def test_save_in_final_key_hold_is_seen_after_last_character():
+    page = MagicMock()
+    page.is_closed.return_value = False
+    tracker = docs_emitter._SaveTracker("Scratch")
+    url = "https://docs.google.com/document/d/Scratch/save"
+    request = types.SimpleNamespace(url=url)
+    sent = []
+
+    def send(_method, payload):
+        sent.append(payload["type"])
+        if payload["type"] == "char":
+            assert not tracker.typing_finished
+        if payload["type"] == "keyUp" and payload["code"] == "KeyA":
+            assert tracker.typing_finished
+            tracker.on_request(request)
+            tracker.on_response(types.SimpleNamespace(url=url, status=200, request=request))
+
+    page.context.new_cdp_session.return_value.send.side_effect = send
+    record = _make_record("A", [_make_keystroke(0, "A", 0, 100)])
+    result = docs_emitter.replay_in_page(
+        page, record, speed=100, on_last_edit=tracker.mark_last_edit
+    )
+    assert "char" in sent and tracker.confirmed and not result["aborted"]
+
+
+def test_stop_while_checking_badges_does_not_move_cursor(monkeypatch, tmp_path):
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = "https://docs.google.com/document/d/Scratch/edit"
+    _install_browser(monkeypatch, page)
+    stopped = False
+
+    def check():
+        nonlocal stopped
+        stopped = True
+        return 0
+
+    page.locator.return_value.count.side_effect = check
+    result = docs_emitter.emit_to_google_docs(
+        _make_record("a", [_make_keystroke(0, "a", 0, 10)]),
+        doc_id="Scratch", should_abort=lambda: stopped, profile_dir=str(tmp_path),
+    )
+    assert result["aborted"] and result["dispatched"] == 0
+    page.keyboard.press.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_selector", docs_emitter._SAVE_ERROR_SELECTORS)
+def test_clearing_save_error_does_not_establish_success(monkeypatch, tmp_path, bad_selector):
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = "https://docs.google.com/document/d/Scratch/edit"
+    handlers = {}
+    page.on.side_effect = lambda name, callback: handlers.update({name: callback})
+    now = [0]
+    page.locator.side_effect = lambda sel: MagicMock(count=MagicMock(return_value=int(
+        sel in docs_emitter._SAVED_SELECTORS or (now[0] == 1 and sel == bad_selector)
+    )))
+    _install_browser(monkeypatch, page)
+    monkeypatch.setattr(docs_emitter.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(docs_emitter, "replay_in_page", lambda *_a, **_kw: {
+        "dispatched": 2, "aborted": False, "duration_s": 0.1,
+    })
+
+    def wait(_ms):
+        if not now[0]:
+            req = types.SimpleNamespace(url="https://docs.google.com/document/d/Scratch/save")
+            handlers["request"](req)
+            handlers["requestfailed"](req)
+            now[0] = 1
+        else:
+            now[0] += 12
+
+    page.wait_for_timeout.side_effect = wait
+    with pytest.raises(RuntimeError, match="did not confirm saving"):
+        docs_emitter.emit_to_google_docs(
+            _make_record("a", [_make_keystroke(0, "a", 0, 10)]),
+            doc_id="Scratch", profile_dir=str(tmp_path),
+        )

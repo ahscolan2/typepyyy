@@ -110,17 +110,9 @@ _PUBLISHED_DOC_RE = re.compile(
     rf"{_WORKSPACE_PREFIX}/document/(?:u/[0-9]+/)?d/e/.*",
     re.ASCII,
 )
-_EDIT_DOC_PATH_RE = re.compile(
-    rf"{_WORKSPACE_PREFIX}/document/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]+)(?:/(?:edit/?)?)?",
-    re.ASCII,
-)
 _SAVE_PATH_RE = re.compile(
     rf"{_WORKSPACE_PREFIX}/document/(?:u/[0-9]+/)?(?:d/([A-Za-z0-9_-]+)/)?save/?",
     re.ASCII,
-)
-_NON_EDIT_SUFFIX_RE = re.compile(
-    r"(?:preview|export|pub)(?:/.*)?",
-    re.ASCII | re.IGNORECASE,
 )
 
 # Transient navigation errors raised by Playwright while the user completes
@@ -154,6 +146,8 @@ _SAVING_SELECTORS = (
     '[aria-label*="Saving"]:visible',
     '[data-tooltip*="Saving"]:visible',
     '.docs-save-indicator-saving:visible',
+)
+_SAVE_ERROR_SELECTORS = (
     '.docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label*="Offline" i]:visible',
     '.docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label*="Unable to save" i]:visible',
     '.docs-save-indicator-badge:not(.docs-save-indicator-saving)[aria-label*="Reconnecting" i]:visible',
@@ -345,9 +339,9 @@ def parse_doc_target(value: str) -> tuple[str, Optional[str]]:
         if not match:
             raise ValueError("expected an https://docs.google.com/document/d/... URL")
         suffix = match.group(3)
-        if suffix and _NON_EDIT_SUFFIX_RE.fullmatch(suffix):
+        if parsed.params or suffix not in (None, "", "edit", "edit/"):
             raise ValueError(
-                "non-edit Google Docs URLs (/preview, /export, /pub) are read-only; "
+                "non-edit Google Docs URLs are not supported; "
                 "pass an editing URL (/document/d/<id>/edit)"
             )
         return match.group(2), match.group(1)
@@ -375,13 +369,7 @@ def is_expected_doc_url(current_url: str, expected_doc_id: str) -> bool:
         parsed_id, _account = parse_doc_target(stripped)
     except ValueError:
         return False
-    if parsed_id != expected_doc_id:
-        return False
-    parsed = urlparse(stripped)
-    if parsed.params or "%" in parsed.path or ".." in parsed.path:
-        return False
-    match = _EDIT_DOC_PATH_RE.fullmatch(parsed.path)
-    return bool(match and match.group(1) == expected_doc_id)
+    return parsed_id == expected_doc_id
 
 
 def _prepare_profile_dir(profile_dir: Optional[str]) -> Path:
@@ -445,6 +433,7 @@ def replay_in_page(
     should_abort: Optional[Callable[[], bool]] = None,
     expected_doc_id: Optional[str] = None,
     events: Optional[list] = None,
+    on_last_edit: Optional[Callable[[], None]] = None,
 ) -> dict[str, Any]:
     """Replay into an already focused Chromium editor, releasing keys on exit."""
     if record is not None:
@@ -501,9 +490,12 @@ def replay_in_page(
     held: dict[tuple[str, str], dict[str, Any]] = {}
     held_shifts: set[str] = set()
     shift_refcount = 0
+    remaining_edits = sum(
+        event == "down" and key.get("kind") != "modifier" for _, event, key in events
+    )
 
     def dispatch(event: str, key: dict[str, Any]) -> None:
-        nonlocal shift_refcount, last_pump_at
+        nonlocal shift_refcount, last_pump_at, remaining_edits
         _pump_page(min_interval_s=_PUMP_PRE_DISPATCH_GAP_S)
         if key.get("kind") == "modifier" and key.get("modifier") == "shift":
             side = key.get("side", "left")
@@ -580,6 +572,10 @@ def replay_in_page(
                         held.pop(slot, None)
                         if not has_explicit_modifiers and needs_shift and not include_shift:
                             shift_refcount = max(0, shift_refcount - 1)
+            if event == "down":
+                remaining_edits -= 1
+                if remaining_edits == 0 and on_last_edit is not None:
+                    on_last_edit()
         except Exception as exc:
             if cancelled():
                 raise ReplayCancelled() from exc
@@ -652,17 +648,6 @@ def _is_matching_save_url(url_str: str, doc_id: str) -> bool:
     )
 
 
-def _is_doc_saving(page) -> bool:
-    """True when Google Docs shows an active saving, offline, or error indicator."""
-    try:
-        for selector in _SAVING_SELECTORS:
-            if page.locator(selector).count():
-                return True
-    except Exception:
-        return False
-    return False
-
-
 def _is_doc_saved(
     page,
     save_response_seen: bool,
@@ -671,7 +656,7 @@ def _is_doc_saved(
 ) -> bool:
     """Check whether Google Docs shows a visible saved state and is not saving."""
     try:
-        for selector in _SAVING_SELECTORS:
+        for selector in (*_SAVE_ERROR_SELECTORS, *_SAVING_SELECTORS):
             if page.locator(selector).count():
                 return False
         if allow_badge:
@@ -697,6 +682,19 @@ class _SaveTracker:
         self.confirmed = False
         self.failed = False
         self.saw_saving = False
+
+    def mark_last_edit(self) -> None:
+        # A save can start before the final key and Shift have been released.
+        self.typing_finished = True
+
+    def observe_badge(self, page) -> None:
+        """Only a genuine saving transition may recover a failed or stale badge."""
+        if any(page.locator(sel).count() for sel in _SAVE_ERROR_SELECTORS):
+            self.saw_saving = False
+            self.confirmed = False
+            self.failed = True
+        elif any(page.locator(sel).count() for sel in _SAVING_SELECTORS):
+            self.saw_saving = True
 
     def on_request(self, request) -> None:
         self.saw_requests = True
@@ -921,6 +919,8 @@ def emit_to_google_docs(
                                 "before typing began."
                             )
 
+                        if cancelled():
+                            raise ReplayCancelled()
                         typing_started = True
                         page.keyboard.press(
                             "Meta+ArrowDown" if sys.platform == "darwin" else "Control+End"
@@ -937,8 +937,9 @@ def emit_to_google_docs(
                             should_abort=cancelled,
                             expected_doc_id=doc_id,
                             events=events,
+                            on_last_edit=saves.mark_last_edit,
                         )
-                        saves.typing_finished = True
+                        saves.mark_last_edit()
                         if not clock["aborted"]:
                             status("Typing finished. Waiting for Google Docs to save...")
                             # Allow Docs' client debounce to trigger a save before
@@ -948,13 +949,11 @@ def emit_to_google_docs(
                             for _ in range(12):
                                 if save_cancelled() or time.monotonic() >= debounce_deadline:
                                     break
-                                if _is_doc_saving(page):
-                                    saves.saw_saving = True
+                                saves.observe_badge(page)
                                 page.wait_for_timeout(100)
                             save_deadline = time.monotonic() + 30
                             while not save_cancelled() and time.monotonic() < save_deadline:
-                                if _is_doc_saving(page):
-                                    saves.saw_saving = True
+                                saves.observe_badge(page)
                                 allow_badge = saves.saw_saving or (
                                     not saved_before_typing and not saves.failed
                                 )

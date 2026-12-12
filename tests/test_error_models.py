@@ -478,6 +478,18 @@ def test_a_correction_script_is_empty_when_nothing_is_wrong():
     assert CognitiveErrorModel(seed=1).generate_correction_script("same", "same") == []
 
 
+@pytest.mark.parametrize("original,flawed", [("e\u0301", "e\u0302"), ("a\r\n", "a\r")])
+def test_suffix_repair_rejects_splitting_a_grapheme(original, flawed):
+    with pytest.raises(ValueError, match="grapheme"):
+        CognitiveErrorModel(seed=1).generate_correction_script(original, flawed)
+
+
+def test_repeated_letter_error_waits_for_a_visible_divergence():
+    edits = extended_candidate_edits("letter", 2, neighbor_keys=ms.NEIGHBOR_KEYS)
+    assert not any(edit.kind == KIND_OMISSION for edit in edits)
+    assert any(edit.kind == KIND_DOUBLING_SHIFT and edit.typed == "te" for edit in edits)
+
+
 def test_a_correction_script_deletes_only_back_to_the_divergence():
     model = CognitiveErrorModel(seed=1)
     events = model.generate_correction_script("hello", "helol")

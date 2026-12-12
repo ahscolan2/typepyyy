@@ -580,8 +580,12 @@ def execution_duration_s(
     record: dict[str, Any], *, speed: float, max_gap_s: Optional[float]
 ) -> float:
     """Measure the normalized schedule without materializing or sorting dispatches."""
+    speed = finite_number(speed, "speed", positive=True)
+    if max_gap_s is not None:
+        max_gap_s = finite_number(max_gap_s, "max_gap_s")
     adjusted = _normalize_keystrokes(record, max_gap_s=max_gap_s)
     if not adjusted:
+        _timeline_scale(speed, 0.0)
         return 0.0
     start = adjusted[0][0]
     end = max(up for _, up, _ in adjusted)
@@ -619,6 +623,7 @@ def iter_execution_timeline(
         max_gap_s = finite_number(max_gap_s, "max_gap_s")
     adjusted = _normalize_keystrokes(record, max_gap_s=max_gap_s)
     if not adjusted:
+        _timeline_scale(speed, 0.0)
         return
 
     # Merge keystrokes and scheduled Shift modifier events using a sort key

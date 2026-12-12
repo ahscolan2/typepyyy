@@ -51,13 +51,13 @@ _SHIFTED_TO_BASE: dict[str, str] = {shifted: base for base, shifted in SHIFT_PAI
 
 # Win32 virtual-key codes for pre-start safety checks.
 _VK_CAPITAL = 0x14
-_WIN32_MODIFIER_VKS = (
-    0x10,  # VK_SHIFT
+_WIN32_SHORTCUT_VKS = (
     0x11,  # VK_CONTROL
     0x12,  # VK_MENU (Alt)
     0x5B,  # VK_LWIN
     0x5C,  # VK_RWIN
 )
+_WIN32_MODIFIER_VKS = (0x10, *_WIN32_SHORTCUT_VKS)  # include Shift at startup
 _MODIFIER_WAIT_MAX_S = 2.0
 _FOCUS_POLL_INTERVAL_S = 0.025
 
@@ -163,14 +163,14 @@ def _win32_caps_lock_on() -> bool:
         return False
 
 
-def _win32_any_modifier_down() -> bool:
-    """True on Windows when Shift, Ctrl, Alt, or Win is physically held."""
+def _win32_any_modifier_down(keys: tuple[int, ...] = _WIN32_MODIFIER_VKS) -> bool:
+    """Check current modifier state, including keys pressed during a pause."""
     if sys.platform != "win32":
         return False
     try:
         user32 = _get_win32_user32()
         return any(
-            bool(user32.GetAsyncKeyState(vk) & 0x8000) for vk in _WIN32_MODIFIER_VKS
+            bool(user32.GetAsyncKeyState(vk) & 0x8000) for vk in keys
         )
     except Exception:
         return False
@@ -399,13 +399,9 @@ def emit_to_desktop(
                 f"{spec.char!r} (U+{ord(spec.char):04X}); remove emoji/astral "
                 f"characters or use Google Docs replay (--emit docs)"
             )
-        # On Windows pynput uppercases KeyCode.char when Shift is down.
-        # During rollover that can pair a Unicode packet press with a virtual
-        # key release (or vice versa). Passing the base character as a string
-        # keeps both events on the same key and lets physical Shift set case.
-        if sys.platform == "win32":
-            return spec.char
-        return keyboard.KeyCode.from_char(spec.char)
+        # pynput uppercases KeyCode.char while Shift is down. Pass a base
+        # character string so rollover can't change which key we release.
+        return spec.char
 
     def resolve_shift(side: str = "left"):
         attr = "shift_r" if side == "right" else "shift_l"
@@ -416,9 +412,15 @@ def emit_to_desktop(
     held_shifts: dict[str, object] = {}
 
     def dispatch(event: str, keystroke: dict) -> None:
+        nonlocal abort_reason
         # Keep idle polling throttled, but never reuse a cached foreground
         # window for a new press, even halfway through a Shift chord.
         if cancelled(force_focus=event == "down"):
+            raise ReplayCancelled()
+        # A modifier acquired during a review can turn the next letter or
+        # Backspace into a command. Shift is part of our own replay timeline.
+        if event == "down" and _win32_any_modifier_down(_WIN32_SHORTCUT_VKS):
+            abort_reason = "shortcut_modifier"
             raise ReplayCancelled()
         if keystroke.get("kind") == "modifier" and keystroke.get("modifier") == "shift":
             side = keystroke.get("side", "left")
@@ -451,12 +453,19 @@ def emit_to_desktop(
     listener = keyboard.Listener(on_press=_on_press)
     try:
         listener.start()
-        wait_fn = getattr(listener, "wait", None)
-        if callable(wait_fn):
-            with contextlib.suppress(Exception):
-                wait_fn()
+        # AbstractListener.wait() can block forever if the platform hook
+        # fails before reporting readiness. Bound startup and keep Stop live.
         is_alive_fn = getattr(listener, "is_alive", None)
-        if callable(is_alive_fn) and not is_alive_fn():
+        ready_deadline = time.perf_counter() + 1.0
+        while (
+            getattr(listener, "_ready", True) is False
+            and callable(is_alive_fn) and is_alive_fn()
+            and time.perf_counter() < ready_deadline and not cancelled()
+        ):
+            time.sleep(0.01)
+        if getattr(listener, "_ready", True) is False or (
+            callable(is_alive_fn) and not is_alive_fn()
+        ):
             status(
                 "Warning: Esc keyboard listener did not start (check OS input/accessibility permissions)."
             )
@@ -561,6 +570,8 @@ def emit_to_desktop(
         state = "stopped because Typepyyy remained focused"
     elif abort_reason == "modifiers_held":
         state = "stopped because modifier keys remained held"
+    elif abort_reason == "shortcut_modifier":
+        state = "stopped because Ctrl, Alt or a Windows key was pressed"
     elif result["aborted"]:
         state = "stopped"
     else:

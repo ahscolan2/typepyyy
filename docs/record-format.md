@@ -35,6 +35,11 @@ When keyboard polling is enabled, `metadata.polling_hz` records the simulated
 report frequency. Zero disables this simulation and omits the optional field.
 Reproduction requires the same generator revision, runtime and options.
 
+In essay mode, `metadata.composition` is `"essay"`. Its absence means
+`standard`. A pause with role `review` counts toward thinking pauses.
+Draft words use the ordinary `text` role, followed by `revision_delete`
+and `revision_retype` when the writer decides to change them.
+
 ## Error kinds
 
 `error_kinds` records how many typo *events* of each kind were injected by the
@@ -83,6 +88,8 @@ physical finger overlaps itself.
 An `intervals` entry has `kind` (`pause` or `session_gap`), `start_ms`,
 `duration_ms`, and `role`. Pauses and gaps also affect the keystroke timestamps;
 do not add their durations a second time when replaying that clock.
+Use the explicit intervals for pause lengths. Key release and finger
+clearance constraints can also affect the time between keydowns.
 
 ## Statistics
 

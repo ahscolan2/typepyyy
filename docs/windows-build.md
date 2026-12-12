@@ -119,7 +119,7 @@ displays a native error dialog on fatal startup failures. Log writes enforce:
   1. Runtime imports (`numpy`, `wcwidth`, `tkinter`, `pynput.keyboard`, `playwright.sync_api`).
   2. Playwright Node driver round trip without launching a browser or making network requests.
   3. Offline generation and exact keystroke reconstruction across all **5 typing profiles** (`novice`, `slow`, `average`, `fast`, `expert`) plus `typo_model="rich"`, as well as `replay.render()`, `diagnostics.format_realism_report()`, and `emit_common.iter_execution_timeline()`.
-  4. Tkinter initialization and parameter/emit validation across all **9 built-in GUI setups**.
+  4. Tkinter initialization, validation of all **10 built-in GUI setups** and reconstruction of the essay example with review pauses.
 
 For more details on replay features and development workflows, see the
 [Replay Guide](replay.md) and [Development Guide](development.md).

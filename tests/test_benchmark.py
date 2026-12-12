@@ -488,6 +488,22 @@ def test_pause_hierarchy_backward_scan_matches_reference_and_scales_linearly():
     assert res["medians_ms"]["paragraph"] > 0.0
 
 
+@pytest.mark.parametrize("separator", ["\n\n", "\n \n", "\r\n\r\n", "\u2028\u2028", "\u2029"])
+def test_paragraph_latency_is_measured_before_indentation(separator):
+    events = [
+        {"kind": "key", "char": ch, "role": "text", "iki_ms": 120, "motor_iki_ms": 120}
+        for ch in f"A.{separator}\t  B"
+    ]
+    events[2 + len(separator)]["iki_ms"] = 2700
+    result = benchmark.measure_pause_hierarchy(events)
+    assert result["medians_ms"]["paragraph"] == 2700
+    assert result["pct_over_2s"]["paragraph"] == 100
+
+    # A line break inside a paragraph must not be counted twice on Windows.
+    single = events[:2] + [dict(events[0], char=ch) for ch in "\r\n"] + events[-4:]
+    assert benchmark.measure_pause_hierarchy(single)["medians_ms"]["paragraph"] == 0
+
+
 def test_pause_hierarchy_skips_non_key_whitespace_and_keeps_scanning():
     from typepyyy import diagnostics
 

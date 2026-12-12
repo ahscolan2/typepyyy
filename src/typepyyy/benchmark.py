@@ -462,6 +462,23 @@ def verbatim_revision_rate(events: Sequence[dict], *, min_chars: int = 6) -> flo
     return float(verbatim / total) if total > 0 else 0.0
 
 
+def _paragraph_resume_offset(whitespace: str) -> int | None:
+    """Index of the first key after a paragraph break, including indentation."""
+    newlines = 0
+    for i, char in enumerate(whitespace):
+        if not ms._is_newline(char):
+            continue
+        following = whitespace[i + 1:i + 2]
+        if char == "\r" and following == "\n":
+            continue  # Count a CRLF pair once, on the LF.
+        newlines += 1
+        # MacroScripter pauses after the last consecutive newline, before
+        # any indentation. A whitespace-only line also counts as blank.
+        if (newlines >= 2 or char == "\u2029") and not ms._is_newline(following):
+            return i + 1
+    return None
+
+
 def _collect_pause_hierarchy_samples(
     events: Sequence[dict],
 ) -> dict[str, list[float]]:
@@ -533,9 +550,12 @@ def _collect_pause_hierarchy_samples(
                     and next_iki is not None
                     and ws_iki is not None
                 ):
-                    norm_ws = ws_str.replace("\r\n", "\n").replace("\r", "\n")
-                    if "\n\n" in norm_ws or "\u2029" in norm_ws:
-                        buckets["paragraph"].append(next_iki)
+                    resume = _paragraph_resume_offset(ws_str)
+                    if resume is not None:
+                        onset = clean[ws_start + resume]
+                        latency = _clean_finite_float(onset.get("iki_ms"))
+                        if latency is not None and onset.get("role") == ms.ROLE_TEXT:
+                            buckets["paragraph"].append(latency)
                     elif ws_str == " ":
                         # O(1) backward scan over the preceding word in `buf`.
                         word_end = len(buf) - len(ws_chars)
@@ -1234,9 +1254,7 @@ def measure_record_realism(record: dict) -> dict[str, float]:
     }
 
 
-def _pause_hierarchy_is_monotonic(
-    medians: dict[str, float], *, has_paragraphs: bool
-) -> bool:
+def _pause_hierarchy_is_monotonic(medians: dict[str, float]) -> bool:
     """True if observed pause medians follow between_word < clause < sentence (< paragraph)."""
     bw = medians.get("between_word", 0.0)
     cl = medians.get("clause", 0.0)
@@ -1244,7 +1262,7 @@ def _pause_hierarchy_is_monotonic(
     pa = medians.get("paragraph", 0.0)
     if not (bw > 0.0 and cl > bw and se > cl):
         return False
-    if has_paragraphs and pa > 0.0:
+    if pa > 0.0:
         return pa > se
     return True
 
@@ -1454,10 +1472,8 @@ def collect_achieved(
         for p in te.PROFILE_NAMES
     )
 
-    has_paragraphs = "\n\n" in text.replace("\r\n", "\n").replace("\r", "\n") or "\u2029" in text
     pause_hier_ok = _pause_hierarchy_is_monotonic(
-        avg_forensic["pause_hierarchy_medians_ms"],
-        has_paragraphs=has_paragraphs,
+        avg_forensic["pause_hierarchy_medians_ms"]
     )
     sent_2s_pct = avg_forensic["pause_pct_over_2s"]["sentence"]
     sent_2s_ok = 6.0 <= sent_2s_pct <= 28.0
@@ -1465,7 +1481,7 @@ def collect_achieved(
     para_2s_pct = avg_forensic["pause_pct_over_2s"]["paragraph"]
     para_2s_ok = (
         15.0 <= para_2s_pct <= 55.0
-        if (has_paragraphs and para_med_ms > 0.0)
+        if para_med_ms > 0.0
         else True
     )
     verbatim_ok = (

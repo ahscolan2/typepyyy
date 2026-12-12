@@ -230,6 +230,16 @@ GENERATOR_FIELDS: tuple[Field, ...] = (
         choices=tuple(ms.TYPO_MODELS),
     ),
     Field(
+        key="composition",
+        label="Composition",
+        default=ms.COMPOSITION_DEFAULT,
+        hint="Essay adds a review after 2-4 sentences",
+        parse=lambda raw: raw.strip().lower(),
+        check=lambda value: None if value in ms.COMPOSITIONS else "choose standard or essay",
+        blank_is_default=True,
+        choices=ms.COMPOSITIONS,
+    ),
+    Field(
         key="r_burst_probability",
         label="Revision probability",
         default=str(ms.R_BURST_PROBABILITY),
@@ -242,7 +252,7 @@ GENERATOR_FIELDS: tuple[Field, ...] = (
         key="structural_revision_rate",
         label="Structural revision rate",
         default=str(ms.STRUCTURAL_REVISION_RATE),
-        hint="0-1; chance a finished sentence is deleted and retyped",
+        hint="0-1, per sentence or per review in essay mode",
         parse=_number,
         check=_probability,
         blank_is_default=True,
@@ -591,6 +601,10 @@ def record_matches_inputs(
         return False
     if meta.get("profile") != expected_profile:
         return False
+    if meta.get("composition", ms.COMPOSITION_DEFAULT) != parsed.get(
+        "composition", ms.COMPOSITION_DEFAULT
+    ):
+        return False
 
     record_typo_model = meta.get("typo_model")
     if (
@@ -681,6 +695,7 @@ def estimate_duration_for_gui(
         session_chars = int(str(raw_params.get("session_chars", "")).strip())
     except ValueError:
         session_chars = 0
+    is_essay = raw_params.get("composition", "").strip().lower() == "essay"
     est = diagnostics.estimate_typing_duration_s(
         len(text),
         profile,
@@ -688,10 +703,21 @@ def estimate_duration_for_gui(
         emit_max_gap_s=max_gap_s,
         typo_rate=typo_rate,
         r_burst_probability=r_burst,
-        structural_revision_rate=struct_rev,
+        structural_revision_rate=0 if is_essay else struct_rev,
         session_chars=session_chars if session_chars > 0 else None,
         initial_delay_s=initial_delay_s,
     )
+    if is_essay:
+        # A rate per review is much cheaper than a whole-sentence rewrite
+        # at the same rate. Approximate a short replacement and its Backspaces.
+        sentences = sum(
+            ms.MacroScripter._context_after(word) == "sentence" for word in text.split()
+        )
+        if sentences >= 2:
+            reviews = max(1.0, sentences / 2.8)
+            planning = 4.3 if max_gap_s is None else min(4.3, max_gap_s)
+            rewrite = 20 * 60 / (te.PROFILES[profile].target_wpm * 5)
+            est += reviews * (planning + struct_rev * rewrite) / speed
     return est, False
 
 

@@ -302,7 +302,14 @@ def _quantize_timeline_hid(
         clock_shift = max(clock_shift, min_kd - orig_kd)
         desired_kd = orig_kd + clock_shift
         new_kd = _snap(desired_kd)
-        if new_kd < min_kd:
+        if (
+            idx > 0 and min_kd == prev_keydown
+            and round((desired_kd - phase) / period) == round((prev_keydown - phase) / period)
+        ):
+            # A single keyboard report has one arrival time. Independent
+            # jitter must not reorder a chord or push it onto the next tick.
+            new_kd = prev_keydown
+        elif new_kd < min_kd:
             new_kd = _next_tick_at_or_after(min_kd)
         if new_kd > desired_kd + period:
             clock_shift = new_kd - orig_kd
@@ -650,6 +657,9 @@ def build_timeline(
                 motor_step = _round_ms(timing.iki_ms)
                 raw_keydown = _round_ms(last_keydown + motor_step)
                 if followed_silence:
+                    # A pause is a minimum idle interval after all releases.
+                    # Motor preparation can occur during it. The slower clock
+                    # determines the press (never shorten a required reach).
                     keydown = _round_ms(
                         max(raw_keydown, last_release_ms + pending_delay_ms)
                     )
@@ -869,7 +879,7 @@ def summarize(text: str, timeline: Timeline, script: list[ScriptEvent]) -> dict:
     total_pause_raw = math.fsum(pause_durations) if pause_durations else 0.0
     total_pause_ms = _round_ms(total_pause_raw)
     thinking_pauses = sum(
-        1 for i in pause_intervals if i.role == ms.ROLE_TEXT
+        1 for i in pause_intervals if i.role in (ms.ROLE_TEXT, ms.ROLE_REVIEW)
     )
     typo_pauses = sum(
         1
@@ -1005,6 +1015,7 @@ def generate(
     familiarity_boost: float = te.FAMILIARITY_BOOST,
     typo_model: str = ms.TYPO_MODEL_DEFAULT,
     polling_hz: float = 0.0,
+    composition: str = ms.COMPOSITION_DEFAULT,
 ) -> dict:
     """Generate the full synthetic record for `text`."""
     if not isinstance(text, str):
@@ -1023,6 +1034,7 @@ def generate(
         session_chars=session_chars,
         typo_model=typo_model,
         profile=profile,
+        composition=composition,
     )
     engine_kwargs = {
         "profile": profile,
@@ -1073,6 +1085,8 @@ def generate(
     }
     if polling_hz > 0.0:
         metadata["polling_hz"] = polling_hz
+    if composition != ms.COMPOSITION_DEFAULT:
+        metadata["composition"] = composition
 
     return {
         "metadata": metadata,

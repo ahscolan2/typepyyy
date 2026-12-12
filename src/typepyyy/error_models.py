@@ -453,6 +453,7 @@ def extended_candidate_edits(
         if allow_omission:
             if (
                 following.isalpha()
+                and following != char  # doubled letters use KIND_DOUBLING_SHIFT
                 and not (char.isupper() and following.islower())
             ):
                 candidates.append(
@@ -685,8 +686,10 @@ def minimal_correction_prefix_len(
     prefix_len = _common_prefix_length(edit.intended, edit.typed)
     if prefix_len >= len(edit.typed):
         prefix_len = len(edit.typed) - 1
-    if prefix_len > 0 and is_grapheme_safe_span(
-        edit.typed, prefix_len, len(edit.typed)
+    if (
+        prefix_len > 0
+        and is_grapheme_safe_span(edit.typed, prefix_len, len(edit.typed))
+        and is_grapheme_safe_span(edit.intended, prefix_len, prefix_len)
     ):
         return prefix_len
     return 0
@@ -880,6 +883,11 @@ class CognitiveErrorModel:
             )
 
         prefix = _common_prefix_length(original, flawed)
+        if not (
+            is_grapheme_safe_span(flawed, prefix, len(flawed))
+            and is_grapheme_safe_span(original, prefix, prefix)
+        ):
+            raise ValueError("correction would split or delete a multi-codepoint grapheme")
         events: list[ScriptEvent] = [self._reaction_pause(ms.ROLE_CORRECTION)]
 
         delete_count = len(flawed) - prefix

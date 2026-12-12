@@ -16,11 +16,12 @@ them onto a single monotonic clock while verifying exact text reconstruction.
 | CLI option | Default | Effect and accepted range |
 | --- | --- | --- |
 | `--profile` | `average` | Typing skill tier: `novice`, `slow`, `average`, `fast`, or `expert` (see below) |
-| `--preset` | none | Load generator defaults from one of the 9 built-in setups (`--list-presets`); explicit CLI flags override |
+| `--preset` | none | Load defaults from one of the 10 built-in setups (`--list-presets`). Explicit flags override these values. |
+| `--composition` | `standard` | Choose `standard` or `essay` for grouped reviews |
 | `--typo-rate` | `0.03` | Error probability at eligible positions; 0–1 |
 | `--typo-model` | `neighbor` | `neighbor` for adjacent-key slips, or `rich` for the 16-kind cognitive/motor repertoire |
 | `--r-burst-probability` | `0.20` | Chance a burst ends in a revision burst; 0–1 |
-| `--structural-revision-rate` | `0.08` | Chance of sentence-level delete-and-retype at a completed sentence; 0–1 |
+| `--structural-revision-rate` | `0.08` | Chance of a rewrite per completed sentence in standard mode or per review in essay mode, 0–1 |
 | `--polling-hz` | `0` | Simulated reporting rate in Hz. Use zero to disable or 1 through 100,000 to enable. |
 | `--session-chars` | automatic | Positive integer character budget per writing session |
 | `--target-autocorrelation` | `0.35` | Target lag-1 autocorrelation of log motor intervals; `0 <= value < 0.9` |
@@ -32,6 +33,37 @@ Set any error, revision, or within-document parameter to zero to disable that
 mechanism. Set both revision probabilities to zero to disable both kinds of
 revision. Achieved timing statistics are approximate and depend on text
 composition and sample length.
+
+## Essay drafting
+
+Use `--preset essay` for the complete setup. It selects the average profile,
+rich typos at 0.022, burst revisions at 0.12 and a 0.78 chance of attempting
+a rewrite per review. Selecting **Composition → essay** on the Model tab or
+passing `--composition essay` alone keeps your other settings. Set the typo
+rate and both revision probabilities to zero for pauses without edits.
+
+The [essay planner](../src/typepyyy/essay.py) draws a group of 2, 3 or 4
+sentences with probabilities 40%, 40% and 20%. A paragraph or document end
+can finish a group once it has two sentences. The review replaces the ordinary
+boundary pause. It lasts 2–15 seconds at 1×, sampled from a lognormal
+distribution with a median of 4.3 seconds or 6.7 seconds at a paragraph
+break. A final review with no edit to follow is omitted.
+
+The planner can substitute an English word or phrase, leave out a qualifier,
+or start a continuation. It types the draft, pauses, backspaces to the change
+and retypes the supplied ending. Only a clean suffix of the current sentence
+is eligible, with at most 48 characters removed. Earlier corrections, line
+breaks and session gaps bound the edit. When no suitable change is available
+the writer can simply think and continue. Word choices are local and can
+sound awkward in context. No model download or network call is needed.
+
+The design separates review time from ordinary motor delays. Studies of
+[pauses at different text boundaries](https://doi.org/10.1007/s11145-017-9723-7)
+and [pausing and revision in keystroke logs](https://doi.org/10.1177/0741088312451108)
+motivate that distinction. The deletion and insertion sequence represents
+a [replacement in a revision log](https://link.springer.com/article/10.1007/s11145-021-10222-w).
+The group sizes, durations and rates above are simulation choices. The
+studies do not establish these as typical values for all writers.
 
 ## Skill profiles
 
@@ -249,7 +281,7 @@ and space (120 ms) — `_effective_base()` applies:
 
 - **Spacebar word-onset asymmetry:** Word-to-space transitions run faster
   (`0.94x`), double spaces run slightly faster (`0.90x`), and space-to-word
-  onsets scale with lexical complexity (`1.08x` to `1.42x`, with `1.28x` as a fallback).
+  onsets scale with lexical complexity (`1.08x` to `1.42x`, with `1.24x` as a fallback).
 - **Hand alternation & same-hand roll asymmetry:** Opposite-hand pairs scale by
   `profile.hand_alt_factor` (`1.06` novice → `0.90` expert). Same-hand
   different-finger pairs favor inward rolls toward the index finger (`0.94x`)

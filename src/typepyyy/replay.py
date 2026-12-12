@@ -42,7 +42,7 @@ _UNKNOWN_CONTROL = "␦"
 
 def format_timestamp(ms: float) -> str:
     """Elapsed time as a fixed-width, human-scaled string."""
-    if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not math.isfinite(ms):
+    if _finite_float(ms) is None:
         return "00:00.000"
     sign = "-" if ms < 0 else ""
     total_seconds = abs(ms) / 1000.0
@@ -68,10 +68,8 @@ def format_timestamp(ms: float) -> str:
 
 def format_duration(ms: float) -> str:
     """A duration in whichever unit reads naturally at that scale."""
-    if isinstance(ms, bool) or not isinstance(ms, (int, float)):
-        return "0 ms"
-    val = float(ms)
-    if not math.isfinite(val):
+    val = _finite_float(ms)
+    if val is None:
         return "0 ms"
     if round(abs(val)) == 0:
         return "0 ms"
@@ -166,7 +164,10 @@ def _finite_float(value: Any) -> Optional[float]:
     """Return `float(value)` when `value` is a finite real number, else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError:
+        return None
     return val if math.isfinite(val) else None
 
 
@@ -196,6 +197,46 @@ def _pause_category(role: Any) -> str:
     return "thinking"
 
 
+def _legacy_intervals(keystrokes: list) -> dict[int, dict]:
+    """Infer missing intervals, indexed by the stroke that resumes typing."""
+    intervals = {}
+    last_release = None
+    seen_key = False
+    for index, event in enumerate(keystrokes):
+        if not isinstance(event, dict):
+            continue
+        iki = _finite_float(event.get("iki_ms"))
+        motor = _finite_float(event.get("motor_iki_ms"))
+        if seen_key and iki is not None and motor is not None and iki > motor >= 0:
+            down = _finite_float(event.get("keydown_ms"))
+            duration = iki - motor
+            if last_release is not None and down is not None:
+                # The inter-key interval includes time spent holding the
+                # previous key. Only the idle part can be a gap or pause.
+                duration = min(duration, down - last_release)
+            if duration > 0.0:
+                intervals[index] = {
+                    "kind": "session_gap" if motor == 0.0 else "pause",
+                    "start_ms": last_release if last_release is not None else max(
+                        0.0, (down or 0.0) - duration
+                    ),
+                    "duration_ms": duration,
+                    "role": event.get("role", "text"),
+                }
+        up = _finite_float(event.get("keyup_ms"))
+        if up is not None:
+            last_release = max(last_release or 0.0, up)
+        seen_key = True
+    return intervals
+
+
+def _record_intervals(record: dict, keystrokes: list) -> list:
+    intervals = record.get("intervals")
+    if isinstance(intervals, list):
+        return intervals
+    return list(_legacy_intervals(keystrokes).values())
+
+
 def _interval_end_ms(intervals: list) -> float:
     """Include trailing pauses and gaps in the duration of partial records."""
     end = 0.0
@@ -208,6 +249,24 @@ def _interval_end_ms(intervals: list) -> float:
             if math.isfinite(start + duration):
                 end = max(end, start + duration)
     return end
+
+
+def _elapsed_times(
+    stats: dict, max_keyup_ms: float, intervals: list, gap_ms: float
+) -> tuple[float, float]:
+    """Return active and wall times, preferring any saved measurements."""
+    total = _finite_float(stats.get("total_time_ms"))
+    active = _finite_float(stats.get("active_time_ms"))
+    if total is not None and active is not None:
+        return active, total
+    stat_gap = _finite_float(stats.get("session_gap_ms"))
+    if stat_gap is not None:
+        gap_ms = stat_gap
+    if total is None:
+        total = max(max_keyup_ms, _interval_end_ms(intervals), (active or 0.0) + gap_ms)
+    if active is None:
+        active = max(0.0, total - gap_ms)
+    return active, total
 
 
 def compute_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
@@ -254,30 +313,7 @@ def compute_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
 
     dwells = key_dwells if key_dwells else all_dwells
 
-    if "intervals" in record and isinstance(record["intervals"], list):
-        raw_intervals = record["intervals"]
-    else:
-        raw_intervals = []
-        prev: Optional[dict[str, Any]] = None
-        for ev in keystrokes:
-            if not isinstance(ev, dict):
-                continue
-            if prev is not None:
-                iki = _finite_float(ev.get("iki_ms"))
-                motor = _finite_float(ev.get("motor_iki_ms"))
-                if iki is not None and motor is not None:
-                    pause_ms = max(0.0, iki - motor)
-                    if pause_ms > 0.0:
-                        is_gap = motor == 0.0 and iki > 0.0
-                        prev_up = _finite_float(prev.get("keyup_ms")) or 0.0
-                        cur_down = _finite_float(ev.get("keydown_ms")) or 0.0
-                        raw_intervals.append({
-                            "kind": "session_gap" if is_gap else "pause",
-                            "start_ms": min(prev_up, cur_down),
-                            "duration_ms": pause_ms,
-                            "role": ev.get("role", "text"),
-                        })
-            prev = ev
+    raw_intervals = _record_intervals(record, keystrokes)
 
     pause_durations: list[float] = []
     thinking_pauses = 0
@@ -352,12 +388,7 @@ def compute_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
     dwells_sorted = sorted(dwells)
     pauses_sorted = sorted(pause_durations)
 
-    stat_active = _finite_float(stats.get("active_time_ms"))
-    if stat_active is not None and stat_active > 0.0:
-        active_ms = stat_active
-    else:
-        end = max(max_keyup_ms, _interval_end_ms(raw_intervals))
-        active_ms = max(0.0, end - session_gap_ms)
+    active_ms, _ = _elapsed_times(stats, max_keyup_ms, raw_intervals, session_gap_ms)
 
     total_pause_ms = float(math.fsum(pause_durations))
     pause_time_ratio = (
@@ -553,6 +584,7 @@ def _moments(
                 "text": snapshot(),
             })
 
+    inferred = {} if has_intervals else _legacy_intervals(keystrokes)
     previous: Optional[dict[str, Any]] = None
     for position, event in enumerate(keystrokes):
         if not isinstance(event, dict):
@@ -575,29 +607,13 @@ def _moments(
             else:
                 break
 
-        # Older records lack explicit intervals. Keep their pause estimate,
-        # clamping the start timestamp to event["keydown_ms"] so rollovers
-        # cannot place an inferred pause after the next keydown.
-        if not has_intervals and previous is not None:
-            iki_ms = _finite_float(event.get("iki_ms"))
-            motor_ms = _finite_float(event.get("motor_iki_ms"))
-            if iki_ms is not None and motor_ms is not None:
-                pause_ms = max(0.0, iki_ms - motor_ms)
-                if pause_ms > 0.0:
-                    is_gap = motor_ms == 0.0 and iki_ms > 0.0
-                    prev_up = _finite_float(previous.get("keyup_ms"))
-                    start_ms = min(prev_up, ev_down) if prev_up is not None else ev_down
-                    add_interval({
-                        "kind": "session_gap" if is_gap else "pause",
-                        "start_ms": start_ms,
-                        "duration_ms": pause_ms,
-                        "role": event.get("role", "text"),
-                    })
+        if position in inferred:
+            add_interval(inferred[position])
 
         is_backspace = event.get("kind") == "backspace"
         char = event.get("char")
         role = event.get("role", "text")
-        if role in {"typo", "correction", "revision_delete", "revision_retype"}:
+        if role in ("typo", "correction", "revision_delete", "revision_retype"):
             kind = role
         else:
             kind = "backspace" if is_backspace else ("begin" if previous is None else "typing")
@@ -797,10 +813,8 @@ def render(
     target = raw_target if isinstance(raw_target, str) else ""
     raw_keystrokes = record.get("keystrokes")
     keystrokes = raw_keystrokes if isinstance(raw_keystrokes, list) else []
-    raw_intervals = record.get("intervals")
-    intervals_list = raw_intervals if isinstance(raw_intervals, list) else []
-
-    diag = compute_diagnostics(record)
+    intervals_list = _record_intervals(record, keystrokes)
+    diag = compute_diagnostics({**record, "intervals": intervals_list})
 
     max_keyup_ms = 0.0
     for ev in keystrokes:
@@ -817,20 +831,15 @@ def render(
         and dur >= 0.0
     )
 
-    end_ms = max(max_keyup_ms, _interval_end_ms(intervals_list))
-    active_time_ms = _finite_float(stats.get("active_time_ms"))
-    if active_time_ms is None:
-        active_time_ms = max(0.0, end_ms - session_gap_total_ms)
-    total_time_ms = _finite_float(stats.get("total_time_ms"))
-    if total_time_ms is None:
-        total_time_ms = max(end_ms, active_time_ms + session_gap_total_ms)
+    active_time_ms, total_time_ms = _elapsed_times(
+        stats, max_keyup_ms, intervals_list, session_gap_total_ms
+    )
     wpm_active = _finite_float(stats.get("wpm_active"))
     if wpm_active is None:
-        wpm_active = (
-            (len(target) / 5.0) / (active_time_ms / 60_000.0)
-            if active_time_ms > 0.0
-            else 0.0
-        )
+        minutes = active_time_ms / 60_000.0
+        wpm_active = (len(target) / 5.0) / minutes if minutes > 0.0 else 0.0
+        if not math.isfinite(wpm_active):
+            wpm_active = 0.0
 
     fallback_backspaces = sum(
         1 for ev in keystrokes if isinstance(ev, dict) and ev.get("kind") == "backspace"
@@ -839,7 +848,10 @@ def render(
         1 for ev in keystrokes if isinstance(ev, dict) and ev.get("role") == "typo"
     )
     fallback_gaps = sum(
-        1 for iv in intervals_list if isinstance(iv, dict) and iv.get("kind") == "session_gap"
+        1 for iv in intervals_list
+        if isinstance(iv, dict) and iv.get("kind") == "session_gap"
+        and (duration := _finite_float(iv.get("duration_ms"))) is not None
+        and duration >= 0.0
     )
     stat_session_gaps = stats.get("session_gaps", fallback_gaps)
     has_session_gaps = bool(stat_session_gaps) and str(stat_session_gaps) != "0"
@@ -889,7 +901,7 @@ def render(
         f"  keystrokes : {safe_keystrokes}"
         f" ({safe_backspaces} backspaces,"
         f" {safe_typo_keystrokes} typo keystrokes,"
-        f" {safe_session_gaps} session gaps)",
+        f" {safe_session_gaps} session gap{'s' if safe_session_gaps != '1' else ''})",
         f"  kinematics : dwell {diag['mean_dwell_ms']:.0f} ms mean"
         f" ({diag['median_dwell_ms']:.0f} ms med),"
         f" motor IKI {diag['mean_motor_iki_ms']:.0f} ms mean"

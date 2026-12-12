@@ -827,6 +827,7 @@ def test_estimate_typing_duration_uses_profile_scaled_automatic_sessions():
 
 def test_summarize_realism_handles_malformed_and_legacy_keystroke_fields():
     malformed_cases = [
+        {"keystrokes": [{"kind": "key", "char": "a", "keydown_ms": 0, "keyup_ms": 10**400}]},
         {
             "keystrokes": [
                 {"kind": "key", "char": "a", "iki_ms": None, "motor_iki_ms": None, "role": "text"}
@@ -864,6 +865,33 @@ def test_summarize_realism_handles_malformed_and_legacy_keystroke_fields():
         assert decoded["dfa_alpha"] == 0.0
         report = diagnostics.format_realism_report(summary)
         assert report.isascii()
+
+
+def test_legacy_summary_infers_only_idle_time_and_respects_explicit_intervals():
+    record = {
+        "target_text": "abc",
+        "keystrokes": [
+            {"kind": "key", "char": "a", "keydown_ms": 0, "keyup_ms": 190},
+            {"kind": "key", "char": "b", "keydown_ms": 50, "keyup_ms": 140,
+             "iki_ms": 50, "motor_iki_ms": 50},
+            {"kind": "key", "char": "c", "keydown_ms": 10190, "keyup_ms": 10300,
+             "iki_ms": 10140, "motor_iki_ms": 0},
+        ],
+    }
+    summary = diagnostics.summarize_realism(record)
+    assert summary["session_gaps"] == 1
+    assert summary["session_gap_ms"] == 10000
+    assert summary["active_time_ms"] == 300
+    assert summary["wpm_active"] == 120
+    assert summary["pauses"] == 0
+    assert "intervals" not in record
+
+    record["keystrokes"][-1]["motor_iki_ms"] = 140
+    summary = diagnostics.summarize_realism(record)
+    assert summary["thinking_pauses"] == 1
+    assert summary["total_pause_ms"] == 10000
+    assert summary["session_gaps"] == 0
+    assert diagnostics.summarize_realism({**record, "intervals": []})["pauses"] == 0
 
 
 @pytest.mark.parametrize("text", ["A", "Aaa", "end!", "NASA?", "aA!"])

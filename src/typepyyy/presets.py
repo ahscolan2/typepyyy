@@ -174,6 +174,7 @@ def default_parameter_strings() -> dict[str, str]:
         "seed": "",
         "typo_rate": str(ms.TYPO_RATE),
         "typo_model": ms.TYPO_MODEL_DEFAULT,
+        "composition": ms.COMPOSITION_DEFAULT,
         "r_burst_probability": str(ms.R_BURST_PROBABILITY),
         "structural_revision_rate": str(ms.STRUCTURAL_REVISION_RATE),
         "session_chars": "",
@@ -272,6 +273,8 @@ def _validate_preset_parameters(slug: str, parameters: Mapping[str, Any]) -> Non
         )
     if "profile" in parameters:
         te.get_profile(str(parameters["profile"]))
+    if "composition" in parameters and parameters["composition"] not in ms.COMPOSITIONS:
+        raise ValueError(f"Preset {slug!r} composition must be one of {ms.COMPOSITIONS}")
     if "typo_model" in parameters:
         raw_model = parameters["typo_model"]
         if not isinstance(raw_model, str):
@@ -460,6 +463,24 @@ BUILTIN_PRESETS = (
             "fatigue_rate": 0.05,
         },
         emit_enabled=False,
+    ),
+    Preset(
+        "essay",
+        "Essay drafting",
+        "Pause every 2-4 sentences to reread and sometimes rewrite a word or phrase.",
+        sample_text=(
+            "The last bus leaves at six. That works for most students. "
+            "For those who work after class, the timetable creates a problem.\n\n"
+            "A later bus would give people a choice. Even one extra trip could help. "
+            "The school could try it for a month and study the results."
+        ),
+        parameters={
+            "composition": "essay",
+            "typo_model": "rich",
+            "typo_rate": 0.022,
+            "r_burst_probability": 0.12,
+            "structural_revision_rate": 0.78,
+        },
     ),
     Preset(
         "natural-essay",

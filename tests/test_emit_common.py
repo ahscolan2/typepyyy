@@ -14,6 +14,15 @@ import pytest
 emit_common = pytest.importorskip("typepyyy.emit_common")
 
 
+@pytest.mark.parametrize("speed,gap", [(0, None), (True, 1), (1, -1), (1e308, 0)])
+def test_empty_duration_and_dispatch_reject_the_same_invalid_options(speed, gap):
+    empty = {"keystrokes": []}
+    with pytest.raises(ValueError):
+        emit_common.execution_duration_s(empty, speed=speed, max_gap_s=gap)
+    with pytest.raises(ValueError):
+        list(emit_common.iter_execution_timeline(empty, speed=speed, max_gap_s=gap))
+
+
 def _keystroke(index, keydown_ms, keyup_ms, kind="key", char="a"):
     """A keystroke dict in the v2 record schema."""
     return {

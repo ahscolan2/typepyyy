@@ -719,6 +719,19 @@ def test_resolve_log_dir_catches_invalid_typepyyy_data_dir_value_error(
         assert resolved.is_dir()
 
 
+def test_log_fallback_precedes_creation_under_linked_ancestor(tmp_path, monkeypatch):
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    base = linked / "missing"
+    monkeypatch.setenv("TYPEPYYY_DATA_DIR", str(base))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    real = presets._is_link_or_junction
+    monkeypatch.setattr(presets, "_is_link_or_junction", lambda p: p == linked or real(p))
+    resolved = launcher._resolve_log_dir()
+    assert resolved is not None and resolved.is_dir() and linked not in resolved.parents
+    assert not base.exists()
+
+
 def test_resolve_log_dir_windows_temp_fallback_uses_mkdtemp(tmp_path, monkeypatch):
     class _NtOsProxy:
         name = "nt"

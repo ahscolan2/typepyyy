@@ -110,6 +110,7 @@ def test_defaults_match_the_cli_parser():
         "seed": args.seed,
         "typo_rate": args.typo_rate,
         "typo_model": args.typo_model,
+        "composition": args.composition,
         "r_burst_probability": args.r_burst_probability,
         "structural_revision_rate": args.structural_revision_rate,
         "session_chars": args.session_chars,
@@ -135,6 +136,7 @@ def test_collect_parameters_parses_every_field():
         "seed": "42",
         "typo_rate": "0.05",
         "typo_model": "Rich",
+        "composition": "Essay",
         "r_burst_probability": "0.4",
         "structural_revision_rate": "0.0",
         "session_chars": "500",
@@ -149,6 +151,7 @@ def test_collect_parameters_parses_every_field():
         "seed": 42,
         "typo_rate": 0.05,
         "typo_model": "rich",
+        "composition": "essay",
         "r_burst_probability": 0.4,
         "structural_revision_rate": 0.0,
         "session_chars": 500,
@@ -715,6 +718,27 @@ def test_five_profiles_and_live_profile_hint(app):
     assert app.profile.get() == "novice"
     assert app.rows["typo_model"].variable.get() == "rich"
     assert app.profile_hint.get() == te.get_profile("novice").description
+
+
+@pytest.mark.gui
+def test_changing_setup_keeps_editor_and_missing_support_is_actionable(app, dialogs):
+    app.set_emit_support({"docs": (False, "pip install .[docs]"), "desktop": (True, "")})
+    app.emit_target.set("docs")
+    app.doc_id.set("Scratch")
+    app.setup.set("Essay drafting")
+    app._apply_setup()
+    assert app.emit_target.get() == "docs" and app.doc_id.get() == "Scratch"
+    assert app.rows["composition"].variable.get() == "essay"
+    assert str(app.rows["composition"].entry.cget("state")) == "readonly"
+    assert not app.emit_enabled.get()
+    app.setup.set("Confirmed Google Docs")
+    app._apply_setup()
+    assert app.emit_enabled.get() and app.emit_target.get() == "docs"
+    app.doc_id.set("")
+    app._generate()
+    assert not app._busy and "pip install .[docs]" in dialogs[-1][1][1]
+    assert "not installed" in app._emit_hint_var.get()
+    assert not app._available_emit_options()["enabled"]
 
 
 @pytest.mark.gui

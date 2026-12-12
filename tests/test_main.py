@@ -1024,8 +1024,8 @@ def test_negative_zero_is_normalized_to_positive_zero_at_parse_time():
         assert math.copysign(1.0, val) > 0.0
 
 
-def test_typo_model_help_describes_all_eleven_rich_error_kinds():
-    help_text = build_parser().format_help()
+def test_typo_model_help_describes_all_sixteen_rich_error_kinds():
+    help_text = " ".join(build_parser().format_help().split())
     for term in (
         "neighbor",
         "omission",
@@ -1038,6 +1038,11 @@ def test_typo_model_help_describes_all_eleven_rich_error_kinds():
         "shift_miss",
         "shift_sticky",
         "lexical_slip",
+        "space_swap",
+        "space_omit",
+        "punct_neighbor",
+        "digit_neighbor",
+        "doubling_shift",
         "spillover",
         "false starts",
         "word-boundary revisions",

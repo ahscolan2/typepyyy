@@ -1120,7 +1120,31 @@ def test_legacy_short_session_gap_under_60s_is_classified_as_session_gap():
     moments = replay._moments(legacy_short_gap, pause_threshold_ms=400.0)
     assert [m["kind"] for m in moments] == ["begin", "session_gap", "typing"]
     rendered = render(legacy_short_gap)
-    assert "STOP - 15.1 s until the next session" in rendered
+    # The 15.1 s keydown-to-keydown interval includes a 100 ms key hold.
+    assert "STOP - 15.0 s until the next session" in rendered
+    assert "1 session gap)" in rendered
+    assert "200 ms writing, 15.2 s wall clock" in rendered
+    assert "120.0 WPM" in rendered
+
+
+def test_partial_record_uses_saved_gap_time_when_only_totals_survive():
+    record = {
+        "target_text": "abcde",
+        "statistics": {"total_time_ms": 6000, "session_gap_ms": 5000, "session_gaps": 1},
+    }
+    assert "1.0 s writing, 6.0 s wall clock" in render(record)
+    assert "60.0 WPM" in render(record)
+
+
+def test_render_handles_tiny_active_time_and_out_of_range_timestamps():
+    record = {
+        "target_text": "A",
+        "statistics": {"active_time_ms": 1e-320},
+        "keystrokes": [{"kind": "key", "char": "A", "keydown_ms": 0, "keyup_ms": 10**400}],
+    }
+    assert "0.0 WPM" in render(record)
+    assert format_timestamp(10**400) == "00:00.000"
+    assert format_duration(10**400) == "0 ms"
 
 
 def test_zero_dwell_keystroke_emits_before_pause_starting_at_same_timestamp():
@@ -1202,4 +1226,5 @@ def test_partial_record_preserves_unlabelled_backspace_and_trailing_pause():
     output = render(record)
     assert "backspace" in descriptions(output)
     assert "STOP -" not in output
+    assert "wall clock" not in output
     assert f"{replay.format_duration(1000)} writing" in output

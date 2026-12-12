@@ -114,7 +114,7 @@ def test_typepyyy_data_dir_rejects_nul_bytes(monkeypatch):
         presets.get_app_data_dir()
 
 
-def test_all_nine_presets_present_and_legacy_five_unchanged():
+def test_all_ten_presets_present_and_legacy_five_unchanged():
     all_presets = presets.list_presets()
     slugs = [p.slug for p in all_presets]
     assert slugs == [
@@ -124,11 +124,12 @@ def test_all_nine_presets_present_and_legacy_five_unchanged():
         "breaks",
         "quick-verify",
         "novice-draft",
+        "essay",
         "natural-essay",
         "fast-composer",
         "expert-sprint",
     ]
-    assert len(set(slugs)) == 9
+    assert len(set(slugs)) == 10
 
     # Legacy 5 presets retain their exact settings.
     assert presets.get_preset("preview").emit_enabled is False
@@ -284,7 +285,7 @@ def test_preset_parameters_are_immutable_and_normalized():
         with pytest.raises(TypeError):
             preset.parameters["seed"] = 999  # type: ignore[index]
         for key, value in preset.parameters.items():
-            if key in ("profile", "typo_model"):
+            if key in ("profile", "typo_model", "composition"):
                 assert isinstance(value, str)
             elif key in ("seed", "session_chars"):
                 assert isinstance(value, int) and not isinstance(value, bool)

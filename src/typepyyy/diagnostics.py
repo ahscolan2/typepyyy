@@ -59,22 +59,14 @@ def _expected_capped_lognormal_s(
 
 def _clean_float(value: Any, default: float = 0.0) -> float:
     """Return a finite builtin float, or `default` if missing/invalid."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return float(default)
-    result = float(value)
-    if not math.isfinite(result):
-        return float(default)
-    return result + 0.0
+    result = _clean_optional_float(value)
+    return float(default) if result is None else result
 
 
 def _clean_optional_float(value: Any) -> Optional[float]:
     """Return a finite builtin float, or None if missing/invalid."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    result = float(value)
-    if not math.isfinite(result):
-        return None
-    return result + 0.0
+    result = replay._finite_float(value)
+    return None if result is None else result + 0.0
 
 
 def _clean_int(value: Any, default: int = 0) -> int:
@@ -110,10 +102,8 @@ def format_duration_human(seconds: float) -> str:
 
     Examples: ``0.0s``, ``12.4s``, ``2m 15s``, ``1h 04m``, ``1d 02h``.
     """
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
-        return "0.0s"
-    sec = float(seconds) + 0.0
-    if not math.isfinite(sec) or sec <= 0.0:
+    sec = _clean_float(seconds)
+    if sec <= 0.0:
         return "0.0s"
     if round(sec, 1) < 60.0:
         return f"{sec:.1f}s"
@@ -482,7 +472,6 @@ def summarize_realism(
     meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
     stats = rec.get("statistics") if isinstance(rec.get("statistics"), dict) else {}
     keystrokes = rec.get("keystrokes") if isinstance(rec.get("keystrokes"), list) else []
-    intervals = rec.get("intervals") if isinstance(rec.get("intervals"), list) else []
     target_text = rec.get("target_text") if isinstance(rec.get("target_text"), str) else ""
 
     # Compute fallback scans lazily so complete v2 records avoid O(N log N) work.
@@ -498,7 +487,7 @@ def summarize_realism(
     def get_iv_fb() -> dict[str, Any]:
         nonlocal _iv_fb_cache
         if _iv_fb_cache is None:
-            _iv_fb_cache = _fallback_pause_metrics(intervals)
+            _iv_fb_cache = _fallback_pause_metrics(replay._record_intervals(rec, keystrokes))
         return _iv_fb_cache
 
     raw_profile = meta.get("profile")
@@ -727,7 +716,7 @@ def summarize_realism(
                 max_gap_s=emit_max_gap_s,
                 initial_delay_s=initial_delay_s,
             )
-        except ValueError:
+        except (ValueError, OverflowError):
             emit_duration_s = 0.0
     elif "keystrokes" not in rec and total_time_ms > 0.0:
         scale = 1000.0 * emit_speed
@@ -781,9 +770,16 @@ def summarize_realism(
         }
         dfa_val = 0.0
 
+    intervals = rec.get("intervals")
+    reviews = sum(
+        isinstance(iv, dict) and iv.get("kind") == "pause" and iv.get("role") == ms.ROLE_REVIEW
+        for iv in intervals
+    ) if isinstance(intervals, list) else 0
     return {
         "profile": profile,
         "profile_label": profile_label,
+        "composition": "essay" if meta.get("composition") == "essay" else ms.COMPOSITION_DEFAULT,
+        "reviews": reviews,
         "seed": seed,
         "typo_model": typo_model,
         "input_chars": input_chars,
@@ -905,6 +901,7 @@ def format_realism_report(
                 new_delay = old_delay
 
             s["emit_speed"] = new_speed
+            cap_changed = new_max_gap != _clean_optional_float(s.get("emit_max_gap_s"))
             s["emit_max_gap_s"] = new_max_gap
             s["emit_target"] = new_target
             s["initial_delay_s"] = new_delay
@@ -926,6 +923,10 @@ def format_realism_report(
                     new_dur = 0.0
                 s["emit_duration_s"] = new_dur
                 s["emit_duration_human"] = format_duration_human(new_dur)
+            if cap_changed:
+                # A flat summary has no individual gaps to re-cap.
+                s["emit_duration_s"] = 0.0
+                s["emit_duration_human"] = "requires original record for a different gap cap"
     else:
         s = summarize_realism(
             record_or_summary,
@@ -1032,6 +1033,10 @@ def format_realism_report(
         ),
     ]
 
+    if s.get("composition") == "essay":
+        reviews = _clean_int(s.get("reviews"), 0)
+        lines.append(f"Essay drafting with {reviews} review pause{'s' if reviews != 1 else ''}")
+
     error_kinds = s.get("error_kinds")
     if isinstance(error_kinds, dict) and error_kinds:
         ordered_kinds = sorted(
@@ -1077,6 +1082,12 @@ def format_realism_report(
     if raw_emit_human is None:
         raw_emit_human = format_duration_human(_clean_float(s.get("emit_duration_s"), 0.0))
     emit_duration_text = _sanitize_report_field(raw_emit_human)
+    typing_s = _clean_float(s.get("emit_duration_s")) - disp_delay
+    if typing_s > 0 and input_chars > 0:
+        pace = _clean_float(input_chars) * 12 / typing_s
+        if math.isfinite(pace):
+            suffix = " excluding countdown" if disp_delay else ""
+            replay_notes.append(f"{pace:.1f} WPM{suffix}")
     lines.append(
         f"Replay est.:   {emit_duration_text} ({', '.join(replay_notes)})"
     )

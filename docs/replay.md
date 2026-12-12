@@ -13,6 +13,11 @@ types at the current focused cursor. Replay uses Backspace for corrections and
 revisions. Existing selections, automatic lists, smart quotes, autocorrect, and
 input methods can change the result.
 
+In **Essay drafting**, a `(review)` pause can leave a temporary draft in the
+editor for several seconds. Stopping during that pause keeps the draft as
+typed. Replay starts from the beginning, so check or clear the partial text
+before running it again.
+
 Both live emitters pre-validate the keystroke sequence before opening a browser
 or touching the keyboard. If typos or revisions delete within a multi-codepoint
 Unicode grapheme cluster (combining accents, emoji skin-tone modifiers, ZWJ/ZWNJ
@@ -73,8 +78,8 @@ The browser launches with the Chromium sandbox explicitly enabled
 URLs (`/document/u/<n>/d/<id>/edit`), Google Workspace domain-scoped URLs
 (`/a/<domain>/document/d/<id>/edit`), optional trailing `/` (`/edit/`), and
 leading/trailing clipboard whitespace are accepted; read-only published-to-web
-URLs (`/document/d/e/...`) and explicit non-edit paths (`/preview`, `/export`,
-`/pub`) are rejected.
+URLs (`/document/d/e/...`) and non-edit paths such as `/preview`, `/export`,
+`/copy`, `/view` and `/pub` are rejected.
 
 The window opens visibly by default so you can sign in when prompted. The
 default wait for the editor is five minutes; increase it with
@@ -115,14 +120,15 @@ Playwright's bundled Chromium (`--browser-channel chromium`).
   cancel-responsive slices) for Google Docs' client debounce and then polls for
   up to **30 seconds** until Google Docs confirms saving: either a fresh `2xx`
   `/document/.../save` HTTP response for the target `doc_id` whose **request**
-  was initiated at or after typing finished (preventing stale in-flight
-  pre-typing `/save` responses from falsely confirming trailing keystrokes), or
+  began after the last editing keydown, including while the last keys were
+  being released, or
   a positive saved indicator (`.docs-save-indicator-badge` with a positive
   `Saved` aria-label and without saving/offline/error classes, or `Saved to
   Drive` / `All changes saved` selectors) while no saving, offline,
   reconnecting, or error indicator is visible and no post-typing `/save`
   request is still in-flight. A badge already visible before typing must pass
-  through a saving state to count as a new confirmation. A later failed write
+  through a saving state to count as a new confirmation. Clearing an offline
+  or error indicator alone cannot confirm a save. A later failed write
   invalidates an earlier success. Leaving the document while waiting aborts
   confirmation. The summary dictionary reports `"saved":
   true|false`; if saving is not confirmed within 30 seconds,
@@ -165,7 +171,8 @@ Platform-specific safety guards and notes:
     (`GetAsyncKeyState`) and waits up to **2.0 seconds** for held modifiers to
     be released. If any modifier key is still held after 2.0 seconds, replay
     aborts cleanly (`reason`: `modifiers_held`) instead of typing into held
-    shortcuts.
+    shortcuts. During replay, Typepyyy also checks for Ctrl, Alt or Win
+    before sending each keydown and stops if any of them is held.
   - **Focus monitoring:** Leaving focus on Typepyyy itself (including the CLI
     console window via `GetConsoleWindow()`), having no active foreground
     window, or switching to another window during typing cancels replay

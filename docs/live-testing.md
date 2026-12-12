@@ -1,5 +1,24 @@
 # Live editor checks
 
+## Essay drafting in Chrome on 12 December 2026
+
+The [local test](../tests/test_live_browser.py) used Quill 2.0.3 in Chrome
+158.0.8127.109 with the essay preset and seed 42. The editor showed
+`We walked. This is a good case.` during the review. Five Backspaces removed
+`case.` before the writer typed `example. We waited.`. The scheduled review
+was 4.333 seconds at 1×. Each complete run had 55 edits.
+
+| Replay | Elapsed | Text after reopening the saved editor |
+| --- | --- | --- |
+| 1× complete | 21.12 s | `We walked. This is a good example. We waited.` |
+| 2.5× complete | 8.45 s | `We walked. This is a good example. We waited.` |
+| 1× cancelled during review | 9.94 s | `We walked. This is a good case.` |
+| 2.5× cancelled during review | 4.23 s | `We walked. This is a good case.` |
+
+No keys remained down. The editor saved to local browser storage. These
+checks cover the browser dispatch path. The desktop and cloud observations
+below belong to earlier builds.
+
 ## Windows desktop replay on 12 December 2026
 
 The packaged Windows app built from `617ac8a` passed the following checks
@@ -65,7 +84,7 @@ completed with the exact sample again.
 The frozen `--self-test` verifies dependency imports (`numpy`, `wcwidth`,
 `tkinter`, `pynput`, `playwright`), offline exact keystroke reconstruction
 across all **5 typing profiles** (`novice`, `slow`, `average`, `fast`,
-`expert`), all **9 built-in GUI setups**, and a Playwright Node driver round
+`expert`), all **10 built-in GUI setups**, and a Playwright Node driver round
 trip without a network request or browser launch. It runs in CI on
 `windows-latest` as part of every build.
 
