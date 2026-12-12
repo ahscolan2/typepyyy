@@ -73,7 +73,7 @@ class _PhysicalKeyboard:
         if key in _NAMED_OUTPUT:
             char = _NAMED_OUTPUT[key]
         else:
-            char = key.char
+            char = getattr(key, "char", key)
             if self.shift_level:
                 char = desktop_emitter.SHIFT_PAIRS.get(char, char.upper())
         if char == "\b":
@@ -666,7 +666,7 @@ def test_desktop_emitter_rejects_astral_unicode_before_timeline_or_pynput(monkey
     assert timeline_called == []
 
 
-def test_desktop_focus_polling_is_throttled_during_rapid_events_and_checks_after_pause(
+def test_desktop_checks_each_keydown_and_throttles_idle_focus_polling(
     fake_pynput, monkeypatch
 ):
     polls = []
@@ -707,8 +707,10 @@ def test_desktop_focus_polling_is_throttled_during_rapid_events_and_checks_after
     res = desktop_emitter.emit_to_desktop(rec, speed=1.0, initial_delay_s=0.0)
     assert res["aborted"] is False
     assert res["dispatched"] == 10
-    # 10 down/up events + pre-start capture: throttled well below 10+2 per-event IPC calls.
-    assert len(polls) < 8
+    # Initial target + preflight + five keydowns + idle checks during the gap.
+    assert len(polls) <= 9
+    for offset in (0, 6, 11, 16, 65):
+        assert any(t == pytest.approx(10.0 + offset / 1000, abs=1e-6) for t in polls)
     # Focus WAS checked at or after the post-pause keydown (~10.065).
     assert any(t >= 10.064 for t in polls)
 
@@ -836,3 +838,41 @@ def test_cross_profile_rich_typo_pipeline_reconstructs_exact_text_on_desktop(
     assert res["dispatched"] == 2 * len(rec["keystrokes"])
     assert kb.text == sample
     assert kb.shift_level == 0
+
+
+def test_focus_switch_between_shift_and_letter_never_types_in_new_window(fake_pynput, monkeypatch):
+    original_press = fake_pynput.press
+    foreground = [111]
+
+    def change_window(self, key):
+        original_press(self, key)
+        if key == _FakeKey.shift:
+            foreground[0] = 222
+
+    monkeypatch.setattr(fake_pynput, "press", change_window)
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: foreground[0])
+    monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda _: False)
+    record = {"keystrokes": [_keystroke(0, "A", 0, 80)]}
+    result = desktop_emitter.emit_to_desktop(record, speed=1000, initial_delay_s=0)
+    assert result["aborted"] and result["reason"] == "focus_changed"
+    kb = fake_pynput.instances[-1]
+    assert kb.text == "" and kb.shift_level == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 pynput resolution")
+def test_windows_chord_uses_same_key_code_for_down_and_up(monkeypatch):
+    # Exercise the installed controller's modifier handling without OS input.
+    keyboard = pytest.importorskip("pynput.keyboard")
+    keys = []
+    monkeypatch.setattr(keyboard, "Listener", _FakeListener)
+    monkeypatch.setattr(
+        keyboard.Controller, "_handle", lambda self, key, down: keys.append((key, down))
+    )
+    monkeypatch.setattr(desktop_emitter, "_foreground_window", lambda: 123)
+    monkeypatch.setattr(desktop_emitter, "_window_belongs_to_current_process", lambda _: False)
+    monkeypatch.setattr(desktop_emitter, "_win32_any_modifier_down", lambda: False)
+    record = {"keystrokes": [_keystroke(0, "T", 0, 130), _keystroke(1, "h", 50, 150)]}
+    desktop_emitter.emit_to_desktop(record, speed=1000, initial_delay_s=0)
+    assert [(k.char, down) for k, down in keys if k.char] == [
+        ("t", True), ("h", True), ("t", False), ("h", False)
+    ]

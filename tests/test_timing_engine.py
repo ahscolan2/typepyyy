@@ -106,6 +106,27 @@ def test_reachable_targets_are_accepted(target):
     assert TimingEngine(target_autocorrelation=target).target_autocorrelation == target
 
 
+@pytest.mark.parametrize("target", [0.8999, math.nextafter(te.AR1_PHI, 0.0)])
+def test_near_persistence_targets_preserve_motor_variation(target):
+    from typepyyy import benchmark, pipeline
+
+    # Before bounding latent variance, the drift correction forced over 60%
+    # of the intervals onto the 15 ms floor and made the ACF negative.
+    record = pipeline.generate(
+        benchmark.PROSE * 2,
+        seed=42,
+        target_autocorrelation=target,
+        typo_rate=0,
+        r_burst_probability=0,
+        structural_revision_rate=0,
+    )
+    assert record["metadata"]["target_autocorrelation"] == target
+    assert record["statistics"]["lag1_autocorrelation"] > 0.3
+    assert 25 < record["statistics"]["wpm_active"] < 90
+    motor = [event["motor_iki_ms"] for event in record["keystrokes"][1:]]
+    assert motor.count(te.MIN_IKI_MS) < 0.05 * len(motor)
+
+
 def test_a_target_below_the_digraph_floor_needs_no_latent_process():
     # Ordinary text supplies some autocorrelation on its own through the shared
     # key between consecutive digraphs, so asking for zero leaves var_a at zero

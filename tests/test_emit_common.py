@@ -834,3 +834,11 @@ def test_finite_number_and_run_timeline_reject_invalid_inputs():
         emit_common.run_timeline([(0.1, "down", {"kind": "key", "char": "a"}), (0.05, "up", {"kind": "key", "char": "a"})], lambda *_: None)
     with pytest.raises(ValueError, match="ordered down/up"):
         emit_common.run_timeline([(0.0, "press", {"kind": "key", "char": "a"})], lambda *_: None)
+
+
+@pytest.mark.parametrize("speed", [1e-310, 1e308])
+@pytest.mark.parametrize("schedule", [emit_common.iter_timeline, emit_common.iter_execution_timeline])
+def test_extreme_speed_rejected_before_partial_dispatch(schedule, speed):
+    events = schedule(_record(_keystroke(0, 0, 500, char="A")), speed=speed)
+    with pytest.raises(ValueError, match="finite"):
+        next(events)

@@ -204,7 +204,8 @@ def test_docs_emitter_omits_channel_for_chromium_and_handles_nav_redirect_and_sa
         if "Saving" in selector or "saving" in selector:
             loc.count.return_value = 0
         else:
-            loc.count.return_value = 1
+            # The badge appears only after typing into the newly opened doc.
+            loc.count.return_value = int(page.context.new_cdp_session.called)
         return loc
 
     page.locator.side_effect = locator_side_effect

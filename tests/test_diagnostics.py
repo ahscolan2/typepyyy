@@ -15,11 +15,11 @@ from typepyyy import main
 from typepyyy import pipeline
 from typepyyy import presets
 from typepyyy import timing_engine as te
-from typepyyy.emit_common import iter_timeline
+from typepyyy.emit_common import iter_execution_timeline
 
 
 def _timeline_end_s(record, *, speed=1.0, max_gap_s=None):
-    events = list(iter_timeline(record, speed=speed, max_gap_s=max_gap_s))
+    events = list(iter_execution_timeline(record, speed=speed, max_gap_s=max_gap_s))
     return events[-1][0] if events else 0.0
 
 
@@ -89,7 +89,7 @@ def test_format_duration_human_formats_scales_and_boundaries(seconds, expected):
 @pytest.mark.parametrize("profile", te.PROFILE_NAMES)
 @pytest.mark.parametrize("speed", [0.5, 1.0, 2.5])
 @pytest.mark.parametrize("max_gap_s", [None, 0.0, 0.25, 2.0])
-def test_estimate_replay_duration_matches_iter_timeline_across_profiles(
+def test_estimate_replay_duration_matches_iter_execution_timeline_across_profiles(
     profile, speed, max_gap_s
 ):
     record = pipeline.generate(
@@ -111,7 +111,7 @@ def test_estimate_replay_duration_matches_iter_timeline_across_profiles(
 
 
 @pytest.mark.parametrize("preset", presets.list_presets(), ids=lambda p: p.slug)
-def test_estimate_replay_duration_matches_iter_timeline_for_all_presets(preset):
+def test_estimate_replay_duration_matches_iter_execution_timeline_for_all_presets(preset):
     from typepyyy import gui_state
 
     record = main.generate_full_output(
@@ -179,7 +179,7 @@ def test_estimate_replay_duration_edge_cases():
         ) == pytest.approx(_timeline_end_s(shifted_and_zero, max_gap_s=gap), abs=1e-12)
 
 
-def test_estimate_replay_duration_matches_iter_timeline_on_random_streams():
+def test_estimate_replay_duration_matches_iter_execution_timeline_on_random_streams():
     rng = random.Random(2026)
     alphabet = ["a", "A", "b", "c", "1", "!", " ", None]
     for _ in range(25):
@@ -511,7 +511,7 @@ def test_summarize_realism_falls_back_total_time_ms_from_max_keyup_when_statisti
     assert diagnostics.summarize_realism(nan_total)["total_time_ms"] == 2500.0
 
 
-def test_estimate_replay_duration_matches_iter_timeline_on_1ulp_max_gap_edge_cases():
+def test_estimate_replay_duration_matches_iter_execution_timeline_on_1ulp_max_gap_edge_cases():
     # Exact HIGH-2 generated reproducer (novice + rich + session_chars + max_gap_s=0.05).
     rec = pipeline.generate(
         presets.PARAGRAPH,
@@ -864,3 +864,14 @@ def test_summarize_realism_handles_malformed_and_legacy_keystroke_fields():
         assert decoded["dfa_alpha"] == 0.0
         report = diagnostics.format_realism_report(summary)
         assert report.isascii()
+
+
+@pytest.mark.parametrize("text", ["A", "Aaa", "end!", "NASA?", "aA!"])
+@pytest.mark.parametrize("profile", ["novice", "expert"])
+def test_summary_uses_the_seeded_modifier_schedule(text, profile):
+    record = pipeline.generate(text, profile=profile, seed=42, typo_rate=0)
+    actual = _timeline_end_s(record, speed=2.5, max_gap_s=0.0)
+    summary = diagnostics.summarize_realism(
+        record, emit_target="desktop", emit_speed=2.5, emit_max_gap_s=0.0
+    )
+    assert summary["emit_duration_s"] == pytest.approx(5 + actual, abs=0.00051)

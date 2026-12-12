@@ -88,11 +88,11 @@ correctness, and saved-document correctness.
 | `src/typepyyy/main.py`, `src/typepyyy/__main__.py` | CLI parser (`--profile`, `--preset`, `--list-presets`, `--stats`, `--emit`), watermarking, and atomic file output |
 | `src/typepyyy/gui.py` | Tkinter desktop app (9 setups, 5 profiles, Preview/Summary/Log tabs, Replay record, Reset defaults, worker queue) |
 | `src/typepyyy/gui_state.py` | Tk-free GUI parameter schema, field validation (`ParameterValidationError`), and live replay-duration formatting (shared with CLI presets) |
-| `src/typepyyy/diagnostics.py` | Tk-free realism summary (`summarize_realism`, `format_realism_report`) and O(N)/O(1)-memory replay-duration estimators shared by `--stats` and GUI |
+| `src/typepyyy/diagnostics.py` | Tk-free realism summary (`summarize_realism`, `format_realism_report`) and linear-time replay-duration estimators using the shared normalized timeline shared by `--stats` and GUI |
 | `src/typepyyy/launcher.py` | Packaged app entry point (`typepyyy-gui`), windowed stream sanitization, 2 MiB symlink-safe log rotation, crash logging, and 5-profile / 9-setup `--self-test` |
 | `src/typepyyy/presets.py` | 9 built-in writing setups and per-user data/profile/output paths (`TYPEPYYY_DATA_DIR`, `%LOCALAPPDATA%`, macOS/XDG paths) |
-| `src/typepyyy/macro_scripter.py`, `src/typepyyy/error_models.py` | Editing actions, P/R-bursts, false starts, word-boundary revisions, and 11-kind cognitive/motor errors (`neighbor` and `rich`) |
-| `src/typepyyy/timing_engine.py` | 5 `TypingProfile` tiers, QWERTY geometry, shifted-Gamma dwell, two-timescale AR(1) motor intervals, Shift lead/lag, backspace bursts and auto-repeat |
+| `src/typepyyy/macro_scripter.py`, `src/typepyyy/error_models.py` | Editing actions, P/R-bursts, false starts, word-boundary revisions, and 16-kind cognitive/motor errors (`neighbor` and `rich`) |
+| `src/typepyyy/timing_engine.py` | 5 `TypingProfile` tiers, QWERTY geometry, shifted-Gamma dwell, four-component AR(1) motor intervals, Shift lead/lag, backspace bursts and auto-repeat |
 | `src/typepyyy/pipeline.py` | Absolute timeline, reconstruction checks, 43-key `statistics`, and top-level `error_kinds` |
 | `src/typepyyy/replay.py` | Readable replay rendering with diagnostics header, pause role labels, optional `show_timings`, and terminal sanitization |
 | `src/typepyyy/emit_common.py` | Shared keystroke/Shift execution timeline (`iter_execution_timeline`), high-res `perf_counter` + Windows `timeBeginPeriod(1)` + stall-slip guard (`run_timeline`), and Unicode validation |

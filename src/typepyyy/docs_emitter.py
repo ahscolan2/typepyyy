@@ -114,6 +114,10 @@ _EDIT_DOC_PATH_RE = re.compile(
     rf"{_WORKSPACE_PREFIX}/document/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]+)(?:/(?:edit/?)?)?",
     re.ASCII,
 )
+_SAVE_PATH_RE = re.compile(
+    rf"{_WORKSPACE_PREFIX}/document/(?:u/[0-9]+/)?(?:d/([A-Za-z0-9_-]+)/)?save/?",
+    re.ASCII,
+)
 _NON_EDIT_SUFFIX_RE = re.compile(
     r"(?:preview|export|pub)(?:/.*)?",
     re.ASCII | re.IGNORECASE,
@@ -623,8 +627,8 @@ def _is_matching_save_url(url_str: str, doc_id: str) -> bool:
         return False
     if any(ord(c) < 0x20 or c == "\x7f" or c.isspace() for c in url_str):
         return False
-    parsed = urlparse(url_str)
     try:
+        parsed = urlparse(url_str)
         port = parsed.port
     except ValueError:
         return False
@@ -634,14 +638,18 @@ def _is_matching_save_url(url_str: str, doc_id: str) -> bool:
         and port in (None, 443)
         and parsed.username is None
         and parsed.password is None
-        and "/document/" in parsed.path
-        and parsed.path.rstrip("/").endswith("/save")
+        and not parsed.params
     ):
         return False
-    if "/d/" in parsed.path:
-        return f"/d/{doc_id}/" in parsed.path
-    query_ids = parse_qs(parsed.query).get("id", [])
-    return doc_id in query_ids
+    match = _SAVE_PATH_RE.fullmatch(parsed.path)
+    if not match:
+        return False
+    path_id = match.group(1)
+    query_ids = parse_qs(parsed.query, keep_blank_values=True).get("id", [])
+    # All available document identifiers must agree.
+    return bool(path_id or query_ids) and path_id in (None, doc_id) and all(
+        value == doc_id for value in query_ids
+    )
 
 
 def _is_doc_saving(page) -> bool:
@@ -675,6 +683,49 @@ def _is_doc_saved(
     except Exception:
         return False
     return False
+
+
+class _SaveTracker:
+    """Track the last write started after typing, even if responses arrive out of order."""
+
+    def __init__(self, doc_id: str):
+        self.doc_id = doc_id
+        self.typing_finished = False
+        self.saw_requests = False
+        self.latest = None
+        self.pending: dict[int, Any] = {}
+        self.confirmed = False
+        self.failed = False
+        self.saw_saving = False
+
+    def on_request(self, request) -> None:
+        self.saw_requests = True
+        if not self.typing_finished or not _is_matching_save_url(request.url, self.doc_id):
+            return
+        # Retain request identities until completion. Clock ticks are not
+        # unique, and a previous save can finish after a later one fails.
+        self.latest = request
+        self.pending[id(request)] = request
+        self.confirmed = False
+
+    def _finish(self, request, success: bool) -> None:
+        if not self.typing_finished:
+            return
+        if self.saw_requests:
+            if self.pending.pop(id(request), None) is None or request is not self.latest:
+                return
+        self.confirmed = success
+        self.failed = not success
+        if self.failed:
+            self.saw_saving = False
+
+    def on_response(self, response) -> None:
+        if _is_matching_save_url(response.url, self.doc_id):
+            self._finish(getattr(response, "request", None), 200 <= response.status < 300)
+
+    def on_failure(self, request) -> None:
+        if _is_matching_save_url(request.url, self.doc_id):
+            self._finish(request, False)
 
 
 def emit_to_google_docs(
@@ -841,134 +892,23 @@ def emit_to_google_docs(
                                 "Google Docs browser navigated away from the requested document "
                                 "before typing began."
                             )
-                        save_request_started_at: dict[int, float] = {}
-                        pending_post_typing_saves: set[int] = set()
-                        saw_request_events = False
-                        saw_stale_post_typing_response = False
-                        post_typing_save_failed = False
-                        saw_saving_after_typing = False
-                        last_save_request_at: Optional[float] = None
-                        fresh_save_response_at: Optional[float] = None
-                        typing_finished_at: Optional[float] = None
+                        saves = _SaveTracker(doc_id)
+                        page.on("request", saves.on_request)
+                        page.on("requestfailed", saves.on_failure)
+                        page.on("response", saves.on_response)
 
-                        def _on_request(request) -> None:
-                            nonlocal saw_request_events, last_save_request_at
-                            with contextlib.suppress(Exception):
-                                saw_request_events = True
-                                req_url = str(getattr(request, "url", ""))
-                                if _is_matching_save_url(req_url, doc_id):
-                                    now = time.perf_counter()
-                                    req_id = id(request)
-                                    if len(save_request_started_at) >= 128:
-                                        oldest = next(iter(save_request_started_at))
-                                        save_request_started_at.pop(oldest, None)
-                                        pending_post_typing_saves.discard(oldest)
-                                    save_request_started_at[req_id] = now
-                                    last_save_request_at = now
-                                    if (
-                                        typing_finished_at is not None
-                                        and now >= typing_finished_at
-                                    ):
-                                        pending_post_typing_saves.add(req_id)
+                        # An already visible badge can belong to the unedited
+                        # document. It must transition or a fresh save must succeed.
+                        saved_before_typing = _is_doc_saved(page, False)
 
-                        def _on_request_failed(request) -> None:
-                            nonlocal post_typing_save_failed, saw_saving_after_typing
-                            with contextlib.suppress(Exception):
-                                req_id = id(request)
-                                req_started = save_request_started_at.pop(req_id, None)
-                                was_post_typing = req_id in pending_post_typing_saves
-                                pending_post_typing_saves.discard(req_id)
-                                req_url = str(getattr(request, "url", ""))
-                                if typing_finished_at is not None and (
-                                    was_post_typing
-                                    or (
-                                        req_started is not None
-                                        and req_started >= typing_finished_at
-                                    )
-                                    or (
-                                        req_started is None
-                                        and _is_matching_save_url(req_url, doc_id)
-                                    )
-                                ):
-                                    post_typing_save_failed = True
-                                    saw_saving_after_typing = False
-
-                        def _on_response(response) -> None:
-                            nonlocal fresh_save_response_at, saw_stale_post_typing_response
-                            nonlocal post_typing_save_failed, saw_saving_after_typing
-                            with contextlib.suppress(Exception):
-                                resp_url = str(getattr(response, "url", ""))
-                                req = getattr(response, "request", None)
-                                req_id = id(req) if req is not None else None
-                                req_started = (
-                                    save_request_started_at.pop(req_id, None)
-                                    if req_id is not None
-                                    else None
-                                )
-                                was_post_typing = (
-                                    req_id is not None
-                                    and req_id in pending_post_typing_saves
-                                )
-                                if req_id is not None:
-                                    pending_post_typing_saves.discard(req_id)
-                                if not _is_matching_save_url(resp_url, doc_id):
-                                    return
-                                status_code = int(getattr(response, "status", 0))
-                                now = time.perf_counter()
-                                if typing_finished_at is None:
-                                    return
-                                if not (200 <= status_code < 300):
-                                    is_post_typing_failure = (
-                                        was_post_typing
-                                        or (
-                                            req_started is not None
-                                            and req_started >= typing_finished_at
-                                        )
-                                        or (
-                                            req_started is None
-                                            and (
-                                                not saw_request_events
-                                                or (
-                                                    last_save_request_at is not None
-                                                    and last_save_request_at
-                                                    >= typing_finished_at
-                                                )
-                                            )
-                                        )
-                                    )
-                                    if is_post_typing_failure:
-                                        post_typing_save_failed = True
-                                        saw_saving_after_typing = False
-                                    return
-                                if req_started is not None:
-                                    if req_started >= typing_finished_at:
-                                        fresh_save_response_at = now
-                                        post_typing_save_failed = False
-                                    else:
-                                        saw_stale_post_typing_response = True
-                                elif saw_request_events:
-                                    if (
-                                        last_save_request_at is not None
-                                        and last_save_request_at >= typing_finished_at
-                                        and req is None
-                                    ):
-                                        fresh_save_response_at = now
-                                        post_typing_save_failed = False
-                                    else:
-                                        saw_stale_post_typing_response = True
-                                else:
-                                    if now >= typing_finished_at:
-                                        fresh_save_response_at = now
-                                        post_typing_save_failed = False
-
-                        on_fn = getattr(page, "on", None)
-                        if callable(on_fn):
-                            with contextlib.suppress(Exception):
-                                on_fn("request", _on_request)
-                            with contextlib.suppress(Exception):
-                                on_fn("requestfailed", _on_request_failed)
-                            with contextlib.suppress(Exception):
-                                on_fn("response", _on_response)
+                        def save_cancelled() -> bool:
+                            if cancelled():
+                                return True
+                            current = getattr(page, "url", None)
+                            if isinstance(current, str) and not is_expected_doc_url(current, doc_id):
+                                clock["reason"] = "url_changed"
+                                return True
+                            return False
 
                         # Re-verify URL right before dispatching cursor jump to
                         # close any TOCTOU window after listener setup.
@@ -998,47 +938,39 @@ def emit_to_google_docs(
                             expected_doc_id=doc_id,
                             events=events,
                         )
-                        typing_finished_at = time.perf_counter()
+                        saves.typing_finished = True
                         if not clock["aborted"]:
                             status("Typing finished. Waiting for Google Docs to save...")
-                            saw_saving_after_typing = False
                             # Allow Docs' client debounce to trigger a save before
                             # checking visible save indicators or /save responses,
                             # chunked so stop/cancel responds promptly.
                             debounce_deadline = time.monotonic() + 1.2
                             for _ in range(12):
-                                if cancelled() or time.monotonic() >= debounce_deadline:
+                                if save_cancelled() or time.monotonic() >= debounce_deadline:
                                     break
                                 if _is_doc_saving(page):
-                                    saw_saving_after_typing = True
+                                    saves.saw_saving = True
                                 page.wait_for_timeout(100)
                             save_deadline = time.monotonic() + 30
-                            stale_badge_grace_until = time.monotonic() + 2.0
-                            while not cancelled() and time.monotonic() < save_deadline:
+                            while not save_cancelled() and time.monotonic() < save_deadline:
                                 if _is_doc_saving(page):
-                                    saw_saving_after_typing = True
-                                fresh_save_response = (
-                                    fresh_save_response_at is not None
-                                    and fresh_save_response_at >= typing_finished_at
+                                    saves.saw_saving = True
+                                allow_badge = saves.saw_saving or (
+                                    not saved_before_typing and not saves.failed
                                 )
-                                if not pending_post_typing_saves:
-                                    if post_typing_save_failed:
-                                        allow_badge = saw_saving_after_typing
-                                    else:
-                                        allow_badge = (
-                                            saw_saving_after_typing
-                                            or not saw_stale_post_typing_response
-                                            or time.monotonic() >= stale_badge_grace_until
-                                        )
-                                    if _is_doc_saved(
-                                        page,
-                                        fresh_save_response,
-                                        allow_badge=allow_badge,
-                                    ):
+                                if not saves.pending and _is_doc_saved(
+                                    page, saves.confirmed, allow_badge=allow_badge,
+                                ):
+                                    # DOM queries pump Playwright and may deliver a
+                                    # new request or failure while checking the badge.
+                                    if not saves.pending and (saves.confirmed or (
+                                        allow_badge and (not saves.failed or saves.saw_saving)
+                                    )):
                                         saved = True
                                         break
                                 page.wait_for_timeout(250)
-                            if cancelled():
+                            if save_cancelled():
+                                saved = False
                                 clock["aborted"] = True
                             elif not saved:
                                 raise RuntimeError(

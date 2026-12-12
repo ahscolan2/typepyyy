@@ -196,6 +196,20 @@ def _pause_category(role: Any) -> str:
     return "thinking"
 
 
+def _interval_end_ms(intervals: list) -> float:
+    """Include trailing pauses and gaps in the duration of partial records."""
+    end = 0.0
+    for iv in intervals:
+        if not isinstance(iv, dict) or iv.get("kind") not in ("pause", "session_gap"):
+            continue
+        start = _finite_float(iv.get("start_ms"))
+        duration = _finite_float(iv.get("duration_ms"))
+        if start is not None and duration is not None and start >= 0 and duration >= 0:
+            if math.isfinite(start + duration):
+                end = max(end, start + duration)
+    return end
+
+
 def compute_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
     """Derive kinematic, rollover, pause, and burst diagnostics without mutating `record`.
 
@@ -342,7 +356,8 @@ def compute_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
     if stat_active is not None and stat_active > 0.0:
         active_ms = stat_active
     else:
-        active_ms = max(0.0, max_keyup_ms - session_gap_ms)
+        end = max(max_keyup_ms, _interval_end_ms(raw_intervals))
+        active_ms = max(0.0, end - session_gap_ms)
 
     total_pause_ms = float(math.fsum(pause_durations))
     pause_time_ratio = (
@@ -476,7 +491,8 @@ def _moments(
             for iv in (raw_intervals if has_intervals else [])
             if isinstance(iv, dict)
             and _finite_float(iv.get("start_ms")) is not None
-            and _finite_float(iv.get("duration_ms")) is not None
+            and (duration := _finite_float(iv.get("duration_ms"))) is not None
+            and duration >= 0.0
             and isinstance(iv.get("kind"), str)
         ),
         key=lambda item: item["start_ms"],
@@ -584,7 +600,7 @@ def _moments(
         if role in {"typo", "correction", "revision_delete", "revision_retype"}:
             kind = role
         else:
-            kind = "begin" if position == 0 else "typing"
+            kind = "backspace" if is_backspace else ("begin" if previous is None else "typing")
 
         if collapse and kind in FOLDABLE_KINDS:
             if run_kind is not None and run_kind != kind:
@@ -679,7 +695,7 @@ def _format_timing_suffix(moment: dict) -> str:
 
 
 _SINGLE_KEY_KINDS = frozenset(
-    {"begin", "typing", "typo", "correction", "revision_delete", "revision_retype"}
+    {"begin", "typing", "backspace", "typo", "correction", "revision_delete", "revision_retype"}
 )
 
 
@@ -730,7 +746,7 @@ def _describe(
             desc = "rewrite"
     elif kind == "session_gap":
         return f"STOP - {format_duration(moment['duration_ms'])} until the next session"
-    elif kind == "typing":
+    elif kind in ("typing", "backspace"):
         if moment.get("is_backspace"):
             desc = "backspace"
         else:
@@ -801,12 +817,13 @@ def render(
         and dur >= 0.0
     )
 
+    end_ms = max(max_keyup_ms, _interval_end_ms(intervals_list))
     active_time_ms = _finite_float(stats.get("active_time_ms"))
     if active_time_ms is None:
-        active_time_ms = max(0.0, max_keyup_ms - session_gap_total_ms)
+        active_time_ms = max(0.0, end_ms - session_gap_total_ms)
     total_time_ms = _finite_float(stats.get("total_time_ms"))
     if total_time_ms is None:
-        total_time_ms = max(max_keyup_ms, active_time_ms + session_gap_total_ms)
+        total_time_ms = max(end_ms, active_time_ms + session_gap_total_ms)
     wpm_active = _finite_float(stats.get("wpm_active"))
     if wpm_active is None:
         wpm_active = (

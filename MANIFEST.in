@@ -11,3 +11,4 @@ include gui.py
 include benchmark.py
 recursive-include docs *.md
 recursive-include tests *.py
+include .github/workflows/ci.yml .github/workflows/release-exe.yml

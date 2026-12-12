@@ -398,6 +398,16 @@ def _normalize_keystrokes(
     return [(entry[0], entry[1], entry[2]) for entry in adjusted_entries]
 
 
+def _timeline_scale(speed: float, span_ms: float) -> float:
+    """Check both endpoints before the first dispatch, including extreme speeds."""
+    scale = 1000.0 * speed
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("speed overflows or underflows finite float")
+    if not math.isfinite(span_ms / scale):
+        raise ValueError("replay duration overflows finite float")
+    return scale
+
+
 def iter_timeline(
     record: dict[str, Any],
     *,
@@ -420,7 +430,7 @@ def iter_timeline(
     merged.sort(key=lambda item: (item[0], item[1], item[2]))
 
     origin_ms = merged[0][0] if merged else 0.0
-    scale = 1000.0 * speed
+    scale = _timeline_scale(speed, merged[-1][0] - origin_ms if merged else 0.0)
     for at_ms, _position, _order, event, keystroke in merged:
         yield ((at_ms - origin_ms) / scale, event, keystroke)
 
@@ -443,32 +453,11 @@ def _make_shift_rng(
     return random.Random(rng_seed)
 
 
-def iter_execution_timeline(
+def _shift_events(
     record: dict[str, Any],
-    *,
-    speed: float = 1.0,
-    max_gap_s: Optional[float] = None,
-    realistic_shift: bool = True,
-) -> Iterator[TimelineEvent]:
-    """Yield timed `(offset_s, "down"|"up", payload)` including Shift modifiers.
-
-    When `realistic_shift=True` (default), consecutive shifted characters with
-    flight `<= 600 ms` share a continuous Shift hold (`{"kind": "modifier",
-    "modifier": "shift", "side": "left"|"right"}`) with profile-aware pre-shift
-    lead, post-shift release lag, and early Shift release during shifted->unshifted
-    rollovers so Shift has realistic dwell and zero Shift-bleed.
-    """
-    if not realistic_shift:
-        yield from iter_timeline(record, speed=speed, max_gap_s=max_gap_s)
-        return
-
-    speed = finite_number(speed, "speed", positive=True)
-    if max_gap_s is not None:
-        max_gap_s = finite_number(max_gap_s, "max_gap_s")
-    adjusted = _normalize_keystrokes(record, max_gap_s=max_gap_s)
-    if not adjusted:
-        return
-
+    adjusted: list[tuple[float, float, dict[str, Any]]],
+) -> Iterator[tuple[float, int, int, str, dict[str, Any]]]:
+    """Yield modifier edges with the same position and phase keys as the replay merge."""
     meta = record.get("metadata")
     profile_name = (
         meta.get("profile")
@@ -518,17 +507,6 @@ def iter_execution_timeline(
             phys = physical_key(ks["char"])
             prev_same_key_keyup[pos] = last_keyup_by_phys.get(phys)
             last_keyup_by_phys[phys] = up_ms
-
-    # Merge keystrokes and scheduled Shift modifier events using a sort key
-    # (time_ms, anchor_pos, phase) where phases are:
-    #   1: Shift down (anchored at run_start)
-    #   2: Keystroke down (anchored at pos)
-    #   3: Keystroke up (anchored at pos)
-    #   4: Shift up (anchored at run_end)
-    merged: list[tuple[float, int, int, str, dict[str, Any]]] = []
-    for pos, (down_ms, up_ms, keystroke) in enumerate(adjusted):
-        merged.append((down_ms, pos, 2, "down", keystroke))
-        merged.append((up_ms, pos, 3, "up", keystroke))
 
     prev_shift_up_ms: Optional[float] = None
     for run_start, run_end in runs:
@@ -594,13 +572,71 @@ def iter_execution_timeline(
             "modifier": "shift",
             "side": side,
         }
-        merged.append((shift_down_ms, run_start, 1, "down", modifier_payload))
-        merged.append((shift_up_ms, run_end, 4, "up", modifier_payload))
+        yield (shift_down_ms, run_start, 1, "down", modifier_payload)
+        yield (shift_up_ms, run_end, 4, "up", modifier_payload)
 
+
+def execution_duration_s(
+    record: dict[str, Any], *, speed: float, max_gap_s: Optional[float]
+) -> float:
+    """Measure the normalized schedule without materializing or sorting dispatches."""
+    adjusted = _normalize_keystrokes(record, max_gap_s=max_gap_s)
+    if not adjusted:
+        return 0.0
+    start = adjusted[0][0]
+    end = max(up for _, up, _ in adjusted)
+    # Interior runs are clamped between adjacent keydowns. A trailing run
+    # needs the entire seeded sequence of draws, even for a single final '!'.
+    if _needs_shift(adjusted[0][2]) or _needs_shift(adjusted[-1][2]):
+        for at, _, _, _, _ in _shift_events(record, adjusted):
+            start = min(start, at)
+            end = max(end, at)
+    span_ms = end - start
+    return span_ms / _timeline_scale(speed, span_ms)
+
+
+def iter_execution_timeline(
+    record: dict[str, Any],
+    *,
+    speed: float = 1.0,
+    max_gap_s: Optional[float] = None,
+    realistic_shift: bool = True,
+) -> Iterator[TimelineEvent]:
+    """Yield timed `(offset_s, "down"|"up", payload)` including Shift modifiers.
+
+    When `realistic_shift=True` (default), consecutive shifted characters with
+    flight `<= 600 ms` share a continuous Shift hold (`{"kind": "modifier",
+    "modifier": "shift", "side": "left"|"right"}`) with profile-aware pre-shift
+    lead, post-shift release lag, and early Shift release during shifted->unshifted
+    rollovers so Shift has realistic dwell and zero Shift-bleed.
+    """
+    if not realistic_shift:
+        yield from iter_timeline(record, speed=speed, max_gap_s=max_gap_s)
+        return
+
+    speed = finite_number(speed, "speed", positive=True)
+    if max_gap_s is not None:
+        max_gap_s = finite_number(max_gap_s, "max_gap_s")
+    adjusted = _normalize_keystrokes(record, max_gap_s=max_gap_s)
+    if not adjusted:
+        return
+
+    # Merge keystrokes and scheduled Shift modifier events using a sort key
+    # (time_ms, anchor_pos, phase) where phases are:
+    #   1: Shift down (anchored at run_start)
+    #   2: Keystroke down (anchored at pos)
+    #   3: Keystroke up (anchored at pos)
+    #   4: Shift up (anchored at run_end)
+    merged: list[tuple[float, int, int, str, dict[str, Any]]] = []
+    for pos, (down_ms, up_ms, keystroke) in enumerate(adjusted):
+        merged.append((down_ms, pos, 2, "down", keystroke))
+        merged.append((up_ms, pos, 3, "up", keystroke))
+
+    merged.extend(_shift_events(record, adjusted))
     merged.sort(key=lambda item: (item[0], item[1], item[2]))
 
     origin_ms = merged[0][0]
-    scale = 1000.0 * speed
+    scale = _timeline_scale(speed, merged[-1][0] - origin_ms if merged else 0.0)
     for at_ms, _anchor, _phase, event, payload in merged:
         yield ((at_ms - origin_ms) / scale, event, payload)
 

@@ -1526,3 +1526,78 @@ def test_cross_profile_rich_typo_pipeline_reconstructs_exact_text_in_docs_cdp(pr
     assert not shift_held
     assert not keys_held
     assert "".join(buffer) == sample
+
+
+@pytest.mark.parametrize("mode", ["url_changed", "stale_badge", "newer_failure", "late_success"])
+def test_save_does_not_confirm_wrong_document_or_superseded_state(monkeypatch, tmp_path, mode):
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = "https://docs.google.com/document/d/Scratch/edit"
+    page.frame_locator.return_value.locator.return_value.is_editable.return_value = True
+    handlers = {}
+    page.on.side_effect = lambda event, fn: handlers.update({event: fn})
+    page.locator.side_effect = lambda sel: MagicMock(count=MagicMock(
+        return_value=int(mode in ("stale_badge", "url_changed") and sel in docs_emitter._SAVED_SELECTORS)
+    ))
+    _install_browser(monkeypatch, page)
+    monkeypatch.setattr(docs_emitter, "replay_in_page", lambda *_a, **_kw: {
+        "dispatched": 2, "aborted": False, "duration_s": 0.1,
+    })
+    now = [100.0]
+    monkeypatch.setattr(docs_emitter.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(docs_emitter.time, "perf_counter", lambda: now[0])
+
+    def wait(ms):
+        if now[0] == 100.0:
+            if mode == "url_changed":
+                page.url = "https://docs.google.com/document/d/Other/edit"
+            if mode in ("newer_failure", "late_success"):
+                url = "https://docs.google.com/document/d/Scratch/save"
+                first = types.SimpleNamespace(url=url)
+                last = types.SimpleNamespace(url=url)
+                handlers["request"](first)
+                response = types.SimpleNamespace(url=url, request=first, status=200)
+                if mode == "newer_failure":
+                    handlers["response"](response)
+                now[0] += 0.1
+                handlers["request"](last)
+                handlers["requestfailed"](last)
+                if mode == "late_success":
+                    handlers["response"](response)
+        now[0] += 10 + ms / 1000
+
+    page.wait_for_timeout.side_effect = wait
+    rec = _make_record("a", [_make_keystroke(0, "a", 0, 10)])
+    if mode == "url_changed":
+        result = docs_emitter.emit_to_google_docs(rec, doc_id="Scratch", profile_dir=str(tmp_path))
+        assert result["aborted"] and result["reason"] == "url_changed"
+        assert not result["saved"]
+    else:
+        with pytest.raises(RuntimeError, match="did not confirm saving"):
+            docs_emitter.emit_to_google_docs(rec, doc_id="Scratch", profile_dir=str(tmp_path))
+
+
+def test_newer_success_survives_older_late_failure_even_in_same_clock_tick():
+    tracker = docs_emitter._SaveTracker("Scratch")
+    tracker.typing_finished = True
+    url = "https://docs.google.com/document/d/Scratch/save"
+    earlier = types.SimpleNamespace(url=url)
+    later = types.SimpleNamespace(url=url)
+    tracker.on_request(earlier)
+    tracker.on_request(later)
+    tracker.on_response(types.SimpleNamespace(url=url, request=later, status=200))
+    assert tracker.pending
+    tracker.on_failure(earlier)
+    assert tracker.confirmed and not tracker.failed and not tracker.pending
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("https://docs.google.com/a/team.example/document/u/2/d/Target/save?rev=1", True),
+    ("https://docs.google.com/document/u/0/save?id=Target", True),
+    ("https://docs.google.com/document/d/Other/d/Target/save", False),
+    ("https://docs.google.com/document/save?id=Other&id=Target", False),
+    ("https://docs.google.com/document/d/Target/save?id=Other", False),
+    ("https://[broken/document/d/Target/save", False),
+])
+def test_save_requires_unambiguous_destination(url, expected):
+    assert docs_emitter._is_matching_save_url(url, "Target") is expected

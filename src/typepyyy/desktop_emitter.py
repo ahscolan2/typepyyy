@@ -399,6 +399,12 @@ def emit_to_desktop(
                 f"{spec.char!r} (U+{ord(spec.char):04X}); remove emoji/astral "
                 f"characters or use Google Docs replay (--emit docs)"
             )
+        # On Windows pynput uppercases KeyCode.char when Shift is down.
+        # During rollover that can pair a Unicode packet press with a virtual
+        # key release (or vice versa). Passing the base character as a string
+        # keeps both events on the same key and lets physical Shift set case.
+        if sys.platform == "win32":
+            return spec.char
         return keyboard.KeyCode.from_char(spec.char)
 
     def resolve_shift(side: str = "left"):
@@ -408,19 +414,12 @@ def emit_to_desktop(
     controller = keyboard.Controller()
     held: dict[tuple[str, str], object] = {}
     held_shifts: dict[str, object] = {}
-    last_dispatch_at = 0.0
 
     def dispatch(event: str, keystroke: dict) -> None:
-        nonlocal last_dispatch_at
-        now = time.perf_counter()
-        after_pause = (
-            event == "down"
-            and last_dispatch_at > 0.0
-            and (now - last_dispatch_at) >= _FOCUS_POLL_INTERVAL_S
-        )
-        if cancelled(force_focus=after_pause):
+        # Keep idle polling throttled, but never reuse a cached foreground
+        # window for a new press, even halfway through a Shift chord.
+        if cancelled(force_focus=event == "down"):
             raise ReplayCancelled()
-        last_dispatch_at = now
         if keystroke.get("kind") == "modifier" and keystroke.get("modifier") == "shift":
             side = keystroke.get("side", "left")
             if side not in ("left", "right"):

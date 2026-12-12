@@ -22,10 +22,10 @@ Timing model, per keystroke i:
                                              of all orders, exact analytical
                                              variance var_e and cumulant mu_e)
 
-Working in log space keeps intervals positive without clamping, makes the
-lag-1 autocorrelation analytically tractable, and allows exact mean-drift
-compensation (-0.5 * var_a and -mu_e) so typing speed stays invariant to
-target_autocorrelation and noise scale.
+Working in log space makes lag-1 autocorrelation analytically tractable.
+Mean-drift compensation (-0.5 * var_a and -mu_e) preserves expected intervals
+before physical constraints. Extreme autocorrelation targets are best effort
+because the model limits log-tempo variance and enforces finger clearance.
 
 Dwell times are decoupled from WPM scaling (per Dhakal et al., CHI 2018) and
 sampled from a shifted Gamma distribution matched to each profile's
@@ -71,6 +71,10 @@ DEFAULT_TARGET_AUTOCORRELATION = 0.35
 # 4-pole log-spaced 1/f^alpha pink-noise LRTC cascade (Granger / Ward-Greenwood).
 _LRTC_BASE_TAUS: tuple[float, ...] = (1.8, 8.5, 42.0, 220.0)
 _LRTC_ALPHA_TARGET = 0.83
+# A modeling guardrail above the standard benchmark's calibration range.
+# At this limit the latent tempo multiplier alone already has a coefficient
+# of variation of sqrt(exp(0.90) - 1) ~= 1.21.
+_MAX_LATENT_VARIANCE = 0.90
 
 # Fallback variance and lag-1 autocorrelation of log(effective_base) over
 # ordinary English prose. calibrate() replaces these with values measured on
@@ -1258,7 +1262,12 @@ class TimingEngine:
         prev_sigma_a = self.sigma_a
         rho = self.target_autocorrelation
         numerator = rho * (self._var_e + var_base) - rho_base * var_base
-        self.var_a = max(0.0, numerator / (self.phi - rho))
+        # As rho approaches phi the unconstrained solution diverges. The
+        # -var_a / 2 drift correction would then drive nearly all intervals
+        # onto their physical floors, destroying both speed and correlation.
+        self.var_a = min(
+            _MAX_LATENT_VARIANCE, max(0.0, numerator / (self.phi - rho))
+        )
         self.sigma_a = math.sqrt(self.var_a)
 
         for k in range(4):

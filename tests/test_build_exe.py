@@ -112,6 +112,7 @@ def test_build_executable_writes_checksum_licenses_and_build_info(monkeypatch, t
     checksum_path = dist_dir / "Typepyyy.exe.sha256"
     build_info_path = dist_dir / "build-info.json"
     assert checksum_path.exists()
+    assert (dist_dir / "LICENSE").read_bytes() == (REPO_ROOT / "LICENSE").read_bytes()
     assert (dist_dir / "THIRD_PARTY_LICENSES.txt").exists()
 
     # Both metadata files must use explicit LF newlines.
@@ -402,17 +403,12 @@ def test_spec_prepends_src_root_bundles_pynput_metadata_and_checks_manifest(
     assert any("pynput.dist-info" in dest for _src, dest in observed["analysis_datas"])
     assert spec_mod.package_version == PACKAGE_VERSION
 
-    # Graceful fallback if pynput metadata isn't installed during minimal spec check.
+    # A Windows build must include the bundled license metadata.
     def missing_pynput(name):
         raise importlib.metadata.PackageNotFoundError(name)
 
-    observed_fallback: dict = {}
-    _load_spec_module_for_win32(
-        monkeypatch,
-        copy_metadata_fn=missing_pynput,
-        observed=observed_fallback,
-    )
-    assert all("pynput.dist-info" not in dest for _src, dest in observed_fallback["analysis_datas"])
+    with pytest.raises(importlib.metadata.PackageNotFoundError):
+        _load_spec_module_for_win32(monkeypatch, copy_metadata_fn=missing_pynput)
 
     # Mismatched Typepyyy.manifest version must fail spec evaluation loudly.
     fake_repo = tmp_path / "repo"
@@ -450,6 +446,10 @@ def test_check_prerequisites_verifies_typepyyy_and_manifest_version_sync(
         return object()
 
     monkeypatch.setattr(build_exe.importlib, "import_module", import_matching)
+    monkeypatch.setattr(build_exe, "_package_version", lambda _: "2.2.1")
+    assert build_exe.check_prerequisites(repo_root=fake_repo) is False
+    assert "metadata version" in capsys.readouterr().err
+    monkeypatch.setattr(build_exe, "_package_version", lambda _: "2.3.0")
     assert build_exe.check_prerequisites(repo_root=fake_repo) is True
 
     # Stale installed typepyyy version must fail check_prerequisites.
@@ -521,3 +521,9 @@ def test_dependency_specs_aligned_across_pyproject_requirements_and_ci():
     assert "playwright>=1.40" not in pyproject_text
     assert "playwright>=1.62,<2" in req_text
     assert "playwright>=1.40" not in req_text
+
+
+def test_build_check_only_validates_spec(monkeypatch, tmp_path):
+    monkeypatch.setattr(build_exe, "check_prerequisites", lambda: True)
+    assert build_exe.main(["--check-only", "--spec", str(tmp_path)]) == 1
+    assert build_exe.main(["--check-only"]) == 0

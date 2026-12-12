@@ -1185,3 +1185,21 @@ def test_render_defensively_handles_missing_keys_and_clarifies_descriptions():
     collapsed_events = descriptions(render(minimal, full=False))
     assert collapsed_events[0] == "start writing"
     assert collapsed_events[3:5] == ["notice it, backspace", "backspace"]
+
+
+def test_partial_record_preserves_unlabelled_backspace_and_trailing_pause():
+    record = {
+        "keystrokes": [
+            {"kind": "key", "char": "x", "keydown_ms": 0, "keyup_ms": 100},
+            {"kind": "backspace", "char": None, "keydown_ms": 200, "keyup_ms": 300},
+        ],
+        "intervals": [
+            {"kind": "pause", "start_ms": 300, "duration_ms": 700},
+            {"kind": "session_gap", "start_ms": 1000, "duration_ms": -100},
+        ],
+    }
+    assert replay.compute_diagnostics(record)["pause_time_ratio"] == pytest.approx(0.7)
+    output = render(record)
+    assert "backspace" in descriptions(output)
+    assert "STOP -" not in output
+    assert f"{replay.format_duration(1000)} writing" in output

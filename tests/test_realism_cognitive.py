@@ -85,13 +85,13 @@ def _extract_revision_spans(
                 while k < n and script[k].role == ms.ROLE_REVISION_RETYPE:
                     if script[k].op == ms.OP_TYPE:
                         retyped_chars.append(script[k].char)
-                    elif script[k].op == ms.OP_DELETE:
+                    elif script[k].op == ms.OP_DELETE and script[k].count:
                         del retyped_chars[-script[k].count:]
                     k += 1
                 spans.append((deleted, "".join(retyped_chars), cut, ev.count, list(buf)))
-                del buf[-actual:]
-            else:
-                del buf[-min(ev.count, len(buf)):]
+                del buf[cut:]
+            elif ev.count:
+                del buf[-ev.count:]
     return spans
 
 
@@ -827,3 +827,58 @@ def test_plan_structural_draft_stops_at_single_newline_breaks():
     plan = scripter._plan_structural_draft(single_line, sl_tokens, 0, 0, 0, 10_000)
     assert plan is not None
     assert plan["sent_end_char"] == len(single_line)
+
+
+def test_short_structural_fallback_uses_a_single_probability_draw():
+    # "Go now." cannot fit a planted draft. A second independent roll at
+    # sentence end used to turn a requested 50% rate into about 25%.
+    revised = 0
+    for seed in range(500):
+        script = MacroScripter(
+            seed=seed, typo_model="rich", typo_rate=0,
+            structural_revision_rate=0.5, r_burst_probability=0,
+        ).generate_script("Go now.")
+        assert ms.replay(script) == "Go now."
+        revised += any(e.role == ms.ROLE_REVISION_DELETE for e in script)
+    assert 200 < revised < 300
+
+
+def test_rich_planning_can_precede_or_follow_space_without_adding_pauses():
+    text = "We talked, then walked. They listened, then left. " * 40
+    def generate():
+        return MacroScripter(
+            seed=14, typo_model="rich", typo_rate=0,
+            structural_revision_rate=0, r_burst_probability=0,
+        ).generate_script(text)
+
+    script = generate()
+    assert generate() == script
+    assert ms.replay(script) == text
+    for tag in ("boundary_clause", "boundary_sentence"):
+        positions = [i for i, event in enumerate(script) if event.tag == tag]
+        assert any(script[i - 1].char == " " for i in positions)
+        assert any(script[i + 1].char == " " for i in positions)
+        assert all(script[i + 1].op == ms.OP_TYPE for i in positions)
+
+
+@pytest.mark.parametrize("text, index", [("a,b", 1), ("a5b", 1), ("a b", 1)])
+def test_single_kind_positions_use_profile_weights(text, index):
+    def rate(profile):
+        model = MacroScripter(profile=profile, seed=35, typo_model="rich", typo_rate=0.5)
+        return sum(model._rich_error(text, index) is not None for _ in range(5000)) / 5000
+
+    novice, average, expert = (rate(p) for p in ("novice", "average", "expert"))
+    if text[index] == " ":
+        assert novice < expert and average < expert
+    else:
+        assert novice > average > expert
+
+
+def test_uneditable_previous_paragraph_keeps_current_sentence_revision():
+    text = "Go now.\r\n\r\nStop now."
+    for seed in range(40):
+        script = MacroScripter(
+            seed=seed, typo_model="rich", typo_rate=0,
+            structural_revision_rate=1, r_burst_probability=0,
+        ).generate_script(text)
+        assert [d for d, *_ in _extract_revision_spans(script)] == ["Go now.", "Stop now."]
