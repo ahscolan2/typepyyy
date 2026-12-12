@@ -1,5 +1,33 @@
 # Live editor checks
 
+## Windows desktop replay on 12 December 2026
+
+The packaged Windows app built from `617ac8a` passed the following checks
+using **Quick editor check**, **Use example text**, seed 42 and 2.5× speed.
+The desktop backend typed into Notepad and a new private Google Doc in
+signed-in Chrome. The separate `--emit docs` backend was outside this test.
+
+The current example produced 86 keystrokes including three Backspaces.
+A complete run in each editor took 9.2 seconds after the countdown and
+dispatched 172 non-modifier events. The reopened files matched all 80
+characters, including capitalization and symbols.
+
+```text
+Hello Google Docs! Testing Typepyyy [v2.4.0]: 100% real (keystrokes) + #symbols.
+```
+
+| Editor | Observed during typing | Separate Esc test and readback |
+| --- | --- | --- |
+| Notepad | `Hello Gop` became `Hello Go`. | Esc stopped after 36 events in 2.3 seconds. Saving and reopening in a new window preserved `Hello Google Doc`. |
+| Google Docs | `Gop` became `Go` and `Td` became `T` before the intended word continued. | Esc stopped after 62 events in 4.1 seconds. The second line contained `Hello Google Docs! Testing` followed by one space. |
+
+To repeat the cloud check, wait for **Saved to Drive**, close the document
+tab, reopen the same document in a fresh tab and download both TXT and
+DOCX copies. The plain text export dropped the final space on the stopped
+line. The DOCX paragraph preserved it with `xml:space="preserve"`. Compare
+paragraph text without trimming when checking whitespace. Inspecting this
+export did not test Microsoft Word itself.
+
 ## Earlier desktop tests recorded by the project
 
 Google Docs in a normal, logged-in Chrome window on Windows 11 accepted both
